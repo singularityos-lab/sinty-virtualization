@@ -1,0 +1,775 @@
+package sinty.virtualization
+
+// A host file the guest sees as an NVMe namespace of 512-byte blocks.
+struct Namespace {
+    Descriptor i32
+    Blocks u64
+    Writable bool
+}
+
+fn NoNamespace() Namespace {
+    Namespace { Descriptor = -1 Blocks = 0 Writable = false }
+}
+
+struct command {
+    opcode u32
+    id u32
+    namespace u32
+    first u64
+    second u64
+    dw10 u32
+    dw11 u32
+    dw12 u32
+}
+
+struct outcome {
+    status u32
+    result u32
+    held bool
+}
+
+fn done(result u32) outcome {
+    outcome { status = 0 result = result held = false }
+}
+
+fn failed(code u32) outcome {
+    outcome { status = code + 16384 result = 0 held = false }
+}
+
+fn held() outcome {
+    outcome { status = 0 result = 0 held = true }
+}
+
+fn queueCount() usize {
+    9
+}
+
+// An NVMe 1.3 controller with an admin queue, up to eight I/O queue
+// pairs and two namespaces. It completes commands in order and raises
+// one level-triggered interrupt line while any completion waits.
+struct Nvme {
+    ram Ram
+    machine Machine
+    line u32
+    first Namespace
+    second Namespace
+    vector Block
+    guest Block
+    page Block
+    cc u32
+    csts u32
+    aqa u32
+    asq u64
+    acq u64
+    masked bool
+    asserted bool
+    sqBase [9]u64
+    sqSize [9]u64
+    sqHead [9]u64
+    sqTail [9]u64
+    sqCq [9]usize
+    sqLive [9]bool
+    cqBase [9]u64
+    cqSize [9]u64
+    cqHead [9]u64
+    cqTail [9]u64
+    cqPhase [9]bool
+    cqLive [9]bool
+    cqSignals [9]bool
+
+    fn Read(self, offset u64, size u64) u64 {
+        const low = u64.From(self.register(offset))
+        if size == 8 return low + u64.From(self.register(offset + 4)) * 4294967296
+        low & u64.From(allOnes(size))
+    }
+
+    fn register(self, offset u64) u32 {
+        if offset == 0 return 255 + 65536 + 20 * 16777216
+        if offset == 4 return 32
+        if offset == 8 return 66304
+        if offset == 12 || offset == 16 return 1 if self.masked else 0
+        if offset == 20 return self.cc
+        if offset == 28 return self.csts
+        if offset == 36 return self.aqa
+        if offset == 40 return lowHalf(self.asq)
+        if offset == 44 return highHalf(self.asq)
+        if offset == 48 return lowHalf(self.acq)
+        if offset == 52 return highHalf(self.acq)
+        0
+    }
+
+    fn Write(&self, offset u64, size u64, value u64) void {
+        self.store(offset, lowHalf(value))
+        if size == 8 {
+            self.store(offset + 4, highHalf(value))
+        }
+    }
+
+    fn store(&self, offset u64, value u32) void {
+        if offset >= 4096 {
+            self.doorbell((offset - 4096) / 4, u64.From(value))
+            return
+        }
+        if offset == 12 && (value & 1) != 0 {
+            self.masked = true
+        }
+        if offset == 16 && (value & 1) != 0 {
+            self.masked = false
+        }
+        if offset == 20 {
+            self.configure(value)
+        }
+        if offset == 36 {
+            self.aqa = value
+        }
+        if offset == 40 || offset == 44 {
+            self.asq = withHalf(self.asq, offset == 44, value)
+        }
+        if offset == 48 || offset == 52 {
+            self.acq = withHalf(self.acq, offset == 52, value)
+        }
+    }
+
+    fn configure(&self, value u32) void {
+        const was = (self.cc & 1) != 0
+        const wants = (value & 1) != 0
+        self.cc = value
+        if was && !wants {
+            self.reset()
+            return
+        }
+        if !was && wants {
+            self.start()
+        }
+        if (value & 49152) != 0 {
+            self.csts = (self.csts & 1) | 8
+        }
+    }
+
+    fn start(&self) void {
+        self.sqBase[0] = self.asq
+        self.sqSize[0] = u64.From(self.aqa & 4095) + 1
+        self.sqHead[0] = 0
+        self.sqTail[0] = 0
+        self.sqCq[0] = 0
+        self.sqLive[0] = true
+        self.cqBase[0] = self.acq
+        self.cqSize[0] = u64.From((self.aqa / 65536) & 4095) + 1
+        self.cqHead[0] = 0
+        self.cqTail[0] = 0
+        self.cqPhase[0] = true
+        self.cqLive[0] = true
+        self.cqSignals[0] = true
+        self.csts = 1
+    }
+
+    fn reset(&self) void {
+        var queue usize = 0
+        while queue < queueCount() {
+            self.sqLive[queue] = false
+            self.cqLive[queue] = false
+            queue += 1
+        }
+        self.csts = 0
+    }
+
+    fn doorbell(&self, index u64, value u64) void {
+        if index / 2 >= u64.From(queueCount()) return
+        const queue = slotOf(index / 2)
+        if index % 2 == 0 {
+            if self.sqLive[queue] && value < self.sqSize[queue] {
+                self.sqTail[queue] = value
+            }
+            return
+        }
+        if self.cqLive[queue] && value < self.cqSize[queue] {
+            self.cqHead[queue] = value
+        }
+    }
+
+    // Runs every command the guest has queued, then brings the interrupt
+    // line in line with the completion queues.
+    fn Process(&self) void {
+        var busy = (self.csts & 1) != 0
+        while busy {
+            busy = false
+            var queue usize = 0
+            while queue < queueCount() {
+                if self.sqLive[queue] && self.sqHead[queue] != self.sqTail[queue] {
+                    self.take(queue)
+                    busy = true
+                }
+                queue += 1
+            }
+        }
+        self.Signal()
+    }
+
+    fn Signal(&self) void {
+        var level = false
+        var queue usize = 0
+        while queue < queueCount() && !self.masked {
+            if self.waiting(queue) {
+                level = true
+            }
+            queue += 1
+        }
+        if level == self.asserted return
+        self.asserted = level
+        self.machine.Line(self.line, level)
+    }
+
+    fn waiting(self, queue usize) bool {
+        if !self.cqLive[queue] || !self.cqSignals[queue] return false
+        self.cqHead[queue] != self.cqTail[queue]
+    }
+
+    fn take(&self, queue usize) void {
+        const entry = self.sqBase[queue] + self.sqHead[queue] * 64
+        self.sqHead[queue] = (self.sqHead[queue] + 1) % self.sqSize[queue]
+        const found = self.fetch(entry)
+        match found {
+            Some(order): {
+                const result = self.execute(queue, order)
+                if !result.held {
+                    self.complete(queue, order.id, result)
+                }
+            }
+            None: {
+                self.complete(queue, 0, failed(4))
+            }
+        }
+    }
+
+    fn fetch(self, entry u64) Option<command> {
+        const span = self.ram.Span(entry, 64)
+        match span {
+            Some(bytes): {
+                const head = bytes.Peek32(0)
+                return .Some(command {
+                    opcode = head & 255
+                    id = head / 65536
+                    namespace = bytes.Peek32(4)
+                    first = bytes.Peek64(24)
+                    second = bytes.Peek64(32)
+                    dw10 = bytes.Peek32(40)
+                    dw11 = bytes.Peek32(44)
+                    dw12 = bytes.Peek32(48)
+                })
+            }
+            None: {
+                return .None
+            }
+        }
+    }
+
+    fn execute(&self, queue usize, order command) outcome {
+        if queue == 0 return self.admin(order)
+        self.io(order)
+    }
+
+    fn complete(&self, queue usize, id u32, result outcome) void {
+        const target = self.sqCq[queue]
+        if !self.cqLive[target] return
+        const span = self.ram.Span(self.cqBase[target] + self.cqTail[target] * 16, 16)
+        var phase u32 = 0
+        if self.cqPhase[target] {
+            phase = 65536
+        }
+        match span {
+            Some(entry): {
+                entry.Poke32(0, result.result)
+                entry.Poke32(4, 0)
+                entry.Poke32(8, narrow32(self.sqHead[queue]) + narrow32(u64.From(queue)) * 65536)
+                entry.Poke32(12, id + phase + result.status * 131072)
+            }
+            None: {}
+        }
+        self.cqTail[target] += 1
+        if self.cqTail[target] == self.cqSize[target] {
+            self.cqTail[target] = 0
+            self.cqPhase[target] = !self.cqPhase[target]
+        }
+    }
+
+    fn admin(&self, order command) outcome {
+        const code = order.opcode
+        if code == 6 return self.identify(order)
+        if code == 9 || code == 10 return featureResult(order)
+        if code == 5 return self.createCompletions(order)
+        if code == 1 return self.createSubmissions(order)
+        if code == 0 return self.deleteSubmissions(order)
+        if code == 4 return self.deleteCompletions(order)
+        if code == 12 return held()
+        if code == 2 return self.logPage(order)
+        if code == 8 return done(1)
+        failed(1)
+    }
+
+    fn identify(&self, order command) outcome {
+        zeroBlock(self.page)
+        const kind = order.dw10 & 255
+        if kind == 1 {
+            controllerData(self.page)
+        }
+        if kind == 0 {
+            const found = self.namespaceOf(order.namespace)
+            match found {
+                Some(space): namespaceData(self.page, space)
+                None: {
+                    return failed(11)
+                }
+            }
+        }
+        if kind == 2 {
+            self.activeList(order.namespace)
+        }
+        if kind > 3 return failed(2)
+        if !self.copyOut(order, 4096) return failed(4)
+        done(0)
+    }
+
+    fn activeList(&self, after u32) void {
+        var at u64 = 0
+        if after < 1 && self.first.Descriptor >= 0 {
+            self.page.Poke32(at, 1)
+            at += 4
+        }
+        if after < 2 && self.second.Descriptor >= 0 {
+            self.page.Poke32(at, 2)
+        }
+    }
+
+    fn namespaceOf(self, id u32) Option<Namespace> {
+        if id == 1 && self.first.Descriptor >= 0 return .Some(self.first)
+        if id == 2 && self.second.Descriptor >= 0 return .Some(self.second)
+        .None
+    }
+
+    fn createCompletions(&self, order command) outcome {
+        const queue = slotOf(u64.From(order.dw10 & 65535))
+        const size = u64.From(order.dw10 / 65536) + 1
+        if queue == 0 || queue >= queueCount() || self.cqLive[queue] return failed(257)
+        if size < 2 || size > 4096 return failed(258)
+        if (order.dw11 & 1) == 0 return failed(2)
+        self.cqBase[queue] = order.first
+        self.cqSize[queue] = size
+        self.cqHead[queue] = 0
+        self.cqTail[queue] = 0
+        self.cqPhase[queue] = true
+        self.cqSignals[queue] = (order.dw11 & 2) != 0
+        self.cqLive[queue] = true
+        done(0)
+    }
+
+    fn createSubmissions(&self, order command) outcome {
+        const queue = slotOf(u64.From(order.dw10 & 65535))
+        const size = u64.From(order.dw10 / 65536) + 1
+        const target = slotOf(u64.From(order.dw11 / 65536))
+        if queue == 0 || queue >= queueCount() || self.sqLive[queue] return failed(257)
+        if target == 0 || target >= queueCount() || !self.cqLive[target] return failed(256)
+        if size < 2 || size > 4096 return failed(258)
+        if (order.dw11 & 1) == 0 return failed(2)
+        self.sqBase[queue] = order.first
+        self.sqSize[queue] = size
+        self.sqHead[queue] = 0
+        self.sqTail[queue] = 0
+        self.sqCq[queue] = target
+        self.sqLive[queue] = true
+        done(0)
+    }
+
+    fn deleteSubmissions(&self, order command) outcome {
+        const queue = slotOf(u64.From(order.dw10 & 65535))
+        if queue == 0 || queue >= queueCount() || !self.sqLive[queue] return failed(257)
+        self.sqLive[queue] = false
+        done(0)
+    }
+
+    fn deleteCompletions(&self, order command) outcome {
+        const queue = slotOf(u64.From(order.dw10 & 65535))
+        if queue == 0 || queue >= queueCount() || !self.cqLive[queue] return failed(257)
+        self.cqLive[queue] = false
+        done(0)
+    }
+
+    fn logPage(&self, order command) outcome {
+        zeroBlock(self.page)
+        var length = (u64.From((order.dw10 / 65536) & 4095) + 1) * 4
+        if length > 4096 {
+            length = 4096
+        }
+        if !self.copyOut(order, length) return failed(4)
+        done(0)
+    }
+
+    fn io(&self, order command) outcome {
+        if order.opcode == 0 && order.namespace == 4294967295 {
+            flushNamespace(self.first)
+            flushNamespace(self.second)
+            return done(0)
+        }
+        const found = self.namespaceOf(order.namespace)
+        var space = NoNamespace()
+        match found {
+            Some(known): {
+                space = known
+            }
+            None: {
+                return failed(11)
+            }
+        }
+        if order.opcode == 0 return flushNamespace(space)
+        if order.opcode == 2 return self.transfer(order, space, false)
+        if order.opcode == 1 return self.transfer(order, space, true)
+        if order.opcode == 9 return self.deallocate(order, space)
+        if order.opcode == 8 return zeroRange(order, space)
+        failed(1)
+    }
+
+    fn transfer(&self, order command, space Namespace, write bool) outcome {
+        const start = u64.From(order.dw10) + u64.From(order.dw11) * 4294967296
+        const count = u64.From(order.dw12 & 65535) + 1
+        if start >= space.Blocks || count > space.Blocks - start return failed(128)
+        if write && !space.Writable return failed(32)
+        const length = count * 512
+        const pieces = self.gather(order.first, order.second, length)
+        if pieces == 0 return failed(4)
+        if write && allZero(self.vector, pieces) {
+            if !punchHole(space.Descriptor, start * 512, length) return failed(6)
+            return done(0)
+        }
+        if !moveData(space.Descriptor, self.vector, pieces, start * 512, length, write) {
+            return failed(6)
+        }
+        done(0)
+    }
+
+    fn deallocate(&self, order command, space Namespace) outcome {
+        if !space.Writable return failed(32)
+        if (order.dw11 & 4) == 0 return done(0)
+        const ranges = u64.From(order.dw10 & 255) + 1
+        if !self.copyIn(order, ranges * 16) return failed(4)
+        var index u64 = 0
+        while index < ranges {
+            const length = u64.From(self.page.Peek32(index * 16 + 4))
+            const start = self.page.Peek64(index * 16 + 8)
+            if start >= space.Blocks || length > space.Blocks - start return failed(128)
+            if !punchHole(space.Descriptor, start * 512, length * 512) return failed(6)
+            index += 1
+        }
+        done(0)
+    }
+
+    // Lists the host memory behind a transfer of `length` bytes described
+    // by the two PRP entries, returning how many pieces it filled in, or
+    // 0 when the guest pointed outside its RAM.
+    fn gather(&self, first u64, second u64, length u64) u64 {
+        var chunk u64 = 4096 - (first & 4095)
+        if chunk > length {
+            chunk = length
+        }
+        if !self.addPiece(0, first, chunk) return 0
+        var left = length - chunk
+        if left == 0 return 1
+        if left <= 4096 {
+            if !self.addPiece(1, second, left) return 0
+            return 2
+        }
+        var count u64 = 1
+        var list = second
+        while left > 0 {
+            if count >= 64 return 0
+            const word = self.ram.Span(list, 8)
+            var entry u64 = 0
+            match word {
+                Some(bytes): {
+                    entry = bytes.Peek64(0)
+                }
+                None: {
+                    return 0
+                }
+            }
+            if (list & 4095) == 4088 && left > 4096 {
+                list = entry
+                continue
+            }
+            list += 8
+            chunk = left
+            if chunk > 4096 {
+                chunk = 4096
+            }
+            if !self.addPiece(count, entry, chunk) return 0
+            count += 1
+            left -= chunk
+        }
+        count
+    }
+
+    fn addPiece(&self, index u64, address u64, length u64) bool {
+        const span = self.ram.Span(address, length)
+        match span {
+            Some(bytes): {
+                self.vector.Poke64(index * 16, pointerAddress(bytes.base))
+                self.vector.Poke64(index * 16 + 8, length)
+                self.guest.Poke64(index * 8, address)
+                return true
+            }
+            None: {
+                return false
+            }
+        }
+    }
+
+    fn copyOut(&self, order command, length u64) bool {
+        const pieces = self.gather(order.first, order.second, length)
+        if pieces == 0 return false
+        var from u64 = 0
+        var index u64 = 0
+        while index < pieces {
+            const size = self.vector.Peek64(index * 16 + 8)
+            const span = self.ram.Span(self.guest.Peek64(index * 8), size)
+            match span {
+                Some(bytes): bytes.CopyFrom(0, self.page, from, size)
+                None: {
+                    return false
+                }
+            }
+            from += size
+            index += 1
+        }
+        true
+    }
+
+    fn copyIn(&self, order command, length u64) bool {
+        if length > 4096 return false
+        const pieces = self.gather(order.first, order.second, length)
+        if pieces == 0 return false
+        var to u64 = 0
+        var index u64 = 0
+        while index < pieces {
+            const size = self.vector.Peek64(index * 16 + 8)
+            const span = self.ram.Span(self.guest.Peek64(index * 8), size)
+            match span {
+                Some(bytes): self.page.CopyFrom(to, bytes, 0, size)
+                None: {
+                    return false
+                }
+            }
+            to += size
+            index += 1
+        }
+        true
+    }
+}
+
+fn NewNvme(machine Machine, ram Ram, first Namespace, second Namespace) Nvme {
+    Nvme {
+        ram = ram
+        machine = machine
+        line = 16
+        first = first
+        second = second
+        vector = NewBlock(1024)
+        guest = NewBlock(512)
+        page = NewBlock(4096)
+        cc = 0
+        csts = 0
+        aqa = 0
+        asq = 0
+        acq = 0
+        masked = false
+        asserted = false
+        sqBase = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        sqSize = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        sqHead = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        sqTail = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        sqCq = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        sqLive = [false, false, false, false, false, false, false, false, false]
+        cqBase = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        cqSize = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        cqHead = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        cqTail = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        cqPhase = [false, false, false, false, false, false, false, false, false]
+        cqLive = [false, false, false, false, false, false, false, false, false]
+        cqSignals = [false, false, false, false, false, false, false, false, false]
+    }
+}
+
+fn slotOf(value u64) usize {
+    if value >= u64.From(queueCount()) return queueCount()
+    usize.From(value)
+}
+
+fn featureResult(order command) outcome {
+    if (order.dw10 & 255) == 7 return done(7 * 65536 + 7)
+    done(0)
+}
+
+fn controllerData(page Block) void {
+    page.Poke16(0, 7531)
+    page.Poke16(2, 7531)
+    pokePadded(page, 4, "SINTY-VDISK-0001", 20)
+    pokePadded(page, 24, "Sinty Virtual Disk", 40)
+    pokePadded(page, 64, "1.0", 8)
+    page.Poke8(77, 5)
+    page.Poke32(80, 66304)
+    page.Poke8(111, 1)
+    page.Poke8(258, 3)
+    page.Poke8(259, 3)
+    page.Poke8(512, 102)
+    page.Poke8(513, 68)
+    page.Poke32(516, 2)
+    page.Poke16(520, 12)
+    page.Poke8(525, 1)
+}
+
+fn namespaceData(page Block, space Namespace) void {
+    page.Poke64(0, space.Blocks)
+    page.Poke64(8, space.Blocks)
+    page.Poke64(16, space.Blocks)
+    page.Poke8(33, 9)
+    if !space.Writable {
+        page.Poke8(99, 1)
+    }
+    page.Poke32(128, 589824)
+}
+
+fn pokePadded(page Block, at u64, value String, width u64) void {
+    var index u64 = 0
+    while index < width {
+        var byte u8 = 32
+        if index < u64.From(len(value)) {
+            byte = textByte(value, index)
+        }
+        page.Poke8(at + index, byte)
+        index += 1
+    }
+}
+
+fn zeroBlock(block Block) void {
+    var at u64 = 0
+    while at < block.size {
+        block.Poke64(at, 0)
+        at += 8
+    }
+}
+
+fn lowHalf(value u64) u32 {
+    narrow32(value & 4294967295)
+}
+
+fn highHalf(value u64) u32 {
+    narrow32(value / 4294967296)
+}
+
+fn withHalf(value u64, high bool, half u32) u64 {
+    if high return (value & 4294967295) + u64.From(half) * 4294967296
+    value - (value & 4294967295) + u64.From(half)
+}
+
+fn flushNamespace(space Namespace) outcome {
+    if !space.Writable || space.Descriptor < 0 return done(0)
+    var result isize = 0
+    // SAFETY: fdatasync takes only a descriptor.
+    unsafe {
+        result = syscall("fdatasync", space.Descriptor)
+    }
+    if result < 0 return failed(6)
+    done(0)
+}
+
+fn zeroRange(order command, space Namespace) outcome {
+    if !space.Writable return failed(32)
+    const start = u64.From(order.dw10) + u64.From(order.dw11) * 4294967296
+    const count = u64.From(order.dw12 & 65535) + 1
+    if start >= space.Blocks || count > space.Blocks - start return failed(128)
+    if !punchHole(space.Descriptor, start * 512, count * 512) return failed(6)
+    done(0)
+}
+
+// Tells whether every byte the pieces point at is zero, so a write of
+// them can free host blocks instead of filling them.
+fn allZero(vector Block, pieces u64) bool {
+    var index u64 = 0
+    while index < pieces {
+        const size = vector.Peek64(index * 16 + 8)
+        const bytes = Block { base = pointerAt(vector.Peek64(index * 16)) size = size }
+        var at u64 = 0
+        while at + 8 <= size {
+            if bytes.Peek64(at) != 0 return false
+            at += 8
+        }
+        while at < size {
+            if bytes.Peek8(at) != 0 return false
+            at += 1
+        }
+        index += 1
+    }
+    true
+}
+
+// Frees the host blocks behind a range, which then reads as zeros, so a
+// guest that discards data gives the space back.
+fn punchHole(descriptor i32, offset u64, length u64) bool {
+    var result isize = 0
+    // SAFETY: fallocate takes only integers.
+    unsafe {
+        result = syscall("fallocate", descriptor, 3, offset, length)
+    }
+    result >= 0
+}
+
+fn moveData(descriptor i32, vector Block, pieces u64, offset u64, length u64, write bool) bool {
+    var moved isize = -4
+    while moved == -4 {
+        // SAFETY: vector holds `pieces` iovecs that point into guest RAM.
+        unsafe {
+            if write {
+                moved = syscall("pwritev", descriptor, vector.base, pieces, offset, 0)
+            }
+            if !write {
+                moved = syscall("preadv", descriptor, vector.base, pieces, offset, 0)
+            }
+        }
+    }
+    if moved < 0 return false
+    var skip = wordOf(moved)
+    if skip == length return true
+    var position = offset + skip
+    var index u64 = 0
+    while index < pieces {
+        const base = vector.Peek64(index * 16)
+        const size = vector.Peek64(index * 16 + 8)
+        if skip >= size {
+            skip -= size
+            index += 1
+            continue
+        }
+        if !moveRange(descriptor, base + skip, size - skip, position, write) return false
+        position += size - skip
+        skip = 0
+        index += 1
+    }
+    true
+}
+
+fn moveRange(descriptor i32, address u64, length u64, offset u64, write bool) bool {
+    var done u64 = 0
+    while done < length {
+        var got isize = 0
+        // SAFETY: the range lies inside guest RAM, checked when it was gathered.
+        unsafe {
+            if write {
+                got = syscall("pwrite64", descriptor, address + done, length - done, offset + done)
+            }
+            if !write {
+                got = syscall("pread64", descriptor, address + done, length - done, offset + done)
+            }
+        }
+        if got == -4 continue
+        if got <= 0 return false
+        done += wordOf(got)
+    }
+    true
+}

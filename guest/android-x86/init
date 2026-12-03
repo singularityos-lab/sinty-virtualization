@@ -104,7 +104,13 @@ check_root()
 	else
 		return 1
 	fi
-	if [ -e /mnt/$SRC/system.sfs ]; then
+	if [ -b "$SYSTEM" ]; then
+		mount -o ro,noatime $SYSTEM system
+		if [ -e system/system.img ]; then
+			mount --move system /sfs
+			mount -o loop,noatime /sfs/system.img system
+		fi
+	elif [ -e /mnt/$SRC/system.sfs ]; then
 		mount -o loop,noatime /mnt/$SRC/system.sfs system
 		if [ -e system/system.img ]; then
 			mount --move system /sfs
@@ -126,6 +132,20 @@ check_root()
 	echo " found at $1"
 	rm /sbin/mke2fs
 	hash -r
+}
+
+prepare_data()
+{
+	[ -n "$DATA" -a -b "/dev/$DATA" ] || return 0
+	case $(blkid /dev/$DATA) in
+		*TYPE=*) ;;
+		*)
+			echo "Preparing the data disk..."
+			/system/bin/mke2fs -t ext4 -q /dev/$DATA || busybox mke2fs -q /dev/$DATA
+			;;
+	esac
+	[ -e /dev/block/$DATA ] || ln /dev/$DATA /dev/block
+	mount -o noatime,discard /dev/block/$DATA data
 }
 
 remount_rw()
@@ -215,6 +235,7 @@ fi
 [ -n "$INSTALL" ] && do_install
 
 load_modules
+prepare_data
 mount_data
 mount_sdcard
 setup_tslib

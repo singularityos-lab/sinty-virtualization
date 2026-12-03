@@ -2,16 +2,18 @@ package sinty.virtualization
 
 import std.format
 
-// A port access a vCPU hands to the device model, or the reason it
-// stopped. `Answer` takes the value read and, for the pointer backdoor,
-// the registers the device wrote.
+// A port or memory access a vCPU hands to the device model, or the
+// reason it stopped. `Answer` takes the value read and, for the pointer
+// backdoor, the registers the device wrote.
 struct Exit {
     Stopped bool
     Reason String
     Write bool
     Port u32
     Size u32
-    Value u32
+    Value u64
+    Mmio bool
+    Address u64
     Backdoor bool
     Rax u64
     Rbx u64
@@ -21,7 +23,7 @@ struct Exit {
 }
 
 struct Answer {
-    Value u32
+    Value u64
     Rbx u64
     Rcx u64
     Rdx u64
@@ -35,6 +37,8 @@ fn portExit(port u64, size u64, $answers Sender<Answer>) Exit {
         Port = narrow32(port)
         Size = narrow32(size)
         Value = 0
+        Mmio = false
+        Address = 0
         Backdoor = false
         Rax = 0
         Rbx = 0
@@ -62,10 +66,11 @@ fn stopReason(reason u32, area Block) String {
     ""
 }
 
-// Runs one vCPU on the thread of its task. Port accesses go to the
-// device model through `exits` and wait for its answer; everything else
-// stays in the kernel.
-task runVcpu(vcpu Vcpu, $exits Sender<Exit>) void {
+// Runs one vCPU on the thread of its task. Accesses to the PCI bus,
+// through its configuration ports or memory, go to `buses`; other port
+// accesses go to the device model through `exits`. Each waits for its
+// answer; everything else stays in the kernel.
+task runVcpu(vcpu Vcpu, $exits Sender<Exit>, $buses Sender<Exit>) void {
     const Channel {
         sender as answers
         receiver as replies
@@ -88,14 +93,10 @@ task runVcpu(vcpu Vcpu, $exits Sender<Exit>) void {
     }
     while true {
         const reason = mapped.Run()
-        if reason == ExitMmio() {
-            mmioExit(mapped.run)
-            continue
-        }
         if reason == ExitInterrupted() {
             continue
         }
-        if reason != ExitIo() {
+        if reason != ExitIo() && reason != ExitMmio() {
             const stopped = stopReason(reason, mapped.run)
             if stopped == "" {
                 continue
@@ -105,22 +106,19 @@ task runVcpu(vcpu Vcpu, $exits Sender<Exit>) void {
             return
         }
         const area = mapped.run
-        const direction = area.Peek8(32)
-        const size = u64.From(area.Peek8(33))
-        const port = u64.From(area.Peek16(34))
-        const count = u64.From(area.Peek32(36))
-        const offset = area.Peek64(40)
-        const backdoor = direction == 0 && port == 22104 && size == 4
+        var access = describeAccess(area, reason == ExitMmio())
         var index u64 = 0
-        while index < count {
-            const at = offset + index * size
-            var exit = portExit(port, size, answers.clone())
-            if direction == 1 {
-                exit.Write = true
-                exit.Value = loadSized(area, at, size)
+        while index < access.count {
+            const at = access.offset + index * access.size
+            var exit = portExit(access.port, access.size, answers.clone())
+            exit.Mmio = access.mmio
+            exit.Address = access.address
+            exit.Write = access.write
+            if access.write {
+                exit.Value = loadWide(area, at, access.size)
             }
             var registers = emptyBlock()
-            if backdoor {
+            if access.backdoor {
                 registers = vcpuRegisters(vcpu.Descriptor)
                 exit.Backdoor = true
                 exit.Rax = registers.Peek64(0)
@@ -128,7 +126,11 @@ task runVcpu(vcpu Vcpu, $exits Sender<Exit>) void {
                 exit.Rcx = registers.Peek64(16)
                 exit.Rdx = registers.Peek64(24)
             }
-            const sent = exits.send($exit)
+            var target = exits.clone()
+            if access.bus {
+                target = buses.clone()
+            }
+            const sent = target.send($exit)
             match sent {
                 Ok: {}
                 Err(error): {
@@ -139,11 +141,11 @@ task runVcpu(vcpu Vcpu, $exits Sender<Exit>) void {
             const got = replies.receive()
             match got {
                 Ok(answer): {
-                    if direction == 0 {
-                        storeSized(area, at, size, answer.Value)
+                    if !access.write {
+                        storeWide(area, at, access.size, answer.Value)
                     }
-                    if backdoor {
-                        registers.Poke64(0, u64.From(answer.Value))
+                    if access.backdoor {
+                        registers.Poke64(0, answer.Value)
                         registers.Poke64(8, answer.Rbx)
                         registers.Poke64(16, answer.Rcx)
                         registers.Poke64(24, answer.Rdx)
@@ -161,7 +163,58 @@ task runVcpu(vcpu Vcpu, $exits Sender<Exit>) void {
     }
 }
 
-fn mmioExit(area Block) void {
-    if area.Peek8(52) != 0 return
-    area.Poke64(40, 18446744073709551615)
+// Where a port or memory exit keeps its data in the run area and what
+// it asks for.
+struct access {
+    mmio bool
+    write bool
+    size u64
+    port u64
+    address u64
+    count u64
+    offset u64
+    backdoor bool
+    bus bool
+}
+
+fn describeAccess(area Block, mmio bool) access {
+    if mmio {
+        return access {
+            mmio = true
+            write = area.Peek8(52) != 0
+            size = u64.From(area.Peek32(48))
+            port = 0
+            address = area.Peek64(32)
+            count = 1
+            offset = 40
+            backdoor = false
+            bus = true
+        }
+    }
+    const size = u64.From(area.Peek8(33))
+    const port = u64.From(area.Peek16(34))
+    access {
+        mmio = false
+        write = area.Peek8(32) == 1
+        size = size
+        port = port
+        address = 0
+        count = u64.From(area.Peek32(36))
+        offset = area.Peek64(40)
+        backdoor = area.Peek8(32) == 0 && port == 22104 && size == 4
+        bus = port >= 3320 && port <= 3327
+    }
+}
+
+fn loadWide(area Block, at u64, size u64) u64 {
+    if size == 8 return area.Peek64(at)
+    u64.From(loadSized(area, at, size))
+}
+
+fn storeWide(area Block, at u64, size u64, value u64) void {
+    if size == 8 {
+        area.Poke64(at, value)
+        return
+    }
+    storeSized(area, at, size, narrow32(value & 4294967295))
 }

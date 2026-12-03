@@ -1,0 +1,179 @@
+package sinty.virtualization
+
+// The PCI configuration space of bus 0, reached through ports 0xCF8 and
+// 0xCFC: a host bridge in slot 0 and the disk controller in slot 1.
+struct Pci {
+    address u32
+    command u16
+    barLow u32
+    barHigh u32
+    line u8
+
+    fn In(self, port u64, size u64) u32 {
+        if port == 3320 && size == 4 return self.address
+        if port < 3324 || port > 3327 return allOnes(size)
+        if (self.address & 2147483648) == 0 return allOnes(size)
+        const word = self.read(self.slot(), self.address & 252)
+        const shift = (port - 3324) * 8
+        narrow32(u64.From(word) / pow2(shift)) & allOnes(size)
+    }
+
+    fn Out(&self, port u64, size u64, value u32) void {
+        if port == 3320 && size == 4 {
+            self.address = value
+            return
+        }
+        if port < 3324 || port > 3327 || (self.address & 2147483648) == 0 return
+        if self.slot() != 8 return
+        const register = self.address & 252
+        const shift = (port - 3324) * 8
+        const old = self.read(8, register)
+        const mask = narrow32((u64.From(allOnes(size)) * pow2(shift)) & 4294967295)
+        const placed = narrow32((u64.From(value) * pow2(shift)) & 4294967295)
+        self.write(register, (old - (old & mask)) | (placed & mask))
+    }
+
+    fn slot(self) u32 {
+        (self.address / 256) & 65535
+    }
+
+    fn read(self, slot u32, register u32) u32 {
+        if slot == 0 return hostBridgeWord(register)
+        if slot == 8 return self.diskWord(register)
+        4294967295
+    }
+
+    fn diskWord(self, register u32) u32 {
+        if register == 0 return 2 * 65536 + 7531
+        if register == 4 return u32.From(self.command)
+        if register == 8 return 17302016
+        if register == 16 return (self.barLow & 4294950912) | 4
+        if register == 20 return self.barHigh
+        if register == 44 return 2 * 65536 + 7531
+        if register == 60 return 256 + u32.From(self.line)
+        0
+    }
+
+    fn write(&self, register u32, value u32) void {
+        if register == 4 {
+            self.command = narrow16(u64.From(value) & 1030)
+            return
+        }
+        if register == 16 {
+            self.barLow = value
+            return
+        }
+        if register == 20 {
+            self.barHigh = value
+            return
+        }
+        if register == 60 {
+            self.line = narrow8(u64.From(value))
+        }
+    }
+
+    // Where the guest put the controller registers, or 0 while their
+    // decoding is off.
+    fn DiskBase(self) u64 {
+        if (self.command & 2) == 0 return 0
+        u64.From(self.barHigh) * 4294967296 + u64.From(self.barLow & 4294950912)
+    }
+
+    fn BusMaster(self) bool {
+        (self.command & 4) != 0
+    }
+}
+
+fn hostBridgeWord(register u32) u32 {
+    if register == 0 return 65536 + 7531
+    if register == 8 return 100663296
+    0
+}
+
+fn NewPci(diskBase u64) Pci {
+    Pci {
+        address = 0
+        command = 0
+        barLow = narrow32(diskBase & 4294967295)
+        barHigh = narrow32(diskBase / 4294967296)
+        line = 16
+    }
+}
+
+// Serves the PCI bus: configuration accesses and the disk controller's
+// registers, then runs the commands the guest queued.
+task runPci(
+    machine Machine,
+    layout RamLayout,
+    first Namespace,
+    second Namespace,
+    $requests Receiver<Exit>
+) void {
+    var bus = NewPci(3758096384)
+    var disk = NewNvme(machine, RamAt(layout), first, second)
+    while true {
+        const got = requests.receive()
+        match got {
+            Ok(exit): {
+                const Exit {
+                    Stopped
+                    Reason
+                    Write
+                    Port
+                    Size
+                    Value
+                    Mmio
+                    Address
+                    Backdoor
+                    Rax
+                    Rbx
+                    Rcx
+                    Rdx
+                    Answer as reply
+                } = exit
+                discard Stopped
+                discard Reason
+                discard Backdoor
+                discard Rax
+                discard Rbx
+                discard Rcx
+                discard Rdx
+                const size = u64.From(Size)
+                var answer = Answer { Value = 0 Rbx = 0 Rcx = 0 Rdx = 0 }
+                if Mmio {
+                    answer.Value = memoryAccess(&bus, &disk, Write, Address, size, Value)
+                }
+                if !Mmio && Write {
+                    bus.Out(u64.From(Port), size, narrow32(Value & 4294967295))
+                }
+                if !Mmio && !Write {
+                    answer.Value = u64.From(bus.In(u64.From(Port), size))
+                }
+                const answered = reply.send(answer)
+                discard answered
+                if bus.BusMaster() {
+                    disk.Process()
+                }
+                disk.Signal()
+            }
+            Err(error): {
+                discard error
+                return
+            }
+        }
+    }
+}
+
+fn memoryAccess(&bus Pci, &disk Nvme, write bool, address u64, size u64, value u64) u64 {
+    const base = bus.DiskBase()
+    var unclaimed u64 = u64.From(allOnes(size))
+    if size == 8 {
+        unclaimed = 18446744073709551615
+    }
+    if base == 0 || address < base || address - base >= 16384 return unclaimed
+    if write {
+        disk.Write(address - base, size, value)
+        return 0
+    }
+    disk.Read(address - base, size)
+}

@@ -15,13 +15,15 @@ struct options {
     width u32
     height u32
     control String
+    disk String
+    data String
     failure String
 }
 
 fn usage() String {
     "usage: sinty-virtualization --kernel BZIMAGE [--initrd FILE] [--append CMDLINE]\n" +
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
-        "         [--control DIR] [--processors COUNT]\n"
+        "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -51,6 +53,8 @@ fn parseOptions(args [String]) own options {
         width = 1280
         height = 800
         control = ""
+        disk = ""
+        data = ""
         failure = ""
     }
     const count = len(args)
@@ -68,78 +72,95 @@ fn parseOptions(args [String]) own options {
         }
         const value = text.Copy(args[index + 1])
         index += 2
-        if name == "--kernel" {
-            parsed.boot.Kernel = value
-            continue
+        parsed.failure = applyOption(&parsed, name, value)
+        if parsed.failure != "" {
+            break
         }
-        if name == "--initrd" {
-            parsed.boot.Initrd = value
-            continue
-        }
-        if name == "--append" {
-            parsed.boot.CommandLine = value
-            continue
-        }
-        if name == "--control" {
-            parsed.control = value
-            continue
-        }
-        if name == "--processors" {
-            parsed.processors = narrow32(parseNumber(value))
-            continue
-        }
-        if name == "--memory" {
-            parsed.memory = parseNumber(value)
-            continue
-        }
-        if name == "--size" {
-            match text.Find(value, "x") {
-                Some(at): {
-                    const wide = text.Slice(value, 0, at) else {
-                        parsed.failure = "bad size"
-                        break
-                    }
-                    const high = text.Slice(value, at + 1, u64.From(len(value))) else {
-                        parsed.failure = "bad size"
-                        break
-                    }
-                    parsed.width = narrow32(parseNumber(wide))
-                    parsed.height = narrow32(parseNumber(high))
-                }
-                None: {
-                    parsed.failure = "bad size " + value
-                    break
-                }
-            }
-            continue
-        }
-        if name == "--file" {
-            match text.Find(value, "=") {
-                Some(at): {
-                    const guest = text.Slice(value, 0, at) else {
-                        parsed.failure = "bad file " + value
-                        break
-                    }
-                    const host = text.Slice(value, at + 1, u64.From(len(value))) else {
-                        parsed.failure = "bad file " + value
-                        break
-                    }
-                    parsed.boot.Files.Enqueue(GuestFile { Path = guest Host = host })
-                }
-                None: {
-                    parsed.failure = "bad file " + value
-                    break
-                }
-            }
-            continue
-        }
-        parsed.failure = "unknown option " + name
-        break
     }
     if parsed.boot.Kernel == "" {
         parsed.failure = "no kernel"
     }
     parsed
+}
+
+// Sets the option `name` from `value`, returning why it could not.
+fn applyOption(&parsed options, name String, value String) String {
+    if name == "--kernel" {
+        parsed.boot.Kernel = text.Copy(value)
+        return ""
+    }
+    if name == "--initrd" {
+        parsed.boot.Initrd = text.Copy(value)
+        return ""
+    }
+    if name == "--append" {
+        parsed.boot.CommandLine = text.Copy(value)
+        return ""
+    }
+    if name == "--disk" {
+        parsed.disk = text.Copy(value)
+        return ""
+    }
+    if name == "--data" {
+        parsed.data = text.Copy(value)
+        return ""
+    }
+    if name == "--control" {
+        parsed.control = text.Copy(value)
+        return ""
+    }
+    if name == "--processors" {
+        parsed.processors = narrow32(parseNumber(value))
+        return ""
+    }
+    if name == "--memory" {
+        parsed.memory = parseNumber(value)
+        return ""
+    }
+    if name == "--size" return applySize(&parsed, value)
+    if name == "--file" return applyFile(&parsed, value)
+    "unknown option " + name
+}
+
+fn applySize(&parsed options, value String) String {
+    var at u64 = 0
+    match text.Find(value, "x") {
+        Some(found): {
+            at = found
+        }
+        None: {
+            return "bad size " + value
+        }
+    }
+    const wide = text.Slice(value, 0, at) else {
+        return "bad size " + value
+    }
+    const high = text.Slice(value, at + 1, u64.From(len(value))) else {
+        return "bad size " + value
+    }
+    parsed.width = narrow32(parseNumber(wide))
+    parsed.height = narrow32(parseNumber(high))
+    ""
+}
+
+fn applyFile(&parsed options, value String) String {
+    var at u64 = 0
+    match text.Find(value, "=") {
+        Some(found): {
+            at = found
+        }
+        None: {
+            return "bad file " + value
+        }
+    }
+    const guest = text.Slice(value, 0, at) else {
+        return "bad file " + value
+    }
+    const host = text.Slice(value, at + 1, u64.From(len(value))) else {
+        return "bad file " + value
+    }
+    parsed.boot.Files.Enqueue(GuestFile { Path = guest Host = host })
+    ""
 }
 
 fn sizeIndex(value usize) i32 {
@@ -215,13 +236,24 @@ fn main(args [String]) i32 {
         sender as resumeSender
         receiver as resumeReceiver
     } = channel<bool>(1)
-    const pool = worker.NewPool(u64.From(processors) + 1)
+    const first = openNamespace(parsed.disk, false) else reason {
+        return fail(reason)
+    }
+    const second = openNamespace(parsed.data, true) else reason {
+        return fail(reason)
+    }
+    const Channel {
+        sender as busSender
+        receiver as busReceiver
+    } = channel<Exit>(64)
+    const pool = worker.NewPool(u64.From(processors) + 2)
+    pool.Start(spawn runPci(machine, ram.Layout(), first, second, $busReceiver))
     var index u32 = 0
     while index < processors {
         const vcpu = prepareVcpu(machine, index, ram, entry) else reason {
             return fail(reason)
         }
-        pool.Start(spawn runVcpu(vcpu, exitSender.clone()))
+        pool.Start(spawn runVcpu(vcpu, exitSender.clone(), busSender.clone()))
         index += 1
     }
     pool.Start(spawn watch(window.Descriptor(), $wakeSender, $resumeReceiver))
@@ -434,6 +466,8 @@ task drive(
                     Port
                     Size
                     Value
+                    Mmio
+                    Address
                     Backdoor
                     Rax
                     Rbx
@@ -491,6 +525,47 @@ task drive(
 }
 
 
+// Opens a file as a disk namespace. A writable one that does not exist
+// yet is created empty: the host gives it blocks only as the guest
+// writes them.
+fn openNamespace(path String, writable bool) Result<Namespace, String> {
+    if path == "" return .Ok(NoNamespace())
+    var flags = linux.ReadOnlyFlag()
+    if writable {
+        flags = linux.ReadWriteFlag() | linux.CreateFlag()
+    }
+    const descriptor = linux.OpenFile(path, flags, 384) else error {
+        return .Err(path + ": " + linux.Describe(error))
+    }
+    const found = linux.DescriptorSize(descriptor) else error {
+        linux.CloseDescriptor(descriptor)
+        return .Err(path + ": " + linux.Describe(error))
+    }
+    var size = found
+    if writable && size < dataSize() {
+        size = dataSize()
+        growFile(descriptor, size) else reason {
+            linux.CloseDescriptor(descriptor)
+            return .Err(path + ": " + reason)
+        }
+    }
+    .Ok(Namespace { Descriptor = descriptor Blocks = size / 512 Writable = writable })
+}
+
+fn dataSize() u64 {
+    68719476736
+}
+
+fn growFile(descriptor i32, size u64) Result<void, String> {
+    var result isize = 0
+    // SAFETY: ftruncate takes only integers.
+    unsafe {
+        result = syscall("ftruncate", descriptor, size)
+    }
+    if result < 0 return .Err(linux.ErrorText(errnoOf(result)))
+    .Ok
+}
+
 fn stopCode(reason String) i32 {
     if text.StartsWith(reason, "guest stopped") return 0
     1
@@ -504,7 +579,7 @@ fn backdoorAnswer(&devices Devices, rax u64, rbx u64, rcx u64, rdx u64) Answer {
     registers.Poke64(24, rdx)
     const value = devices.pointer.Call(registers)
     const answer = Answer {
-        Value = value
+        Value = u64.From(value)
         Rbx = registers.Peek64(8)
         Rcx = registers.Peek64(16)
         Rdx = registers.Peek64(24)
@@ -513,13 +588,13 @@ fn backdoorAnswer(&devices Devices, rax u64, rbx u64, rcx u64, rdx u64) Answer {
     answer
 }
 
-fn portAnswer(&devices Devices, write bool, port u64, size u64, value u32) Answer {
+fn portAnswer(&devices Devices, write bool, port u64, size u64, value u64) Answer {
     var answer = Answer { Value = 0 Rbx = 0 Rcx = 0 Rdx = 0 }
     if write {
-        devices.Out(port, size, value)
+        devices.Out(port, size, narrow32(value & 4294967295))
         return answer
     }
-    answer.Value = devices.In(port, size)
+    answer.Value = u64.From(devices.In(port, size))
     answer
 }
 

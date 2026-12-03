@@ -170,6 +170,17 @@ fn addressPointer(address isize) *u8 {
     }
 }
 
+fn pointerAt(address u64) *u8 {
+    // SAFETY: the slot is allocated and freed here; it reinterprets an integer address.
+    unsafe {
+        const slot = pointerCast<*u64>(zeroedMemory(1, 8))
+        *slot = address
+        const found = *pointerCast<**u8>(slot)
+        releaseMemory(pointerCast<*void>(slot))
+        return found
+    }
+}
+
 fn pointerAddress(at *u8) u64 {
     // SAFETY: the slot is allocated and freed here; it reinterprets a pointer as an integer.
     unsafe {

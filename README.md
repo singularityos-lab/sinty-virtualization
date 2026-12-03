@@ -10,7 +10,7 @@ In development. x86_64 hosts only. Each vCPU runs on its own thread, one per
 host processor unless `--processors` says otherwise. Guest memory is mapped
 without a reservation and filled as the guest touches it, but memory the guest
 frees is not given back to the host yet. The Android-x86 9.0 guest boots to its
-launcher and runs apps with keyboard and pointer input. arm64 hosts, disks and
+launcher and runs apps with keyboard and pointer input. arm64 hosts and
 separate windows for guest apps are not implemented yet.
 
 ## Devices
@@ -22,6 +22,11 @@ separate windows for guest apps are not implemented yet.
 - in-kernel local APICs, I/O APIC and PIT, described to the guest by an MP table
 - linear framebuffer, shown in a Wayland window; only the rows the guest wrote
   since the last frame are copied
+- PCI host bridge and an NVMe controller with up to two namespaces backed by
+  host files: `--disk FILE` is read-only, `--data FILE` is writable and is
+  created sparse when missing. Writes of zeros, Write Zeroes and deallocate
+  commands punch holes in the host file, so it holds only what the guest
+  keeps
 
 ## Components
 
@@ -51,10 +56,11 @@ and `wait`.
 Extract `kernel`, `initrd.img`, `ramdisk.img` and `system.sfs` from the
 Android-x86 9.0-r2 x86_64 ISO into a directory. APK files in its `apps/`
 subdirectory are copied to `/data/local/tmp` in the guest at boot, ready for
-`pm install`.
+`pm install`. `system.sfs` is the first disk; DATA is the second, formatted as
+ext4 on first boot and mounted as `/data` with discard.
 
 ```sh
-guest/android-x86/run.sh build/sinty-virtualization IMAGES
+guest/android-x86/run.sh build/sinty-virtualization IMAGES DATA
 ```
 
 ## Build

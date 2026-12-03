@@ -5,7 +5,6 @@ struct Devices {
     serial Serial
     ps2 Ps2
     rtc Rtc
-    pciAddress u32
     serialLine bool
     pointer VmMouse
 
@@ -13,8 +12,6 @@ struct Devices {
         if port >= 1016 && port <= 1023 return u32.From(self.serial.Read(port - 1016))
         if port == 96 || port == 100 return u32.From(self.ps2.Read(port))
         if port == 112 || port == 113 return u32.From(self.rtc.Read(port))
-        if port == 3320 && size == 4 return self.pciAddress
-        if port >= 3324 && port <= 3327 return allOnes(size)
         if port == 146 return 2
         allOnes(size)
     }
@@ -32,9 +29,6 @@ struct Devices {
         if port == 112 || port == 113 {
             self.rtc.Write(port, low)
             return
-        }
-        if port == 3320 && size == 4 {
-            self.pciAddress = value
         }
     }
 
@@ -100,7 +94,6 @@ fn NewDevices() Devices {
         serial = NewSerial()
         ps2 = NewPs2()
         rtc = Rtc { index = 0 nmi = 0 }
-        pciAddress = 0
         serialLine = false
         pointer = NewVmMouse()
     }

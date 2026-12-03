@@ -551,9 +551,13 @@ fn x86ProcessorTable(ram Ram, processors u32) void {
     }
     ram.Write8(entry, 1)
     ram.Write8(entry + 1, 0)
+    x86TableText(ram, entry + 2, "PCI", 6)
+    entry += 8
+    ram.Write8(entry, 1)
+    ram.Write8(entry + 1, 1)
     x86TableText(ram, entry + 2, "ISA", 6)
     entry += 8
-    count += 1
+    count += 2
     const ioApic = narrow8(u64.From(processors))
     ram.Write8(entry, 2)
     ram.Write8(entry + 1, ioApic)
@@ -567,7 +571,7 @@ fn x86ProcessorTable(ram Ram, processors u32) void {
         ram.Write8(entry, 3)
         ram.Write8(entry + 1, 0)
         ram.Write16(entry + 2, 0)
-        ram.Write8(entry + 4, 0)
+        ram.Write8(entry + 4, 1)
         ram.Write8(entry + 5, line)
         ram.Write8(entry + 6, ioApic)
         ram.Write8(entry + 7, line)
@@ -575,10 +579,19 @@ fn x86ProcessorTable(ram Ram, processors u32) void {
         count += 1
         line += 1
     }
+    ram.Write8(entry, 3)
+    ram.Write8(entry + 1, 0)
+    ram.Write16(entry + 2, 13)
+    ram.Write8(entry + 4, 0)
+    ram.Write8(entry + 5, 4)
+    ram.Write8(entry + 6, ioApic)
+    ram.Write8(entry + 7, 16)
+    entry += 8
+    count += 1
     ram.Write8(entry, 4)
     ram.Write8(entry + 1, 3)
     ram.Write16(entry + 2, 0)
-    ram.Write8(entry + 4, 0)
+    ram.Write8(entry + 4, 1)
     ram.Write8(entry + 5, 0)
     ram.Write8(entry + 6, 255)
     ram.Write8(entry + 7, 0)
@@ -586,7 +599,7 @@ fn x86ProcessorTable(ram Ram, processors u32) void {
     ram.Write8(entry, 4)
     ram.Write8(entry + 1, 1)
     ram.Write16(entry + 2, 0)
-    ram.Write8(entry + 4, 0)
+    ram.Write8(entry + 4, 1)
     ram.Write8(entry + 5, 0)
     ram.Write8(entry + 6, 255)
     ram.Write8(entry + 7, 1)

@@ -50,6 +50,36 @@ struct Ram {
         self.locate(address, 4).Peek32(self.offsetIn(address))
     }
 
+    fn Read64(self, address u64) u64 {
+        self.locate(address, 8).Peek64(self.offsetIn(address))
+    }
+
+    // Returns the guest RAM from `address` for `length` bytes, or None
+    // when any of it lies outside RAM.
+    fn Span(self, address u64, length u64) Option<Block> {
+        if address < self.low.size && length <= self.low.size - address {
+            return .Some(Block { base = self.low.At(address, length) size = length })
+        }
+        if address < self.highStart return .None
+        const offset = address - self.highStart
+        if offset < self.high.size && length <= self.high.size - offset {
+            return .Some(Block { base = self.high.At(offset, length) size = length })
+        }
+        .None
+    }
+
+    // Describes the mapping as plain addresses, so another thread can
+    // reach the same guest RAM through RamAt.
+    fn Layout(self) RamLayout {
+        RamLayout {
+            Low = pointerAddress(self.low.base)
+            LowSize = self.low.size
+            High = pointerAddress(self.high.base)
+            HighSize = self.high.size
+            HighStart = self.highStart
+        }
+    }
+
     fn WriteText(self, address u64, value String) void {
         const length = u64.From(len(value))
         self.locate(address, length + 1).PokeText(self.offsetIn(address), value)
@@ -111,4 +141,20 @@ fn OpenRead(path String) Result<OpenedFile, String> {
         return .Err(path + ": " + linux.Describe(error))
     }
     .Ok(OpenedFile { Descriptor = descriptor Size = size })
+}
+
+struct RamLayout {
+    Low u64
+    LowSize u64
+    High u64
+    HighSize u64
+    HighStart u64
+}
+
+fn RamAt(layout RamLayout) Ram {
+    Ram {
+        low = Block { base = pointerAt(layout.Low) size = layout.LowSize }
+        high = Block { base = pointerAt(layout.High) size = layout.HighSize }
+        highStart = layout.HighStart
+    }
 }
