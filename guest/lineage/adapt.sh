@@ -41,5 +41,14 @@ if [ -s "$work/dlkm.rc" ]; then
     replace /etc/init dlkm_loader_mainline.rc "$work/dlkm.rc" u:object_r:vendor_configs_file:s0 0100644
 fi
 
+cat > "$work/features.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <unavailable-feature name="android.hardware.bluetooth" />
+    <unavailable-feature name="android.hardware.bluetooth_le" />
+</permissions>
+EOF
+replace /etc/permissions sinty-microvm.xml "$work/features.xml" u:object_r:vendor_configs_file:s0 0100644
+
 e2fsck -fn "$work/vendor.img" >/dev/null 2>&1
 dd if="$work/vendor.img" of="$disk" bs=512 seek="$start" conv=notrunc status=none
