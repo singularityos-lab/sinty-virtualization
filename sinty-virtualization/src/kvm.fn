@@ -3,8 +3,6 @@ package sinty.virtualization
 import linux
 import std.format
 
-// Returns the number of a KVM request: `direction` is 0 for none, 1 for
-// write, 2 for read and 3 for both.
 fn kvmRequest(direction u64, number u64, size u64) u64 {
     direction * 1073741824 + size * 65536 + 44544 + number
 }

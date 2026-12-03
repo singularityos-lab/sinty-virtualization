@@ -10,14 +10,13 @@ extern c fn installSignal(number i32, handler extern c fn(i32) void) u64 as sign
 
 extern c fn onAlarm(number i32) void as sinty_virtualization_alarm {}
 
-// What the command line asked for.
 struct options {
     boot LinuxBoot
     memory u64
     window bool
     width u32
     height u32
-    shots String
+    control String
     failure String
 }
 
@@ -52,7 +51,7 @@ fn parseOptions(args [String]) own options {
         window = false
         width = 1280
         height = 800
-        shots = ""
+        control = ""
         failure = ""
     }
     const count = len(args)
@@ -83,7 +82,7 @@ fn parseOptions(args [String]) own options {
             continue
         }
         if name == "--control" {
-            parsed.shots = value
+            parsed.control = value
             continue
         }
         if name == "--memory" {
@@ -162,10 +161,10 @@ fn main(args [String]) i32 {
         return fail(reason)
     }
     var machine = opened
-    X86Prepare(machine) else reason {
+    archPrepare(machine) else reason {
         return fail(reason)
     }
-    const ram = NewRam(parsed.memory * 1048576, X86HoleStart()) else reason {
+    const ram = NewRam(parsed.memory * 1048576, archHoleStart()) else reason {
         return fail(reason)
     }
     machine.AddMemory(0, 0, ram.low) else reason {
@@ -185,11 +184,11 @@ fn main(args [String]) i32 {
             return fail("framebuffer: " + format.I32(code))
         }
         framebuffer = mapped
-        machine.AddMemory(2, X86FramebufferAddress(), framebuffer) else reason {
+        machine.AddMemory(2, archFramebufferAddress(), framebuffer) else reason {
             return fail(reason)
         }
         screen = .Some(FramebufferMode {
-            Address = X86FramebufferAddress()
+            Address = archFramebufferAddress()
             Width = parsed.width
             Height = parsed.height
             Stride = stride
@@ -198,10 +197,10 @@ fn main(args [String]) i32 {
     CreateVcpu(&machine) else reason {
         return fail(reason)
     }
-    const entry = X86LoadLinux(ram, &parsed.boot, screen) else reason {
+    const entry = archLoadLinux(ram, &parsed.boot, screen) else reason {
         return fail(reason)
     }
-    X86StartVcpu(machine, ram, entry) else reason {
+    archStart(machine, ram, entry) else reason {
         return fail(reason)
     }
     var window = NoWindow()
@@ -213,7 +212,7 @@ fn main(args [String]) i32 {
     }
     startTicks()
     const control = Control {
-        directory = text.Copy(parsed.shots)
+        directory = text.Copy(parsed.control)
         width = parsed.width
         height = parsed.height
         checked = 0

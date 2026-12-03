@@ -207,7 +207,6 @@ struct Ps2 {
         self.push(250, true)
     }
 
-    // Puts a controller answer in the output buffer.
     fn reply(&self, value u8) void {
         self.push(value, false)
     }

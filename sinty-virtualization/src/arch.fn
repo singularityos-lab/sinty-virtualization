@@ -1,0 +1,21 @@
+package sinty.virtualization
+
+fn archPrepare(machine Machine) Result<void, String> {
+    X86Prepare(machine)
+}
+
+fn archHoleStart() u64 {
+    X86HoleStart()
+}
+
+fn archFramebufferAddress() u64 {
+    X86FramebufferAddress()
+}
+
+fn archLoadLinux(ram Ram, &boot LinuxBoot, screen Option<FramebufferMode>) Result<u64, String> {
+    X86LoadLinux(ram, &boot, screen)
+}
+
+fn archStart(machine Machine, ram Ram, entry u64) Result<void, String> {
+    X86StartVcpu(machine, ram, entry)
+}

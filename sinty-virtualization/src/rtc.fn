@@ -43,7 +43,6 @@ fn rtcRegister(index u8) u8 {
     0
 }
 
-// Returns a day count since 1970 as year * 10000 + month * 100 + day.
 fn civilDate(days u64) u64 {
     const shifted = days + 719468
     const era = shifted / 146097
@@ -71,7 +70,6 @@ fn hostSeconds() u64 {
     seconds
 }
 
-// Returns the monotonic clock in microseconds.
 fn monotonicMicroseconds() u64 {
     const slot = NewBlock(16)
     // SAFETY: the block holds one struct timespec.

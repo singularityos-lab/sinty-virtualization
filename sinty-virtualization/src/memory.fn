@@ -9,8 +9,6 @@ struct Ram {
     high Block
     highStart u64
 
-    // Returns the host block and offset holding `length` bytes at a guest
-    // address, panicking when they are not RAM.
     fn locate(self, address u64, length u64) Block {
         if address < self.low.size && length <= self.low.size - address return self.low
         if address >= self.highStart && address - self.highStart < self.high.size {

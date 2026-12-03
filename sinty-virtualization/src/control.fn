@@ -112,7 +112,6 @@ fn screenScaled(value u64, size u32) u32 {
     narrow32(value * 65535 / limit)
 }
 
-// Returns the field of a line at an index, fields split by spaces.
 fn fieldOf(line String, index u64) String {
     const length = u64.From(len(line))
     var at u64 = 0

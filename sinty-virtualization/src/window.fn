@@ -321,7 +321,6 @@ struct Window {
     }
 }
 
-// Returns the bit of a Linux button code: left, right, middle.
 fn buttonBit(button u32) u32 {
     if button == 272 return 1
     if button == 273 return 2

@@ -9,10 +9,6 @@ import wayland
 extern c fn zeroedMemory(count usize, size usize) *void as calloc
 extern c fn releaseMemory(memory *void) void as free
 
-// Drives a compositor from outside for tests: `shot FILE` writes the
-// first output as a PPM picture, `click X Y W H` and `move X Y W H` move
-// the pointer within an output of W by H and click, `drag X Y TOX TOY W H`
-// drags, `key CODE` presses and releases a key.
 struct session {
     connection own wayland.Connection
     registry u32

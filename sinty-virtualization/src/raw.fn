@@ -170,7 +170,6 @@ fn addressPointer(address isize) *u8 {
     }
 }
 
-// Returns the integer address of a pointer.
 fn pointerAddress(at *u8) u64 {
     // SAFETY: the slot is allocated and freed here; it reinterprets a pointer as an integer.
     unsafe {

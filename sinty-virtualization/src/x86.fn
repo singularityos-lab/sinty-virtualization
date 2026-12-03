@@ -4,9 +4,6 @@ import linux
 import std.collections
 import std.text
 
-// The x86-64 side of the monitor: the in-kernel interrupt controller
-// and timer, the CPUID table, long mode, and the Linux boot protocol.
-
 fn x86ZeroPage() u64 {
     28672
 }
@@ -49,7 +46,6 @@ fn X86Prepare(machine Machine) Result<void, String> {
     .Ok
 }
 
-// Gives the vCPU the host's supported CPUID table, marked as a guest.
 fn x86SetCpuid(machine Machine) Result<void, String> {
     const count u64 = 128
     const table = NewBlock(8 + count * 40)
@@ -193,7 +189,6 @@ fn alignUp(value u64, unit u64) u64 {
     (value + unit - 1) / unit * unit
 }
 
-// Writes newc cpio entries into guest memory, from `at` on.
 struct cpioWriter {
     ram Ram
     at u64
@@ -294,8 +289,6 @@ struct InitrdPlace {
     Size u64
 }
 
-// Places the initial RAM disk, with the extra files appended as a cpio
-// archive, ending below `limit`.
 fn x86LoadInitrd(ram Ram, &boot LinuxBoot, limit u64) Result<InitrdPlace, String> {
     var base u64 = 0
     if boot.Initrd != "" {

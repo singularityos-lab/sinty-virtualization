@@ -73,8 +73,6 @@ fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result
     written
 }
 
-// Returns the byte of the picture at a column of a PNG row, where column 0
-// is the filter byte and each pixel gives red, green and blue.
 fn rowByte(pixels Block, row u64, column u64, stride u32) u8 {
     if column == 0 return 0
     const pixel = pixels.Peek32(row * u64.From(stride) + (column - 1) / 3 * 4)
@@ -84,8 +82,6 @@ fn rowByte(pixels Block, row u64, column u64, stride u32) u8 {
     narrow8(u64.From(pixel))
 }
 
-// Writes the rows as a zlib stream of stored blocks from `at`, with its
-// checksum, and returns where it ends.
 fn storedRows(out Block, start u64, pixels Block, width u32, height u32, stride u32) u64 {
     const rowBytes = u64.From(width) * 3 + 1
     var at = start
