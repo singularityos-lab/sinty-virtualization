@@ -49,7 +49,8 @@ sinty-virtualization --kernel bzImage --initrd initrd.img \
 drive the guest: a file named `request` in DIR asks for a screen dump in
 `DIR/latest.png`, and a file named `input` holds lines run every quarter of a
 second: `move X Y`, `press X Y`, `release X Y`, `key CODE` with a Linux key code,
-and `wait`.
+and `wait`. With `--control` and no `--window` the guest still gets a screen,
+so screen dumps work on machines without a display.
 
 ### Android-x86
 

@@ -193,7 +193,7 @@ fn main(args [String]) i32 {
     }
     var screen Option<FramebufferMode> = .None
     var framebuffer = emptyBlock()
-    if parsed.window {
+    if parsed.window || parsed.control != "" {
         const mapped = addFramebuffer(machine, parsed.width, parsed.height) else reason {
             return fail(reason)
         }
