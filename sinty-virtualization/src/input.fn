@@ -1,0 +1,200 @@
+package sinty.virtualization
+
+// Input from the host for the Sinty input device: a contact on the
+// screen, with `X` and `Y` from 0 to 65535, or a key by its Linux code.
+struct InputReport {
+    Touch bool
+    X u32
+    Y u32
+    Down bool
+    Key u32
+}
+
+fn inputDeviceTouch() u64 {
+    0
+}
+
+fn inputDeviceKeyboard() u64 {
+    1
+}
+
+fn inputBacklogLimit() u64 {
+    1024
+}
+
+// The Sinty input device, the same on every architecture: a direct
+// multi-touch screen and a keyboard. The driver gives it a ring of 8-byte
+// entries in guest memory; each entry holds the device, the Linux event
+// type, code and value, so the driver hands it to its input layer as is.
+//
+// Registers, 32 bits each: 0 version, 4 features (bit 0 touchscreen,
+// bit 1 keyboard), 8 and 12 ring address, 16 ring entries, 20 control
+// (bit 0 enabled), 24 producer, 28 consumer, 32 status (bit 0 events
+// written, cleared by reading), 36 touch slots.
+struct SintyInput {
+    ram Ram
+    machine Machine
+    line u32
+    ring u64
+    entries u32
+    enabled bool
+    producer u32
+    consumer u32
+    status u32
+    asserted bool
+    touching bool
+    contact u32
+    backlog Block
+    first u64
+    count u64
+
+    fn Read(&self, offset u64, size u64) u64 {
+        discard size
+        if offset == 0 return 1
+        if offset == 4 return 3
+        if offset == 8 return u64.From(lowHalf(self.ring))
+        if offset == 12 return u64.From(highHalf(self.ring))
+        if offset == 16 return u64.From(self.entries)
+        if offset == 20 return 1 if self.enabled else 0
+        if offset == 24 return u64.From(self.producer)
+        if offset == 28 return u64.From(self.consumer)
+        if offset == 36 return 10
+        if offset != 32 return 0
+        const value = u64.From(self.status)
+        self.status = 0
+        self.Signal()
+        value
+    }
+
+    fn Write(&self, offset u64, size u64, value u64) void {
+        discard size
+        const word = lowHalf(value)
+        if offset == 8 {
+            self.ring = withHalf(self.ring, false, word)
+            return
+        }
+        if offset == 12 {
+            self.ring = withHalf(self.ring, true, word)
+            return
+        }
+        if offset == 16 {
+            self.entries = word
+            return
+        }
+        if offset == 20 {
+            self.enable((word & 1) != 0)
+            return
+        }
+        if offset == 28 {
+            self.consumer = word
+            self.Flush()
+        }
+    }
+
+    fn enable(&self, wanted bool) void {
+        self.enabled = wanted && self.entries > 0 && (self.entries & (self.entries - 1)) == 0
+        self.producer = 0
+        self.consumer = 0
+        self.status = 0
+        self.Signal()
+    }
+
+    // Turns a report into events: a contact becomes slot 0 with a new
+    // tracking id when it starts, its position while it lasts and -1 when
+    // it ends; a key becomes a press and a release.
+    fn Report(&self, report InputReport) void {
+        if !report.Touch {
+            self.push(inputDeviceKeyboard(), 1, report.Key, 1 if report.Down else 0)
+            self.push(inputDeviceKeyboard(), 0, 0, 0)
+            self.Flush()
+            return
+        }
+        if !self.touching && !report.Down return
+        const touch = inputDeviceTouch()
+        if report.Down && !self.touching {
+            self.contact = (self.contact + 1) % 65536
+            self.push(touch, 3, 47, 0)
+            self.push(touch, 3, 57, self.contact)
+            self.push(touch, 1, 330, 1)
+        }
+        if report.Down {
+            self.push(touch, 3, 53, report.X)
+            self.push(touch, 3, 54, report.Y)
+            self.push(touch, 3, 0, report.X)
+            self.push(touch, 3, 1, report.Y)
+        }
+        if !report.Down {
+            self.push(touch, 3, 47, 0)
+            self.push(touch, 3, 57, 4294967295)
+            self.push(touch, 1, 330, 0)
+        }
+        self.push(touch, 0, 0, 0)
+        self.touching = report.Down
+        self.Flush()
+    }
+
+    fn push(&self, device u64, kind u32, code u32, value u32) void {
+        if self.count == inputBacklogLimit() {
+            self.first = (self.first + 1) % inputBacklogLimit()
+            self.count -= 1
+        }
+        const slot = (self.first + self.count) % inputBacklogLimit()
+        const entry = device + u64.From(kind) * 256 + u64.From(code) * 65536 +
+            u64.From(value) * 4294967296
+        self.backlog.Poke64(slot * 8, entry)
+        self.count += 1
+    }
+
+    // Copies waiting events into the ring while it has room, then raises
+    // the interrupt if any went in.
+    fn Flush(&self) void {
+        if !self.enabled return
+        var wrote = false
+        const room = u64.From(self.entries)
+        while self.count > 0 && inputInFlight(self.producer, self.consumer) < room {
+            const at = self.ring + u64.From(self.producer & (self.entries - 1)) * 8
+            self.ram.Write64(at, self.backlog.Peek64(self.first * 8))
+            self.first = (self.first + 1) % inputBacklogLimit()
+            self.count -= 1
+            self.producer = narrow32((u64.From(self.producer) + 1) % 4294967296)
+            wrote = true
+        }
+        if wrote {
+            self.status = self.status | 1
+        }
+        self.Signal()
+    }
+
+    fn Signal(&self) void {
+        const level = self.status != 0
+        if level == self.asserted return
+        self.asserted = level
+        self.machine.Line(self.line, level)
+    }
+}
+
+// How many ring entries the driver has not consumed yet, with both
+// counters wrapping at 32 bits.
+fn inputInFlight(producer u32, consumer u32) u64 {
+    (u64.From(producer) + 4294967296 - u64.From(consumer)) % 4294967296
+}
+
+fn NewSintyInput(machine Machine, ram Ram, line u32) SintyInput {
+    SintyInput {
+        ram = ram
+        machine = machine
+        line = line
+        ring = 0
+        entries = 0
+        enabled = false
+        producer = 0
+        consumer = 0
+        status = 0
+        asserted = false
+        touching = false
+        contact = 0
+        backlog = NewBlock(inputBacklogLimit() * 8)
+        first = 0
+        count = 0
+    }
+}

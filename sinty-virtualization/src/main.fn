@@ -12,6 +12,7 @@ struct options {
     memory u64
     processors u32
     window bool
+    sintyInput bool
     width u32
     height u32
     order PixelOrder
@@ -25,7 +26,8 @@ fn usage() String {
     "usage: sinty-virtualization --kernel BZIMAGE [--initrd FILE] [--append CMDLINE]\n" +
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
         "         [--pixel-order xrgb|xbgr]\n" +
-        "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n"
+        "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
+        "         [--sinty-input]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -52,6 +54,7 @@ fn parseOptions(args [String]) own options {
         memory = 4096
         processors = 0
         window = false
+        sintyInput = false
         width = 1280
         height = 800
         order = .Xrgb
@@ -66,6 +69,11 @@ fn parseOptions(args [String]) own options {
         const name = text.Copy(args[index])
         if name == "--window" {
             parsed.window = true
+            index += 1
+            continue
+        }
+        if name == "--sinty-input" {
+            parsed.sintyInput = true
             index += 1
             continue
         }
@@ -262,8 +270,20 @@ fn main(args [String]) i32 {
         sender as busSender
         receiver as busReceiver
     } = channel<Exit>(64)
+    const Channel {
+        sender as inputSender
+        receiver as inputReceiver
+    } = channel<InputReport>(256)
     const pool = worker.NewPool(u64.From(processors) + 2)
-    pool.Start(spawn runPci(machine, ram.Layout(), first, second, $busReceiver))
+    pool.Start(spawn runPci(
+            machine,
+            ram.Layout(),
+            first,
+            second,
+            parsed.sintyInput,
+            $busReceiver,
+            $inputReceiver
+        ))
     var index u32 = 0
     while index < processors {
         const vcpu = prepareVcpu(machine, index, ram, entry) else reason {
@@ -279,6 +299,8 @@ fn main(args [String]) i32 {
         $window,
         framebuffer,
         $control,
+        NewDevices(parsed.sintyInput),
+        $inputSender,
         $exitReceiver,
         $wakeReceiver,
         $resumeSender
@@ -458,13 +480,15 @@ task drive(
     $window own Window,
     framebuffer Block,
     $control Control,
+    $prepared Devices,
+    $inputs Sender<InputReport>,
     $exits Receiver<Exit>,
     $wakes Receiver<void>,
     $resumes Sender<bool>
 ) i32 {
     var shown = window
     var driver = control
-    var devices = NewDevices()
+    var devices = prepared
     var stdinOpen = true
     var lastReport u64 = 0
     var bitmap = emptyBlock()
@@ -535,6 +559,18 @@ task drive(
             report(shown)
         }
         driver.Poll(now, framebuffer, &devices)
+        var sending = true
+        while sending {
+            match devices.TakeReport() {
+                Some(report): {
+                    const sent = inputs.send(report)
+                    discard sent
+                }
+                None: {
+                    sending = false
+                }
+            }
+        }
         devices.Signal(machine)
     }
     0

@@ -526,8 +526,9 @@ fn x86TableText(ram Ram, at u64, value String, width u64) void {
     }
 }
 
-// Writes an MP configuration table that lists every vCPU, the I/O APIC
-// and the ISA interrupts, in the BIOS area the kernel searches.
+// Writes an MP configuration table that lists every vCPU, the I/O APIC,
+// the ISA interrupts and PCI slots 1 and 2, in the BIOS area the kernel
+// searches.
 fn x86ProcessorTable(ram Ram, processors u32) void {
     const pointer u64 = 983040
     const table = pointer + 16
@@ -580,15 +581,19 @@ fn x86ProcessorTable(ram Ram, processors u32) void {
         count += 1
         line += 1
     }
-    ram.Write8(entry, 3)
-    ram.Write8(entry + 1, 0)
-    ram.Write16(entry + 2, 13)
-    ram.Write8(entry + 4, 0)
-    ram.Write8(entry + 5, 4)
-    ram.Write8(entry + 6, ioApic)
-    ram.Write8(entry + 7, 16)
-    entry += 8
-    count += 1
+    var slot u8 = 1
+    while slot <= 2 {
+        ram.Write8(entry, 3)
+        ram.Write8(entry + 1, 0)
+        ram.Write16(entry + 2, 13)
+        ram.Write8(entry + 4, 0)
+        ram.Write8(entry + 5, slot * 4)
+        ram.Write8(entry + 6, ioApic)
+        ram.Write8(entry + 7, 15 + slot)
+        entry += 8
+        count += 1
+        slot += 1
+    }
     ram.Write8(entry, 4)
     ram.Write8(entry + 1, 3)
     ram.Write16(entry + 2, 0)

@@ -7,6 +7,11 @@ struct Devices {
     rtc Rtc
     serialLine bool
     pointer VmMouse
+    sintyInput bool
+    touching bool
+    reports Block
+    firstReport u64
+    reportCount u64
 
     fn In(&self, port u64, size u64) u32 {
         if port >= 1016 && port <= 1023 return u32.From(self.serial.Read(port - 1016))
@@ -35,8 +40,16 @@ struct Devices {
     // Moves the pointer: to `x` and `y`, from 0 to 65535 across the
     // screen, when the guest reads absolute positions, or else by `dx`
     // and `dy` pixels. `buttons` holds left, right and middle in bits 0 to
-    // 2.
+    // 2. With the Sinty input device the left button is a contact on its
+    // touchscreen.
     fn Pointer(&self, x u32, y u32, dx i32, dy i32, buttons u32, wheel i32) void {
+        if self.sintyInput {
+            const down = (buttons & 1) != 0
+            if !down && !self.touching return
+            self.touching = down
+            self.queue(InputReport { Touch = true X = x Y = y Down = down Key = 0 })
+            return
+        }
         if self.pointer.Active() {
             var held u32 = 0
             if (buttons & 1) != 0 {
@@ -54,8 +67,41 @@ struct Devices {
         self.ps2.Motion(dx, dy, narrow8(u64.From(buttons & 7)), wheel)
     }
 
+    fn queue(&self, report InputReport) void {
+        if self.reportCount == reportLimit() {
+            self.firstReport = (self.firstReport + 1) % reportLimit()
+            self.reportCount -= 1
+        }
+        const at = (self.firstReport + self.reportCount) % reportLimit() * 20
+        self.reports.Poke32(at, 1 if report.Touch else 0)
+        self.reports.Poke32(at + 4, report.X)
+        self.reports.Poke32(at + 8, report.Y)
+        self.reports.Poke32(at + 12, 1 if report.Down else 0)
+        self.reports.Poke32(at + 16, report.Key)
+        self.reportCount += 1
+    }
+
+    // Takes the oldest input the Sinty input device has not been given.
+    fn TakeReport(&self) Option<InputReport> {
+        if self.reportCount == 0 return .None
+        const at = self.firstReport * 20
+        self.firstReport = (self.firstReport + 1) % reportLimit()
+        self.reportCount -= 1
+        .Some(InputReport {
+            Touch = self.reports.Peek32(at) != 0
+            X = self.reports.Peek32(at + 4)
+            Y = self.reports.Peek32(at + 8)
+            Down = self.reports.Peek32(at + 12) != 0
+            Key = self.reports.Peek32(at + 16)
+        })
+    }
+
     // Presses or releases a key by its Linux input code.
     fn Key(&self, key u32, pressed bool) void {
+        if self.sintyInput {
+            self.queue(InputReport { Touch = false X = 0 Y = 0 Down = pressed Key = key })
+            return
+        }
         const scan = ScanCodeOf(key)
         if scan.Code == 0 return
         self.ps2.Key(scan.Code, scan.Extended, pressed)
@@ -89,12 +135,21 @@ fn allOnes(size u64) u32 {
     4294967295
 }
 
-fn NewDevices() Devices {
+fn reportLimit() u64 {
+    256
+}
+
+fn NewDevices(sintyInput bool) Devices {
     Devices {
         serial = NewSerial()
         ps2 = NewPs2()
         rtc = Rtc { index = 0 nmi = 0 }
         serialLine = false
         pointer = NewVmMouse()
+        sintyInput = sintyInput
+        touching = false
+        reports = NewBlock(reportLimit() * 20)
+        firstReport = 0
+        reportCount = 0
     }
 }

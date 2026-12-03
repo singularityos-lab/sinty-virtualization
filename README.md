@@ -19,6 +19,11 @@ separate windows for guest apps are not implemented yet.
 - i8042 keyboard controller with a PS/2 keyboard
 - CMOS real time clock
 - VMware backdoor absolute pointer
+- with `--sinty-input`, the Sinty input device in PCI slot 2: a direct
+  multi-touch screen and a keyboard that work the same on every
+  architecture. The guest kernel needs `CONFIG_INPUT_SINTY`. The window's
+  left button and the control directory's `press` and `release` become
+  contacts, and keys go to its keyboard instead of PS/2
 - in-kernel local APICs, I/O APIC and PIT, described to the guest by an MP table
 - linear framebuffer, shown in a Wayland window; only the rows the guest wrote
   since the last frame are copied
