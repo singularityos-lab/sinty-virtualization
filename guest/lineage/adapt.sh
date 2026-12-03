@@ -14,7 +14,6 @@ size=$(echo "$layout" | sed 's/.*size= *\([0-9]*\).*/\1/')
 dd if="$disk" of="$work/vendor.img" bs=512 skip="$start" count="$size" status=none
 
 debugfs -R "dump /etc/selinux/vendor_file_contexts $work/contexts" "$work/vendor.img" 2>/dev/null
-debugfs -R "dump /build.prop $work/build.prop" "$work/vendor.img" 2>/dev/null
 
 append() {
     grep -qxF "$2" "$1" || printf '%s\n' "$2" >> "$1"
@@ -35,7 +34,6 @@ ea_set $2 security.selinux $4\\000
 EOF
 }
 replace /etc/selinux vendor_file_contexts "$work/contexts" u:object_r:vendor_configs_file:s0 0100644
-replace / build.prop "$work/build.prop" u:object_r:vendor_file:s0 0100600
 
 e2fsck -fn "$work/vendor.img" >/dev/null 2>&1
 dd if="$work/vendor.img" of="$disk" bs=512 seek="$start" conv=notrunc status=none
