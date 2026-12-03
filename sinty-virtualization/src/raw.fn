@@ -197,3 +197,10 @@ fn textByte(value String, at u64) u8 {
         Err(error): 0
     }
 }
+
+fn emptyBlock() Block {
+    // SAFETY: a block of size zero is never dereferenced; At refuses every access.
+    unsafe {
+        return Block { base = null<*u8>() size = 0 }
+    }
+}

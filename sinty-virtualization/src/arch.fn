@@ -12,10 +12,19 @@ fn archFramebufferAddress() u64 {
     X86FramebufferAddress()
 }
 
-fn archLoadLinux(ram Ram, &boot LinuxBoot, screen Option<FramebufferMode>) Result<u64, String> {
-    X86LoadLinux(ram, &boot, screen)
+fn archLoadLinux(
+    ram Ram,
+    &boot LinuxBoot,
+    screen Option<FramebufferMode>,
+    processors u32
+) Result<u64, String> {
+    X86LoadLinux(ram, &boot, screen, processors)
 }
 
-fn archStart(machine Machine, ram Ram, entry u64) Result<void, String> {
-    X86StartVcpu(machine, ram, entry)
+fn archPrepareVcpu(machine Machine, vcpu Vcpu) Result<void, String> {
+    X86PrepareVcpu(machine, vcpu)
+}
+
+fn archStart(vcpu Vcpu, ram Ram, entry u64) Result<void, String> {
+    X86StartVcpu(vcpu, ram, entry)
 }

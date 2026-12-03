@@ -1,0 +1,167 @@
+package sinty.virtualization
+
+import std.format
+
+// A port access a vCPU hands to the device model, or the reason it
+// stopped. `Answer` takes the value read and, for the pointer backdoor,
+// the registers the device wrote.
+struct Exit {
+    Stopped bool
+    Reason String
+    Write bool
+    Port u32
+    Size u32
+    Value u32
+    Backdoor bool
+    Rax u64
+    Rbx u64
+    Rcx u64
+    Rdx u64
+    Answer Sender<Answer>
+}
+
+struct Answer {
+    Value u32
+    Rbx u64
+    Rcx u64
+    Rdx u64
+}
+
+fn portExit(port u64, size u64, $answers Sender<Answer>) Exit {
+    Exit {
+        Stopped = false
+        Reason = ""
+        Write = false
+        Port = narrow32(port)
+        Size = narrow32(size)
+        Value = 0
+        Backdoor = false
+        Rax = 0
+        Rbx = 0
+        Rcx = 0
+        Rdx = 0
+        Answer = answers
+    }
+}
+
+fn stopExit($reason String, $answers Sender<Answer>) Exit {
+    var exit = portExit(0, 0, $answers)
+    exit.Stopped = true
+    exit.Reason = $reason
+    exit
+}
+
+fn stopReason(reason u32, area Block) String {
+    if reason == ExitShutdown() || reason == ExitSystemEvent() {
+        return "guest stopped (" + format.U32(reason) + ")"
+    }
+    if reason == ExitFailEntry() || reason == ExitInternal() {
+        const detail = format.U32(area.Peek32(32))
+        return "vCPU failed with exit " + format.U32(reason) + " suberror " + detail
+    }
+    ""
+}
+
+// Runs one vCPU on the thread of its task. Port accesses go to the
+// device model through `exits` and wait for its answer; everything else
+// stays in the kernel.
+task runVcpu(vcpu Vcpu, $exits Sender<Exit>) void {
+    const Channel {
+        sender as answers
+        receiver as replies
+    } = channel<Answer>(1)
+    const mapping = mapRunner(vcpu)
+    var failure = ""
+    var mapped = runner { descriptor = vcpu.Descriptor run = emptyBlock() }
+    match mapping {
+        Ok(found): {
+            mapped = found
+        }
+        Err(reason): {
+            failure = reason
+        }
+    }
+    if failure != "" {
+        const told = exits.send(stopExit($failure, answers.clone()))
+        discard told
+        return
+    }
+    while true {
+        const reason = mapped.Run()
+        if reason == ExitMmio() {
+            mmioExit(mapped.run)
+            continue
+        }
+        if reason == ExitInterrupted() {
+            continue
+        }
+        if reason != ExitIo() {
+            const stopped = stopReason(reason, mapped.run)
+            if stopped == "" {
+                continue
+            }
+            const told = exits.send(stopExit($stopped, answers.clone()))
+            discard told
+            return
+        }
+        const area = mapped.run
+        const direction = area.Peek8(32)
+        const size = u64.From(area.Peek8(33))
+        const port = u64.From(area.Peek16(34))
+        const count = u64.From(area.Peek32(36))
+        const offset = area.Peek64(40)
+        const backdoor = direction == 0 && port == 22104 && size == 4
+        var index u64 = 0
+        while index < count {
+            const at = offset + index * size
+            var exit = portExit(port, size, answers.clone())
+            if direction == 1 {
+                exit.Write = true
+                exit.Value = loadSized(area, at, size)
+            }
+            var registers = emptyBlock()
+            if backdoor {
+                registers = vcpuRegisters(vcpu.Descriptor)
+                exit.Backdoor = true
+                exit.Rax = registers.Peek64(0)
+                exit.Rbx = registers.Peek64(8)
+                exit.Rcx = registers.Peek64(16)
+                exit.Rdx = registers.Peek64(24)
+            }
+            const sent = exits.send($exit)
+            match sent {
+                Ok: {}
+                Err(error): {
+                    discard error
+                    return
+                }
+            }
+            const got = replies.receive()
+            match got {
+                Ok(answer): {
+                    if direction == 0 {
+                        storeSized(area, at, size, answer.Value)
+                    }
+                    if backdoor {
+                        registers.Poke64(0, u64.From(answer.Value))
+                        registers.Poke64(8, answer.Rbx)
+                        registers.Poke64(16, answer.Rcx)
+                        registers.Poke64(24, answer.Rdx)
+                        discard setVcpuRegisters(vcpu.Descriptor, registers)
+                        FreeBlock(registers)
+                    }
+                }
+                Err(error): {
+                    discard error
+                    return
+                }
+            }
+            index += 1
+        }
+    }
+}
+
+fn mmioExit(area Block) void {
+    if area.Peek8(52) != 0 return
+    area.Poke64(40, 18446744073709551615)
+}

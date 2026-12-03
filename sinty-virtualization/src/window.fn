@@ -25,6 +25,9 @@ struct Window {
     pool Block
     buffers [2]u32
     busy [2]bool
+    staleFirst [2]u32
+    staleLast [2]u32
+    stale [2]bool
     frameWait u32
     configured bool
     closed bool
@@ -287,20 +290,62 @@ struct Window {
         devices.Key(key, state == 1)
     }
 
-    // Shows the framebuffer when the compositor is ready for a new
-    // frame and a buffer is free.
-    fn Present(&self, framebuffer Block) void {
-        if !self.active || !self.configured || self.Closed() || self.frameWait != 0 return
-        var slot usize = 2
+    // Tells whether the compositor is ready for a new frame and a buffer
+    // is free.
+    fn Ready(self) bool {
+        if !self.active || !self.configured || self.Closed() || self.frameWait != 0 return false
+        !self.busy[0] || !self.busy[1]
+    }
+
+    fn mark(&self, slot usize, first u32, last u32) void {
+        if !self.stale[slot] {
+            self.staleFirst[slot] = first
+            self.staleLast[slot] = last
+            self.stale[slot] = true
+            return
+        }
+        if first < self.staleFirst[slot] {
+            self.staleFirst[slot] = first
+        }
+        if last > self.staleLast[slot] {
+            self.staleLast[slot] = last
+        }
+    }
+
+    fn Descriptor(self) i32 {
+        if !self.active return -1
+        self.connection.Descriptor()
+    }
+
+    fn Stride(self) u32 {
+        self.width * 4
+    }
+
+    fn Height(self) u32 {
+        self.height
+    }
+
+    // Shows the framebuffer after rows `changedFirst` to `changedLast`
+    // changed. Each buffer gets the rows that changed since it was last
+    // filled.
+    fn Present(&self, framebuffer Block, changedFirst u32, changedLast u32) void {
+        if !self.Ready() return
+        var slot usize = 1
         if !self.busy[0] {
             slot = 0
         }
-        if slot == 2 && !self.busy[1] {
-            slot = 1
+        var other usize = 0
+        if slot == 0 {
+            other = 1
         }
-        if slot == 2 return
-        const size = u64.From(self.width) * u64.From(self.height) * 4
-        self.pool.CopyFrom(u64.From(slot) * size, framebuffer, 0, size)
+        self.mark(slot, changedFirst, changedLast)
+        self.mark(other, changedFirst, changedLast)
+        const stride = u64.From(self.width) * 4
+        const size = stride * u64.From(self.height)
+        const start = u64.From(self.staleFirst[slot]) * stride
+        const length = (u64.From(self.staleLast[slot]) + 1) * stride - start
+        self.pool.CopyFrom(u64.From(slot) * size + start, framebuffer, start, length)
+        self.stale[slot] = false
         self.busy[slot] = true
         var attach = wayland.NewRequest(self.surface, 1)
         attach.U32(self.buffers[slot])
@@ -309,15 +354,22 @@ struct Window {
         self.send(&attach)
         var damage = wayland.NewRequest(self.surface, 9)
         damage.I32(0)
-        damage.I32(0)
-        damage.I32(2147483647)
-        damage.I32(2147483647)
+        damage.I32(wholeRow(changedFirst))
+        damage.I32(wholeRow(self.width))
+        damage.I32(wholeRow(changedLast - changedFirst + 1))
         self.send(&damage)
         self.frameWait = self.connection.NewId()
         var frame = wayland.NewRequest(self.surface, 3)
         frame.U32(self.frameWait)
         self.send(&frame)
         self.empty(self.surface, 6)
+    }
+}
+
+fn wholeRow(value u32) i32 {
+    match i32.From(value) {
+        Ok(found): found
+        Err(error): 2147483647
     }
 }
 
@@ -395,6 +447,9 @@ fn NoWindow() own Window {
         pool = Block { base = addressPointer(0) size = 0 }
         buffers = [0, 0]
         busy = [false, false]
+        staleFirst = [0, 0]
+        staleLast = [0, 0]
+        stale = [false, false]
         frameWait = 0
         configured = false
         closed = false
