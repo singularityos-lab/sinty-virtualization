@@ -1,0 +1,88 @@
+# Sinty Virtualization
+
+The virtual machine monitor of Sinty OS. It runs a guest on KVM with a small
+set of emulated PC devices that unmodified guests already drive, and shows the
+guest screen in a Wayland window. There are no virtio devices.
+
+## Status
+
+In development. x86_64 hosts only, one vCPU, guest memory allocated up front.
+The Android-x86 9.0 guest boots to its launcher and runs apps with keyboard and
+pointer input. arm64 hosts, more vCPUs, memory that grows with the guest and
+separate windows for guest apps are not implemented yet.
+
+## Devices
+
+- 16550 serial port on COM1, used as the guest console
+- i8042 keyboard controller with a PS/2 keyboard
+- CMOS real time clock
+- VMware backdoor absolute pointer
+- linear framebuffer, shown in a Wayland window
+
+## Components
+
+- `sinty-virtualization/`: the monitor
+- `sinty-virtualization-probe/`: a Wayland client that takes screenshots and
+  moves the pointer through wlroots protocols, for testing the window on a
+  running compositor
+- `guest/android-x86/`: the patched Android-x86 init and the script that boots
+  Android-x86 in the monitor
+
+## Usage
+
+```sh
+sinty-virtualization --kernel bzImage --initrd initrd.img \
+    --append "console=ttyS0" --memory 2048 --window
+```
+
+`--file GUEST=HOST` appends a host file to the initrd at the guest path.
+`--size WIDTHxHEIGHT` sets the screen size. `--control DIR` lets other programs
+drive the guest: a file named `request` in DIR asks for a screen dump in
+`DIR/latest.png`, and a file named `input` holds lines run every quarter of a
+second: `move X Y`, `press X Y`, `release X Y`, `key CODE` with a Linux key code,
+and `wait`.
+
+### Android-x86
+
+Extract `kernel`, `initrd.img`, `ramdisk.img` and `system.sfs` from the
+Android-x86 9.0-r2 x86_64 ISO into a directory. APK files in its `apps/`
+subdirectory are copied to `/data/local/tmp` in the guest at boot, ready for
+`pm install`.
+
+```sh
+guest/android-x86/run.sh build/sinty-virtualization IMAGES
+```
+
+## Build
+
+Foundation SDK 1.1.0. The monitor needs `/dev/kvm`.
+
+```sh
+foundation build . -o build
+```
+
+## License
+
+GPL-3.0-only, see [LICENSE](LICENSE). Contributions under the [CLA](CLA.md).
+`guest/android-x86/init` comes from Android-x86 and keeps its original license
+header.
+
+## Use of Generative AI
+
+Maintainers may use generative AI tools as assistants while working on Sinty
+Virtualization. Non-trivial assisted commits disclose the tool, model, and scope
+of the work.
+
+AI tools may assist with code comments, documentation, repetitive code, and issue triage. Maintainers make project decisions and review every assisted change before it is merged.
+
+Use these trailers for non-trivial assisted commits:
+
+```plain
+Assisted-by: <tool>:<model-version>
+AI-Scope: <what the tool generated and the prompt or a short prompt summary>
+```
+
+Single-line completions, renames, and formatting changes do not need trailers.
+
+Coding agents must also follow [AGENTS.md](AGENTS.md) before changing files,
+creating commits, or opening pull requests.
