@@ -80,3 +80,52 @@ fn monotonicMicroseconds() u64 {
     FreeBlock(slot)
     value
 }
+
+// The PL031 real-time clock of arm64 guests: a 32-bit count of seconds
+// the guest may set, kept as a difference from the host's clock. The
+// match interrupt is never raised.
+struct Pl031 {
+    difference u64
+    matched u32
+    masked u32
+
+    fn Read(self, offset u64) u32 {
+        if offset == 0 return narrow32((hostSeconds() + self.difference) % 4294967296)
+        if offset == 4 return self.matched
+        if offset == 8 return narrow32((hostSeconds() + self.difference) % 4294967296)
+        if offset == 12 return 1
+        if offset == 16 return self.masked
+        if offset >= 4064 return pl031Identity(offset - 4064)
+        0
+    }
+
+    fn Write(&self, offset u64, value u32) void {
+        if offset == 4 {
+            self.matched = value
+            return
+        }
+        if offset == 8 {
+            const now = hostSeconds() % 4294967296
+            self.difference = (u64.From(value) + 4294967296 - now) % 4294967296
+            return
+        }
+        if offset == 16 {
+            self.masked = value & 1
+        }
+    }
+}
+
+fn pl031Identity(offset u64) u32 {
+    if offset == 0 return 49
+    if offset == 4 return 16
+    if offset == 8 return 4
+    if offset == 16 return 13
+    if offset == 20 return 240
+    if offset == 24 return 5
+    if offset == 28 return 177
+    0
+}
+
+fn NewPl031() Pl031 {
+    Pl031 { difference = 0 matched = 0 masked = 0 }
+}

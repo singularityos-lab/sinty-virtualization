@@ -174,6 +174,7 @@ task runPci(
     var bus = NewPci(3758096384, 3758112768, inputPresent)
     var disk = NewNvme(machine, RamAt(layout), first, second)
     var input = NewSintyInput(machine, RamAt(layout), 17)
+    var clock = NewPl031()
     while true {
         select {
             const got = requests.receive(): {
@@ -203,7 +204,16 @@ task runPci(
                 const size = u64.From(Size)
                 var answer = Answer { Value = 0 Rbx = 0 Rcx = 0 Rdx = 0 }
                 if Mmio {
-                    answer.Value = memoryAccess(&bus, &disk, &input, Write, Address, size, Value)
+                    answer.Value = memoryAccess(
+                        &bus,
+                        &disk,
+                        &input,
+                        &clock,
+                        Write,
+                        Address,
+                        size,
+                        Value
+                    )
                 }
                 if !Mmio && Write {
                     bus.Out(u64.From(Port), size, narrow32(Value & 4294967295))
@@ -235,6 +245,7 @@ fn memoryAccess(
     &bus Pci,
     &disk Nvme,
     &input SintyInput,
+    &clock Pl031,
     write bool,
     address u64,
     size u64,
@@ -243,6 +254,13 @@ fn memoryAccess(
     var unclaimed u64 = u64.From(allOnes(size))
     if size == 8 {
         unclaimed = 18446744073709551615
+    }
+    if address >= Arm64ClockBase() && address - Arm64ClockBase() < 4096 {
+        if write {
+            clock.Write(address - Arm64ClockBase(), narrow32(value & 4294967295))
+            return 0
+        }
+        return u64.From(clock.Read(address - Arm64ClockBase()))
     }
     if address >= Arm64EcamBase() && address - Arm64EcamBase() < Arm64EcamSize() {
         const ecam = address - Arm64EcamBase()

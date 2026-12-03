@@ -11,7 +11,7 @@ host processor unless `--processors` says otherwise. Guest memory is mapped
 without a reservation and filled as the guest touches it, but memory the guest
 frees is not given back to the host yet. The Android-x86 9.0 guest boots to its
 launcher and runs apps with keyboard and pointer input. An arm64 guest boots
-with its disk and the Sinty input device; it has no real time clock yet.
+with its disk, the Sinty input device and its clock.
 Separate windows for guest apps are not implemented yet.
 
 ## Devices
@@ -45,6 +45,7 @@ On x86_64 only:
 
 On arm64 only:
 
+- PL031 real time clock at 0xf0001000, reading the host's clock
 - in-kernel GICv3 with its distributor at 0xf2000000 and redistributors from
   0xf2100000, the architected timer and PSCI 0.2; the monitor writes the
   device tree that describes them

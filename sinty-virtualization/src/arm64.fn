@@ -12,6 +12,10 @@ fn Arm64SerialBase() u64 {
     4026531840
 }
 
+fn Arm64ClockBase() u64 {
+    4026535936
+}
+
 fn Arm64EcamBase() u64 {
     4043309056
 }
@@ -50,6 +54,10 @@ fn arm64InterruptLines() u32 {
 
 fn arm64Phandle() u32 {
     1
+}
+
+fn arm64ClockPhandle() u32 {
+    2
 }
 
 // Where the device tree goes: the last 2 MiB of the RAM below the hole.
@@ -259,6 +267,21 @@ fn arm64Tree(
     tree.Cell("reg-io-width", 1)
     tree.Cells("interrupts", 3)
     arm64Shared(&tree, 4)
+    tree.End()
+    tree.Begin("apb-pclk")
+    tree.Text("compatible", "fixed-clock")
+    tree.Cell("#clock-cells", 0)
+    tree.Cell("clock-frequency", 24000000)
+    tree.Text("clock-output-names", "clk24mhz")
+    tree.Cell("phandle", arm64ClockPhandle())
+    tree.End()
+    tree.Begin("pl031@" + hexText(Arm64ClockBase()))
+    tree.Text("compatible", "arm,pl031\0arm,primecell")
+    tree.Pair("reg", Arm64ClockBase(), 4096)
+    tree.Cells("interrupts", 3)
+    arm64Shared(&tree, 2)
+    tree.Cell("clocks", arm64ClockPhandle())
+    tree.Text("clock-names", "apb_pclk")
     tree.End()
     arm64Pci(&tree, gic)
     tree.End()
