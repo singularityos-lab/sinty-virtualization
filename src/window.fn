@@ -240,24 +240,7 @@ struct Window {
     }
 
     fn report(&self, dx i32, dy i32, wheel i32, &devices Devices) void {
-        if devices.pointer.Active() {
-            const x = scaledPosition(self.lastX, self.width)
-            const y = scaledPosition(self.lastY, self.height)
-            var held u32 = 0
-            if (self.buttons & 1) != 0 {
-                held = held | 32
-            }
-            if (self.buttons & 2) != 0 {
-                held = held | 16
-            }
-            if (self.buttons & 4) != 0 {
-                held = held | 8
-            }
-            devices.pointer.Report(x, y, held, wheel)
-            devices.ps2.Motion(0, 0, 0, 0)
-            return
-        }
-        devices.ps2.Motion(dx, dy, narrow8(u64.From(self.buttons)), wheel)
+        devices.Pointer(scaledPosition(self.lastX, self.width), scaledPosition(self.lastY, self.height), dx, dy, self.buttons, wheel)
     }
 
     fn keyboardEvent(&self, event wayland.Event, &devices Devices) void {
@@ -267,9 +250,7 @@ struct Window {
         discard args.U32()
         const key = args.U32()
         const state = args.U32()
-        const scan = ScanCodeOf(key)
-        if scan.Code == 0 return
-        devices.ps2.Key(scan.Code, scan.Extended, state == 1)
+        devices.Key(key, state == 1)
     }
 
     // Shows the framebuffer when the compositor is ready for a new

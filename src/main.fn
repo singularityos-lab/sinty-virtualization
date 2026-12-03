@@ -1,5 +1,6 @@
 package sinty.virtualization
 
+import linux
 import std.collections
 import std.format
 import std.io
@@ -16,12 +17,14 @@ struct options {
     window bool
     width u32
     height u32
+    shots String
     failure String
 }
 
 fn usage() String {
     "usage: sinty-virtualization --kernel BZIMAGE [--initrd FILE] [--append CMDLINE]\n" +
-        "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n"
+        "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
+        "         [--control DIR]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -49,6 +52,7 @@ fn parseOptions(args [String]) own options {
         window = false
         width = 1280
         height = 800
+        shots = ""
         failure = ""
     }
     const count = len(args)
@@ -76,6 +80,10 @@ fn parseOptions(args [String]) own options {
         }
         if name == "--append" {
             parsed.boot.CommandLine = value
+            continue
+        }
+        if name == "--control" {
+            parsed.shots = value
             continue
         }
         if name == "--memory" {
@@ -204,7 +212,15 @@ fn main(args [String]) i32 {
         window = made
     }
     startTicks()
-    run(machine, &window, framebuffer)
+    const control = Control {
+        directory = text.Copy(parsed.shots)
+        width = parsed.width
+        height = parsed.height
+        checked = 0
+        script = ""
+        at = 0
+    }
+    run(machine, &window, framebuffer, $control)
 }
 
 fn startTicks() void {
@@ -222,7 +238,8 @@ fn startTicks() void {
     FreeBlock(timer)
 }
 
-fn run(machine Machine, &window Window, framebuffer Block) i32 {
+fn run(machine Machine, &window Window, framebuffer Block, $control Control) i32 {
+    var driver = control
     var devices = NewDevices()
     var stdinOpen = true
     var lastService u64 = 0
@@ -270,11 +287,11 @@ fn run(machine Machine, &window Window, framebuffer Block) i32 {
             discard io.WriteStderrText("sinty-virtualization: window closed " + window.failure + "\n")
             return 0
         }
+        driver.Poll(now, framebuffer, &devices)
         devices.Signal(machine)
     }
     0
 }
-
 fn pumpInput(&devices Devices, scratch Block) bool {
     if !readable(0) return true
     var got isize = 0

@@ -1,0 +1,137 @@
+package sinty.virtualization
+
+import linux
+
+fn crcTable() Block {
+    const table = NewBlock(1024)
+    var index u64 = 0
+    while index < 256 {
+        var value = narrow32(index)
+        var bit = 0
+        while bit < 8 {
+            if (value & 1) != 0 {
+                value = (value >> 1) ^ 3988292384
+            } else {
+                value = value >> 1
+            }
+            bit += 1
+        }
+        table.Poke32(index * 4, value)
+        index += 1
+    }
+    table
+}
+
+fn crcOf(table Block, data Block, from u64, length u64) u32 {
+    var crc u32 = 4294967295
+    var at u64 = 0
+    while at < length {
+        const byte = u32.From(data.Peek8(from + at))
+        crc = table.Peek32(u64.From((crc ^ byte) & 255) * 4) ^ (crc >> 8)
+        at += 1
+    }
+    crc ^ 4294967295
+}
+
+fn bigEndian32(out Block, at u64, value u32) void {
+    out.Poke8(at, narrow8(u64.From(value >> 24)))
+    out.Poke8(at + 1, narrow8(u64.From(value >> 16)))
+    out.Poke8(at + 2, narrow8(u64.From(value >> 8)))
+    out.Poke8(at + 3, narrow8(u64.From(value)))
+}
+
+// Writes an XRGB8888 picture as an uncompressed PNG file.
+fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result<void, String> {
+    const rowBytes = u64.From(width) * 3 + 1
+    const raw = rowBytes * u64.From(height)
+    const blocks = (raw + 65534) / 65535
+    const idat = raw + blocks * 5 + 6
+    const total = idat + 57
+    const out = NewBlock(total)
+    const table = crcTable()
+    out.Poke8(0, 137)
+    out.PokeText(1, "PNG\r\n")
+    out.Poke8(6, 26)
+    out.Poke8(7, 10)
+    bigEndian32(out, 8, 13)
+    out.PokeText(12, "IHDR")
+    bigEndian32(out, 16, width)
+    bigEndian32(out, 20, height)
+    out.Poke8(24, 8)
+    out.Poke8(25, 2)
+    bigEndian32(out, 29, crcOf(table, out, 12, 17))
+    bigEndian32(out, 33, narrow32(idat))
+    out.PokeText(37, "IDAT")
+    var at u64 = 41
+    out.Poke8(at, 120)
+    out.Poke8(at + 1, 1)
+    at += 2
+    var left = raw
+    var adlerA u32 = 1
+    var adlerB u32 = 0
+    var row u64 = 0
+    var column u64 = 0
+    while left > 0 {
+        const chunk = left if left < 65535 else 65535
+        left -= chunk
+        out.Poke8(at, 1 if left == 0 else 0)
+        out.Poke16(at + 1, narrow16(chunk))
+        out.Poke16(at + 3, narrow16(chunk ^ 65535))
+        at += 5
+        var done u64 = 0
+        while done < chunk {
+            var byte u8 = 0
+            if column > 0 {
+                const pixel = pixels.Peek32(row * u64.From(stride) + (column - 1) / 3 * 4)
+                const channel = (column - 1) % 3
+                const shift u32 = 16 if channel == 0 else (8 if channel == 1 else 0)
+                byte = narrow8(u64.From(pixel >> shift))
+            }
+            out.Poke8(at, byte)
+            adlerA = (adlerA + u32.From(byte)) % 65521
+            adlerB = (adlerB + adlerA) % 65521
+            at += 1
+            done += 1
+            column += 1
+            if column == rowBytes {
+                column = 0
+                row += 1
+            }
+        }
+    }
+    bigEndian32(out, at, (adlerB << 16) | adlerA)
+    at += 4
+    bigEndian32(out, at, crcOf(table, out, 37, at - 37))
+    at += 4
+    bigEndian32(out, at, 0)
+    out.PokeText(at + 4, "IEND")
+    bigEndian32(out, at + 8, crcOf(table, out, at + 4, 4))
+    FreeBlock(table)
+    const written = writeWhole(path, out)
+    FreeBlock(out)
+    written
+}
+
+fn writeWhole(path String, data Block) Result<void, String> {
+    discard linux.RemovePath(path)
+    const descriptor = linux.CreateNew(path, 420) else error {
+        return .Err(path + ": " + linux.Describe(error))
+    }
+    var done u64 = 0
+    while done < data.size {
+        var wrote isize = 0
+        const from = data.At(done, data.size - done)
+        // SAFETY: At checked the range lies inside the block.
+        unsafe {
+            wrote = syscall("write", descriptor, from, data.size - done)
+        }
+        if wrote == -4 continue
+        if wrote <= 0 {
+            linux.CloseDescriptor(descriptor)
+            return .Err(path + ": short write")
+        }
+        done += wordOf(wrote)
+    }
+    linux.CloseDescriptor(descriptor)
+    .Ok
+}

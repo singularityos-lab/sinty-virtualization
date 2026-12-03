@@ -246,7 +246,7 @@ struct cpioWriter {
         const opened = OpenRead(host) else reason {
             return .Err(reason)
         }
-        self.header(name, 33188, opened.Size) else reason {
+        self.header(name, 33261, opened.Size) else reason {
             linux.CloseDescriptor(opened.Descriptor)
             return .Err(reason)
         }
