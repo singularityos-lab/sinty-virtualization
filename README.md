@@ -6,9 +6,11 @@ guest screen in a Wayland window. There are no virtio devices.
 
 ## Status
 
-In development. x86_64 hosts only, one vCPU, guest memory allocated up front.
-The Android-x86 9.0 guest boots to its launcher and runs apps with keyboard and
-pointer input. arm64 hosts, more vCPUs, memory that grows with the guest and
+In development. x86_64 hosts only. Each vCPU runs on its own thread, one per
+host processor unless `--processors` says otherwise. Guest memory is mapped
+without a reservation and filled as the guest touches it, but memory the guest
+frees is not given back to the host yet. The Android-x86 9.0 guest boots to its
+launcher and runs apps with keyboard and pointer input. arm64 hosts, disks and
 separate windows for guest apps are not implemented yet.
 
 ## Devices
@@ -17,7 +19,9 @@ separate windows for guest apps are not implemented yet.
 - i8042 keyboard controller with a PS/2 keyboard
 - CMOS real time clock
 - VMware backdoor absolute pointer
-- linear framebuffer, shown in a Wayland window
+- in-kernel local APICs, I/O APIC and PIT, described to the guest by an MP table
+- linear framebuffer, shown in a Wayland window; only the rows the guest wrote
+  since the last frame are copied
 
 ## Components
 
