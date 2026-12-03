@@ -1,0 +1,346 @@
+package sinty.virtualization
+
+import std.collections
+import std.format
+import std.io
+import std.text
+
+extern c fn installSignal(number i32, handler extern c fn(i32) void) u64 as signal
+
+extern c fn onAlarm(number i32) void as sinty_virtualization_alarm {}
+
+// What the command line asked for.
+struct options {
+    boot LinuxBoot
+    memory u64
+    window bool
+    width u32
+    height u32
+    failure String
+}
+
+fn usage() String {
+    "usage: sinty-virtualization --kernel BZIMAGE [--initrd FILE] [--append CMDLINE]\n" +
+        "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n"
+}
+
+fn parseNumber(value String) u64 {
+    var result u64 = 0
+    const length = u64.From(len(value))
+    var at u64 = 0
+    while at < length {
+        const digit = textByte(value, at)
+        if digit < 48 || digit > 57 return 0
+        result = result * 10 + u64.From(digit - 48)
+        at += 1
+    }
+    result
+}
+
+fn parseOptions(args [String]) own options {
+    var parsed = own options {
+        boot = LinuxBoot {
+            Kernel = ""
+            Initrd = ""
+            CommandLine = "console=ttyS0"
+            Files = collections.NewQueue<GuestFile>()
+        }
+        memory = 4096
+        window = false
+        width = 1280
+        height = 800
+        failure = ""
+    }
+    const count = len(args)
+    var index usize = 0
+    while index < count {
+        const name = text.Copy(args[index])
+        if name == "--window" {
+            parsed.window = true
+            index += 1
+            continue
+        }
+        if index + 1 >= count {
+            parsed.failure = "missing value after " + name
+            break
+        }
+        const value = text.Copy(args[index + 1])
+        index += 2
+        if name == "--kernel" {
+            parsed.boot.Kernel = value
+            continue
+        }
+        if name == "--initrd" {
+            parsed.boot.Initrd = value
+            continue
+        }
+        if name == "--append" {
+            parsed.boot.CommandLine = value
+            continue
+        }
+        if name == "--memory" {
+            parsed.memory = parseNumber(value)
+            continue
+        }
+        if name == "--size" {
+            match text.Find(value, "x") {
+                Some(at): {
+                    const wide = text.Slice(value, 0, at) else {
+                        parsed.failure = "bad size"
+                        break
+                    }
+                    const high = text.Slice(value, at + 1, u64.From(len(value))) else {
+                        parsed.failure = "bad size"
+                        break
+                    }
+                    parsed.width = narrow32(parseNumber(wide))
+                    parsed.height = narrow32(parseNumber(high))
+                }
+                None: {
+                    parsed.failure = "bad size " + value
+                    break
+                }
+            }
+            continue
+        }
+        if name == "--file" {
+            match text.Find(value, "=") {
+                Some(at): {
+                    const guest = text.Slice(value, 0, at) else {
+                        parsed.failure = "bad file " + value
+                        break
+                    }
+                    const host = text.Slice(value, at + 1, u64.From(len(value))) else {
+                        parsed.failure = "bad file " + value
+                        break
+                    }
+                    parsed.boot.Files.Enqueue(GuestFile { Path = guest Host = host })
+                }
+                None: {
+                    parsed.failure = "bad file " + value
+                    break
+                }
+            }
+            continue
+        }
+        parsed.failure = "unknown option " + name
+        break
+    }
+    if parsed.boot.Kernel == "" {
+        parsed.failure = "no kernel"
+    }
+    parsed
+}
+
+fn sizeIndex(value usize) i32 {
+    match i32.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn fail(reason String) i32 {
+    discard io.WriteStderrText("sinty-virtualization: " + reason + "\n")
+    1
+}
+
+fn main(args [String]) i32 {
+    var parsed = parseOptions(args)
+    if parsed.failure != "" {
+        discard io.WriteStderrText(usage())
+        return fail(parsed.failure)
+    }
+    const opened = OpenMachine() else reason {
+        return fail(reason)
+    }
+    var machine = opened
+    X86Prepare(machine) else reason {
+        return fail(reason)
+    }
+    const ram = NewRam(parsed.memory * 1048576, X86HoleStart()) else reason {
+        return fail(reason)
+    }
+    machine.AddMemory(0, 0, ram.low) else reason {
+        return fail(reason)
+    }
+    if ram.high.size > 0 {
+        machine.AddMemory(1, ram.highStart, ram.high) else reason {
+            return fail(reason)
+        }
+    }
+    var screen Option<FramebufferMode> = .None
+    var framebuffer = Block { base = addressPointer(0) size = 0 }
+    if parsed.window {
+        const stride = parsed.width * 4
+        const size = alignUp(u64.From(stride) * u64.From(parsed.height), 2097152)
+        const mapped = MapAnonymous(size) else code {
+            return fail("framebuffer: " + format.I32(code))
+        }
+        framebuffer = mapped
+        machine.AddMemory(2, X86FramebufferAddress(), framebuffer) else reason {
+            return fail(reason)
+        }
+        screen = .Some(FramebufferMode {
+            Address = X86FramebufferAddress()
+            Width = parsed.width
+            Height = parsed.height
+            Stride = stride
+        })
+    }
+    CreateVcpu(&machine) else reason {
+        return fail(reason)
+    }
+    const entry = X86LoadLinux(ram, &parsed.boot, screen) else reason {
+        return fail(reason)
+    }
+    X86StartVcpu(machine, ram, entry) else reason {
+        return fail(reason)
+    }
+    var window = NoWindow()
+    if parsed.window {
+        const made = OpenWindow("Sinty Virtualization", parsed.width, parsed.height) else reason {
+            return fail(reason)
+        }
+        window = made
+    }
+    startTicks()
+    run(machine, &window, framebuffer)
+}
+
+fn startTicks() void {
+    // SAFETY: the handler is an exported function that does nothing.
+    unsafe {
+        discard installSignal(14, onAlarm)
+    }
+    const timer = NewBlock(32)
+    timer.Poke64(8, 10000)
+    timer.Poke64(24, 10000)
+    // SAFETY: the block holds one struct itimerval.
+    unsafe {
+        discard syscall("setitimer", 0, timer.base, 0)
+    }
+    FreeBlock(timer)
+}
+
+fn run(machine Machine, &window Window, framebuffer Block) i32 {
+    var devices = NewDevices()
+    var stdinOpen = true
+    var lastService u64 = 0
+    var lastFrame u64 = 0
+    var exits u64 = 0
+    const scratch = NewBlock(4096)
+    while true {
+        const reason = machine.Run()
+        exits += 1
+        if reason == ExitIo() {
+            ioExit(machine, &devices)
+            if devices.ps2.resetAsked {
+                devices.serial.Flush()
+                discard io.WriteStderrText("sinty-virtualization: guest asked for a reset\n")
+                return 0
+            }
+        }
+        if reason == ExitMmio() {
+            mmioExit(machine)
+        }
+        if reason == ExitShutdown() || reason == ExitSystemEvent() {
+            devices.serial.Flush()
+            discard io.WriteStderrText("sinty-virtualization: guest stopped (" + format.U32(reason) + ")\n")
+            return 0
+        }
+        if reason == ExitFailEntry() || reason == ExitInternal() {
+            devices.serial.Flush()
+            return fail("vCPU failed with exit " + format.U32(reason) + " suberror " + format.U32(machine.run.Peek32(32)))
+        }
+        if reason != ExitInterrupted() && exits % 64 != 0 continue
+        const now = monotonicMicroseconds()
+        if now - lastService < 8000 continue
+        lastService = now
+        devices.serial.Flush()
+        if stdinOpen {
+            stdinOpen = pumpInput(&devices, scratch)
+        }
+        window.Dispatch(&devices)
+        if now - lastFrame >= 33000 {
+            lastFrame = now
+            window.Present(framebuffer)
+        }
+        if window.Closed() {
+            devices.serial.Flush()
+            discard io.WriteStderrText("sinty-virtualization: window closed " + window.failure + "\n")
+            return 0
+        }
+        devices.Signal(machine)
+    }
+    0
+}
+
+fn pumpInput(&devices Devices, scratch Block) bool {
+    if !readable(0) return true
+    var got isize = 0
+    // SAFETY: the scratch block holds 4096 bytes.
+    unsafe {
+        got = syscall("read", 0, scratch.base, 4096)
+    }
+    if got == -4 || got == -11 return true
+    if got <= 0 return false
+    var at u64 = 0
+    while at < wordOf(got) {
+        devices.serial.Receive(scratch.Peek8(at))
+        at += 1
+    }
+    true
+}
+
+fn ioExit(machine Machine, &devices Devices) void {
+    const area = machine.run
+    const direction = area.Peek8(32)
+    const size = u64.From(area.Peek8(33))
+    const port = u64.From(area.Peek16(34))
+    const count = u64.From(area.Peek32(36))
+    const offset = area.Peek64(40)
+    var index u64 = 0
+    while index < count {
+        const at = offset + index * size
+        if direction == 0 {
+            var value u32 = 0
+            if port == 22104 && size == 4 {
+                const registers = machine.Registers()
+                value = devices.pointer.Call(registers)
+                discard machine.SetRegisters(registers)
+                FreeBlock(registers)
+            } else {
+                value = devices.In(port, size)
+            }
+            storeSized(area, at, size, value)
+        } else {
+            devices.Out(port, size, loadSized(area, at, size))
+        }
+        index += 1
+    }
+    devices.Signal(machine)
+}
+
+fn storeSized(area Block, at u64, size u64, value u32) void {
+    if size == 1 {
+        area.Poke8(at, narrow8(u64.From(value)))
+        return
+    }
+    if size == 2 {
+        area.Poke16(at, narrow16(u64.From(value)))
+        return
+    }
+    area.Poke32(at, value)
+}
+
+fn loadSized(area Block, at u64, size u64) u32 {
+    if size == 1 return u32.From(area.Peek8(at))
+    if size == 2 return u32.From(area.Peek16(at))
+    area.Peek32(at)
+}
+
+fn mmioExit(machine Machine) void {
+    const area = machine.run
+    if area.Peek8(52) != 0 return
+    area.Poke64(40, 18446744073709551615)
+}

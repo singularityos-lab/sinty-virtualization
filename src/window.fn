@@ -1,0 +1,516 @@
+package sinty.virtualization
+
+import linux
+import std.collections
+import std.text
+import wayland
+
+// A window of the host's Wayland session showing the guest framebuffer,
+// and passing the keyboard and pointer over it to the guest.
+struct Window {
+    active bool
+    connection own wayland.Connection
+    registry u32
+    compositor u32
+    shm u32
+    wmBase u32
+    seat u32
+    surface u32
+    xdgSurface u32
+    toplevel u32
+    pointer u32
+    keyboard u32
+    width u32
+    height u32
+    pool Block
+    buffers [2]u32
+    busy [2]bool
+    frameWait u32
+    configured bool
+    closed bool
+    lastX f64
+    lastY f64
+    havePosition bool
+    buttons u32
+    wheel f64
+    failure String
+
+    fn send(&self, &request wayland.Request) void {
+        match self.connection.Send(&request) {
+            Ok: {}
+            Err(error): {
+                if self.failure == "" {
+                    self.failure = wayland.Describe(error)
+                }
+            }
+        }
+    }
+
+    fn empty(&self, object u32, opcode u16) void {
+        var request = wayland.NewRequest(object, opcode)
+        self.send(&request)
+    }
+
+    // Tells whether the compositor closed the window or the connection.
+    fn Closed(self) bool {
+        self.active && (self.closed || self.failure != "")
+    }
+
+    // Handles everything the compositor sent, passing input to the
+    // guest's devices.
+    fn Dispatch(&self, &devices Devices) void {
+        if !self.active return
+        while readable(self.connection.Descriptor()) {
+            match self.connection.Read() {
+                Ok(events): {
+                    var listed = events
+                    if listed.Len() == 0 return
+                    while listed.Len() > 0 {
+                        match listed.Dequeue() {
+                            Some(event): self.handle(event, &devices)
+                            None: {}
+                        }
+                    }
+                }
+                Err(error): {
+                    self.failure = wayland.Describe(error)
+                    return
+                }
+            }
+        }
+    }
+
+    fn handle(&self, event wayland.Event, &devices Devices) void {
+        const object = event.Object
+        if object == 1 && event.Opcode == 0 {
+            var args = wayland.ArgsOf(event)
+            discard args.U32()
+            discard args.U32()
+            self.failure = "compositor error: " + args.Text()
+            return
+        }
+        if object == self.wmBase {
+            var args = wayland.ArgsOf(event)
+            var pong = wayland.NewRequest(self.wmBase, 3)
+            pong.U32(args.U32())
+            self.send(&pong)
+            return
+        }
+        if object == self.xdgSurface {
+            var args = wayland.ArgsOf(event)
+            var ack = wayland.NewRequest(self.xdgSurface, 4)
+            ack.U32(args.U32())
+            self.send(&ack)
+            self.configured = true
+            return
+        }
+        if object == self.toplevel {
+            if event.Opcode == 1 {
+                self.closed = true
+            }
+            return
+        }
+        if object == self.frameWait && object != 0 {
+            self.frameWait = 0
+            return
+        }
+        if object == self.buffers[0] {
+            self.busy[0] = false
+            return
+        }
+        if object == self.buffers[1] {
+            self.busy[1] = false
+            return
+        }
+        if object == self.seat {
+            self.seatEvent(event)
+            return
+        }
+        if object == self.pointer && object != 0 {
+            self.pointerEvent(event, &devices)
+            return
+        }
+        if object == self.keyboard && object != 0 {
+            self.keyboardEvent(event, &devices)
+        }
+    }
+
+    fn seatEvent(&self, event wayland.Event) void {
+        if event.Opcode != 0 return
+        var args = wayland.ArgsOf(event)
+        const capabilities = args.U32()
+        if (capabilities & 1) != 0 && self.pointer == 0 {
+            self.pointer = self.connection.NewId()
+            var request = wayland.NewRequest(self.seat, 0)
+            request.U32(self.pointer)
+            self.send(&request)
+        }
+        if (capabilities & 2) != 0 && self.keyboard == 0 {
+            self.keyboard = self.connection.NewId()
+            var request = wayland.NewRequest(self.seat, 1)
+            request.U32(self.keyboard)
+            self.send(&request)
+        }
+    }
+
+    fn pointerEvent(&self, event wayland.Event, &devices Devices) void {
+        var args = wayland.ArgsOf(event)
+        if event.Opcode == 0 {
+            const serial = args.U32()
+            discard args.U32()
+            const x = args.Fixed()
+            const y = args.Fixed()
+            var cursor = wayland.NewRequest(self.pointer, 0)
+            cursor.U32(serial)
+            cursor.U32(0)
+            cursor.I32(0)
+            cursor.I32(0)
+            self.send(&cursor)
+            self.moveTo(x, y, &devices)
+            return
+        }
+        if event.Opcode == 1 {
+            self.havePosition = false
+            return
+        }
+        if event.Opcode == 2 {
+            discard args.U32()
+            const x = args.Fixed()
+            const y = args.Fixed()
+            self.moveTo(x, y, &devices)
+            return
+        }
+        if event.Opcode == 3 {
+            discard args.U32()
+            discard args.U32()
+            const button = args.U32()
+            const state = args.U32()
+            var bit u32 = 0
+            if button == 272 {
+                bit = 1
+            }
+            if button == 273 {
+                bit = 2
+            }
+            if button == 274 {
+                bit = 4
+            }
+            if bit == 0 return
+            if state == 1 {
+                self.buttons = self.buttons | bit
+            } else {
+                self.buttons = self.buttons & (7 - bit)
+            }
+            self.report(0, 0, 0, &devices)
+            return
+        }
+        if event.Opcode == 4 {
+            discard args.U32()
+            const axis = args.U32()
+            const value = args.Fixed()
+            if axis != 0 return
+            self.wheel = self.wheel + value
+            var steps i32 = 0
+            while self.wheel >= 10.0 {
+                self.wheel = self.wheel - 10.0
+                steps += 1
+            }
+            while self.wheel <= -10.0 {
+                self.wheel = self.wheel + 10.0
+                steps -= 1
+            }
+            if steps != 0 {
+                self.report(0, 0, steps, &devices)
+            }
+        }
+    }
+
+    fn moveTo(&self, x f64, y f64, &devices Devices) void {
+        var dx i32 = 0
+        var dy i32 = 0
+        if self.havePosition {
+            dx = wholeOf(x - self.lastX)
+            dy = wholeOf(y - self.lastY)
+        }
+        if self.havePosition && dx == 0 && dy == 0 && !devices.pointer.Active() return
+        self.lastX = self.lastX + f64Of(dx) if self.havePosition else x
+        self.lastY = self.lastY + f64Of(dy) if self.havePosition else y
+        self.havePosition = true
+        self.report(dx, dy, 0, &devices)
+    }
+
+    fn report(&self, dx i32, dy i32, wheel i32, &devices Devices) void {
+        if devices.pointer.Active() {
+            const x = scaledPosition(self.lastX, self.width)
+            const y = scaledPosition(self.lastY, self.height)
+            var held u32 = 0
+            if (self.buttons & 1) != 0 {
+                held = held | 32
+            }
+            if (self.buttons & 2) != 0 {
+                held = held | 16
+            }
+            if (self.buttons & 4) != 0 {
+                held = held | 8
+            }
+            devices.pointer.Report(x, y, held, wheel)
+            devices.ps2.Motion(0, 0, 0, 0)
+            return
+        }
+        devices.ps2.Motion(dx, dy, narrow8(u64.From(self.buttons)), wheel)
+    }
+
+    fn keyboardEvent(&self, event wayland.Event, &devices Devices) void {
+        if event.Opcode != 3 return
+        var args = wayland.ArgsOf(event)
+        discard args.U32()
+        discard args.U32()
+        const key = args.U32()
+        const state = args.U32()
+        const scan = ScanCodeOf(key)
+        if scan.Code == 0 return
+        devices.ps2.Key(scan.Code, scan.Extended, state == 1)
+    }
+
+    // Shows the framebuffer when the compositor is ready for a new
+    // frame and a buffer is free.
+    fn Present(&self, framebuffer Block) void {
+        if !self.active || !self.configured || self.Closed() || self.frameWait != 0 return
+        var slot usize = 2
+        if !self.busy[0] {
+            slot = 0
+        }
+        if slot == 2 && !self.busy[1] {
+            slot = 1
+        }
+        if slot == 2 return
+        const size = u64.From(self.width) * u64.From(self.height) * 4
+        self.pool.CopyFrom(u64.From(slot) * size, framebuffer, 0, size)
+        self.busy[slot] = true
+        var attach = wayland.NewRequest(self.surface, 1)
+        attach.U32(self.buffers[slot])
+        attach.I32(0)
+        attach.I32(0)
+        self.send(&attach)
+        var damage = wayland.NewRequest(self.surface, 9)
+        damage.I32(0)
+        damage.I32(0)
+        damage.I32(2147483647)
+        damage.I32(2147483647)
+        self.send(&damage)
+        self.frameWait = self.connection.NewId()
+        var frame = wayland.NewRequest(self.surface, 3)
+        frame.U32(self.frameWait)
+        self.send(&frame)
+        self.empty(self.surface, 6)
+    }
+}
+
+fn readable(descriptor i32) bool {
+    const slot = NewBlock(8)
+    slot.Poke32(0, unsignedOf(descriptor))
+    slot.Poke16(4, 1)
+    var result isize = 0
+    // SAFETY: the block holds one struct pollfd.
+    unsafe {
+        result = syscall("poll", slot.base, 1, 0)
+    }
+    const events = slot.Peek16(6)
+    FreeBlock(slot)
+    result > 0 && events != 0
+}
+
+fn wholeOf(value f64) i32 {
+    var whole i32 = 0
+    var left = value
+    while left >= 1.0 {
+        left = left - 1.0
+        whole += 1
+    }
+    while left <= -1.0 {
+        left = left + 1.0
+        whole -= 1
+    }
+    whole
+}
+
+fn f64Of(value i32) f64 {
+    f64.From(value)
+}
+
+fn scaledPosition(position f64, size u32) u32 {
+    if position <= 0.0 || size < 2 return 0
+    const limit = f64.From(size - 1)
+    if position >= limit return 65535
+    const scaled = position * 65535.0 / limit
+    var whole u32 = 0
+    var step u32 = 32768
+    while step > 0 {
+        if f64.From(whole + step) <= scaled {
+            whole += step
+        }
+        step = step / 2
+    }
+    whole
+}
+
+// Returns a window that shows nothing, for a machine without a display.
+fn NoWindow() own Window {
+    own Window {
+        active = false
+        connection = wayland.FromDescriptor(0 - 1)
+        registry = 0
+        compositor = 0
+        shm = 0
+        wmBase = 0
+        seat = 0
+        surface = 0
+        xdgSurface = 0
+        toplevel = 0
+        pointer = 0
+        keyboard = 0
+        width = 0
+        height = 0
+        pool = Block { base = addressPointer(0) size = 0 }
+        buffers = [0, 0]
+        busy = [false, false]
+        frameWait = 0
+        configured = false
+        closed = false
+        lastX = 0.0
+        lastY = 0.0
+        havePosition = false
+        buttons = 0
+        wheel = 0.0
+        failure = ""
+    }
+}
+
+// Opens a window the size of the framebuffer.
+fn OpenWindow(title String, width u32, height u32) Result<own Window, String> {
+    const socket = wayland.SessionSocket()
+    const reached = wayland.Connect(socket, 2000) else error {
+        return .Err(socket + ": " + wayland.Describe(error))
+    }
+    var connection = reached
+    const registry = wayland.GetRegistry(&connection) else error {
+        return .Err(wayland.Describe(error))
+    }
+    const answered = connection.Roundtrip(2000) else error {
+        return .Err(wayland.Describe(error))
+    }
+    var events = answered
+    var globals = wayland.NewGlobals()
+    while events.Len() > 0 {
+        match events.Dequeue() {
+            Some(event): match wayland.GlobalOf(event, registry) {
+                Some(found): globals.Add(found)
+                None: {}
+            }
+            None: {}
+        }
+    }
+    var window = NoWindow()
+    window.active = true
+    window.connection = connection
+    window.registry = registry
+    window.width = width
+    window.height = height
+    window.compositor = bindGlobal(&window, &globals, "wl_compositor", 4)
+    window.shm = bindGlobal(&window, &globals, "wl_shm", 1)
+    window.wmBase = bindGlobal(&window, &globals, "xdg_wm_base", 1)
+    window.seat = bindGlobal(&window, &globals, "wl_seat", 5)
+    if window.compositor == 0 || window.shm == 0 || window.wmBase == 0 return .Err("the compositor cannot open a window")
+    const frameSize = u64.From(width) * u64.From(height) * 4
+    const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
+        return .Err("memfd: " + linux.Describe(error))
+    }
+    const mapped = MapShared(descriptor, frameSize * 2) else code {
+        return .Err("mmap: " + linux.ErrorText(code))
+    }
+    window.pool = mapped
+    const pool = window.connection.NewId()
+    var made = wayland.NewRequest(window.shm, 0)
+    made.U32(pool)
+    made.Pass(descriptor)
+    made.I32(sizeI32(frameSize * 2))
+    window.send(&made)
+    var index usize = 0
+    while index < 2 {
+        const id = window.connection.NewId()
+        var buffer = wayland.NewRequest(pool, 0)
+        buffer.U32(id)
+        buffer.I32(sizeI32(frameSize * u64.From(index)))
+        buffer.I32(sizeI32(u64.From(width)))
+        buffer.I32(sizeI32(u64.From(height)))
+        buffer.I32(sizeI32(u64.From(width) * 4))
+        buffer.U32(1)
+        window.send(&buffer)
+        window.buffers[index] = id
+        index += 1
+    }
+    window.surface = window.connection.NewId()
+    var surface = wayland.NewRequest(window.compositor, 0)
+    surface.U32(window.surface)
+    window.send(&surface)
+    window.xdgSurface = window.connection.NewId()
+    var wrapped = wayland.NewRequest(window.wmBase, 2)
+    wrapped.U32(window.xdgSurface)
+    wrapped.U32(window.surface)
+    window.send(&wrapped)
+    window.toplevel = window.connection.NewId()
+    var role = wayland.NewRequest(window.xdgSurface, 1)
+    role.U32(window.toplevel)
+    window.send(&role)
+    var named = wayland.NewRequest(window.toplevel, 2)
+    named.Text(title)
+    window.send(&named)
+    var app = wayland.NewRequest(window.toplevel, 3)
+    app.Text("sinty-virtualization")
+    window.send(&app)
+    var least = wayland.NewRequest(window.toplevel, 8)
+    least.I32(sizeI32(u64.From(width)))
+    least.I32(sizeI32(u64.From(height)))
+    window.send(&least)
+    var most = wayland.NewRequest(window.toplevel, 7)
+    most.I32(sizeI32(u64.From(width)))
+    most.I32(sizeI32(u64.From(height)))
+    window.send(&most)
+    window.empty(window.surface, 6)
+    if window.failure != "" return .Err(text.Copy(window.failure))
+    .Ok(window)
+}
+
+fn bindGlobal(&window Window, &globals wayland.Globals, iface String, wanted u32) u32 {
+    match globals.Find(iface) {
+        Some(found): {
+            var version = found.Version
+            if wanted < version {
+                version = wanted
+            }
+            const id = window.connection.NewId()
+            var request = wayland.NewRequest(window.registry, 0)
+            request.U32(found.Name)
+            request.Text(found.Interface)
+            request.U32(version)
+            request.U32(id)
+            window.send(&request)
+            id
+        }
+        None: 0
+    }
+}
+
+fn unsignedOf(value i32) u32 {
+    match u32.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn sizeI32(value u64) i32 {
+    match i32.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}

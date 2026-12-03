@@ -1,0 +1,95 @@
+package sinty.virtualization
+
+// The absolute pointer of the VMware backdoor, which the guest's
+// `vmmouse` driver reads after every PS/2 mouse packet. Positions run
+// from 0 to 65535 across the screen.
+struct VmMouse {
+    words Block
+    head u64
+    count u64
+    enabled bool
+    absolute bool
+
+    fn push(&self, value u32) void {
+        const capacity = self.words.size / 4
+        if self.count == capacity return
+        self.words.Poke32(((self.head + self.count) % capacity) * 4, value)
+        self.count += 1
+    }
+
+    fn pop(&self) u32 {
+        if self.count == 0 return 0
+        const capacity = self.words.size / 4
+        const value = self.words.Peek32(self.head * 4)
+        self.head = (self.head + 1) % capacity
+        self.count -= 1
+        value
+    }
+
+    // Tells whether the guest reads positions from here.
+    fn Active(self) bool {
+        self.enabled && self.absolute
+    }
+
+    // Queues a position, the buttons held and wheel steps.
+    fn Report(&self, x u32, y u32, buttons u32, wheel i32) void {
+        if self.count + 4 > self.words.size / 4 return
+        self.push(buttons)
+        self.push(x)
+        self.push(y)
+        self.push(narrow32(u64.From(lowByte(wheel))))
+    }
+
+    // Answers a backdoor call; `registers` holds the vCPU's registers and
+    // receives ebx, ecx and edx. Returns the new eax.
+    fn Call(&self, registers Block) u32 {
+        const eax = narrow32(registers.Peek64(0))
+        if eax != 1447909480 return 4294967295
+        const command = narrow32(registers.Peek64(16)) & 65535
+        const argument = narrow32(registers.Peek64(8))
+        if command == 10 {
+            registers.Poke64(8, 1447909480)
+            return 6
+        }
+        if command == 41 {
+            if argument == 1161905490 {
+                self.head = 0
+                self.count = 0
+                self.enabled = true
+                self.push(876762442)
+                return 0
+            }
+            if argument == 245 {
+                self.enabled = false
+                self.count = 0
+                return 0
+            }
+            if argument == 1396851026 {
+                self.absolute = true
+                return 0
+            }
+            if argument == 1279611474 {
+                self.absolute = false
+            }
+            return 0
+        }
+        if command == 40 {
+            if !self.enabled return 4294901760
+            return narrow32(self.count)
+        }
+        if command == 39 {
+            const first = self.pop()
+            if argument > 1 {
+                registers.Poke64(8, u64.From(self.pop()))
+                registers.Poke64(16, u64.From(self.pop()))
+                registers.Poke64(24, u64.From(self.pop()))
+            }
+            return first
+        }
+        0
+    }
+}
+
+fn NewVmMouse() VmMouse {
+    VmMouse { words = NewBlock(4096) head = 0 count = 0 enabled = false absolute = false }
+}

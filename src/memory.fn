@@ -1,0 +1,113 @@
+package sinty.virtualization
+
+import linux
+
+// Guest RAM: `low` from guest address 0 up to the hole below 4 GiB and
+// `high` from 4 GiB on.
+struct Ram {
+    low Block
+    high Block
+    highStart u64
+
+    // Returns the host block and offset holding `length` bytes at a guest
+    // address, panicking when they are not RAM.
+    fn locate(self, address u64, length u64) Block {
+        if address < self.low.size && length <= self.low.size - address return self.low
+        if address >= self.highStart && address - self.highStart < self.high.size {
+            if length <= self.high.size - (address - self.highStart) return self.high
+        }
+        panic("guest address outside RAM")
+    }
+
+    fn offsetIn(self, address u64) u64 {
+        if address < self.low.size return address
+        address - self.highStart
+    }
+
+    fn Write8(self, address u64, value u8) void {
+        self.locate(address, 1).Poke8(self.offsetIn(address), value)
+    }
+
+    fn Write16(self, address u64, value u16) void {
+        self.locate(address, 2).Poke16(self.offsetIn(address), value)
+    }
+
+    fn Write32(self, address u64, value u32) void {
+        self.locate(address, 4).Poke32(self.offsetIn(address), value)
+    }
+
+    fn Write64(self, address u64, value u64) void {
+        self.locate(address, 8).Poke64(self.offsetIn(address), value)
+    }
+
+    fn Read8(self, address u64) u8 {
+        self.locate(address, 1).Peek8(self.offsetIn(address))
+    }
+
+    fn Read16(self, address u64) u16 {
+        self.locate(address, 2).Peek16(self.offsetIn(address))
+    }
+
+    fn Read32(self, address u64) u32 {
+        self.locate(address, 4).Peek32(self.offsetIn(address))
+    }
+
+    fn WriteText(self, address u64, value String) void {
+        const length = u64.From(len(value))
+        self.locate(address, length + 1).PokeText(self.offsetIn(address), value)
+        self.Write8(address + length, 0)
+    }
+
+    // Copies a whole range of a file into guest memory.
+    fn LoadFile(self, address u64, descriptor i32, offset u64, length u64) Result<void, String> {
+        const memory = self.locate(address, length)
+        const start = self.offsetIn(address)
+        var done u64 = 0
+        while done < length {
+            const target = memory.At(start + done, length - done)
+            var got isize = 0
+            // SAFETY: At checked the remaining range lies inside guest RAM.
+            unsafe {
+                got = syscall("pread64", descriptor, target, length - done, offset + done)
+            }
+            if got == -4 continue
+            if got < 0 return .Err("read: " + linux.ErrorText(errnoOf(got)))
+            if got == 0 return .Err("read: file ended early")
+            done += wordOf(got)
+        }
+        .Ok
+    }
+}
+
+// Maps `size` bytes of guest RAM, splitting it around the hole that
+// starts at `holeStart` and ends at 4 GiB.
+fn NewRam(size u64, holeStart u64) Result<Ram, String> {
+    const fourGiB u64 = 4294967296
+    const lowSize = size if size <= holeStart else holeStart
+    const highSize = size - lowSize
+    const low = MapAnonymous(lowSize) else code {
+        return .Err("mmap guest memory: " + linux.ErrorText(code))
+    }
+    if highSize == 0 return .Ok(Ram { low = low high = Block { base = addressPointer(0) size = 0 } highStart = fourGiB })
+    const high = MapAnonymous(highSize) else code {
+        return .Err("mmap guest memory: " + linux.ErrorText(code))
+    }
+    .Ok(Ram { low = low high = high highStart = fourGiB })
+}
+
+// Opens a file to read, returning the descriptor and its size.
+struct OpenedFile {
+    Descriptor i32
+    Size u64
+}
+
+fn OpenRead(path String) Result<OpenedFile, String> {
+    const descriptor = linux.OpenToInspect(path) else error {
+        return .Err(path + ": " + linux.Describe(error))
+    }
+    const size = linux.DescriptorSize(descriptor) else error {
+        linux.CloseDescriptor(descriptor)
+        return .Err(path + ": " + linux.Describe(error))
+    }
+    .Ok(OpenedFile { Descriptor = descriptor Size = size })
+}

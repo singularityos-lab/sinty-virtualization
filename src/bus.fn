@@ -1,0 +1,75 @@
+package sinty.virtualization
+
+// The legacy port space of a PC and the devices on it.
+struct Devices {
+    serial Serial
+    ps2 Ps2
+    rtc Rtc
+    pciAddress u32
+    serialLine bool
+    pointer VmMouse
+
+    fn In(&self, port u64, size u64) u32 {
+        if port >= 1016 && port <= 1023 return u32.From(self.serial.Read(port - 1016))
+        if port == 96 || port == 100 return u32.From(self.ps2.Read(port))
+        if port == 112 || port == 113 return u32.From(self.rtc.Read(port))
+        if port == 3320 && size == 4 return self.pciAddress
+        if port >= 3324 && port <= 3327 return allOnes(size)
+        if port == 146 return 2
+        allOnes(size)
+    }
+
+    fn Out(&self, port u64, size u64, value u32) void {
+        const low = narrow8(u64.From(value))
+        if port >= 1016 && port <= 1023 {
+            self.serial.Write(port - 1016, low)
+            return
+        }
+        if port == 96 || port == 100 {
+            self.ps2.Write(port, low)
+            return
+        }
+        if port == 112 || port == 113 {
+            self.rtc.Write(port, low)
+            return
+        }
+        if port == 3320 && size == 4 {
+            self.pciAddress = value
+        }
+    }
+
+    // Brings the interrupt lines in line with the devices.
+    fn Signal(&self, machine Machine) void {
+        const serialWants = self.serial.Pending()
+        if serialWants != self.serialLine {
+            self.serialLine = serialWants
+            machine.Line(4, serialWants)
+        }
+        const lines = self.ps2.TakeLines()
+        if (lines & 1) != 0 {
+            machine.Line(1, true)
+            machine.Line(1, false)
+        }
+        if (lines & 2) != 0 {
+            machine.Line(12, true)
+            machine.Line(12, false)
+        }
+    }
+}
+
+fn allOnes(size u64) u32 {
+    if size == 1 return 255
+    if size == 2 return 65535
+    4294967295
+}
+
+fn NewDevices() Devices {
+    Devices {
+        serial = NewSerial()
+        ps2 = NewPs2()
+        rtc = Rtc { index = 0 nmi = 0 }
+        pciAddress = 0
+        serialLine = false
+        pointer = NewVmMouse()
+    }
+}

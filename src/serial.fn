@@ -1,0 +1,180 @@
+package sinty.virtualization
+
+// A 16550A UART. What the guest sends is collected for the host's
+// standard output; what the host types is queued for the guest.
+struct Serial {
+    ier u8
+    lcr u8
+    mcr u8
+    scratch u8
+    dll u8
+    dlm u8
+    fcr u8
+    thrPending bool
+    input Block
+    inHead u64
+    inCount u64
+    output Block
+    outCount u64
+
+    fn Read(&self, offset u64) u8 {
+        const latch = (self.lcr & 128) != 0
+        if offset == 0 {
+            if latch return self.dll
+            return self.take()
+        }
+        if offset == 1 {
+            if latch return self.dlm
+            return self.ier
+        }
+        if offset == 2 return self.identify()
+        if offset == 3 return self.lcr
+        if offset == 4 return self.mcr
+        if offset == 5 {
+            return 96 | (1 if self.inCount > 0 else 0)
+        }
+        if offset == 6 return self.modemStatus()
+        self.scratch
+    }
+
+    fn Write(&self, offset u64, value u8) void {
+        const latch = (self.lcr & 128) != 0
+        if offset == 0 {
+            if latch {
+                self.dll = value
+                return
+            }
+            self.send(value)
+            return
+        }
+        if offset == 1 {
+            if latch {
+                self.dlm = value
+                return
+            }
+            if (value & 2) != 0 && (self.ier & 2) == 0 {
+                self.thrPending = true
+            }
+            self.ier = value & 15
+            return
+        }
+        if offset == 2 {
+            self.fcr = value & 193
+            if (value & 2) != 0 {
+                self.inCount = 0
+            }
+            return
+        }
+        if offset == 3 {
+            self.lcr = value
+            return
+        }
+        if offset == 4 {
+            self.mcr = value & 31
+            return
+        }
+        if offset == 7 {
+            self.scratch = value
+        }
+    }
+
+    // Tells whether the interrupt line should be raised.
+    fn Pending(self) bool {
+        if (self.ier & 1) != 0 && self.inCount > 0 return true
+        (self.ier & 2) != 0 && self.thrPending
+    }
+
+    fn identify(&self) u8 {
+        const fifo u8 = 192 if (self.fcr & 1) != 0 else 0
+        if (self.ier & 1) != 0 && self.inCount > 0 return fifo | 4
+        if (self.ier & 2) != 0 && self.thrPending {
+            self.thrPending = false
+            return fifo | 2
+        }
+        fifo | 1
+    }
+
+    fn modemStatus(self) u8 {
+        if (self.mcr & 16) == 0 return 176
+        var status u8 = 0
+        if (self.mcr & 2) != 0 {
+            status = status | 16
+        }
+        if (self.mcr & 1) != 0 {
+            status = status | 32
+        }
+        if (self.mcr & 4) != 0 {
+            status = status | 64
+        }
+        if (self.mcr & 8) != 0 {
+            status = status | 128
+        }
+        status
+    }
+
+    fn take(&self) u8 {
+        if self.inCount == 0 return 0
+        const value = self.input.Peek8(self.inHead)
+        self.inHead = (self.inHead + 1) % self.input.size
+        self.inCount -= 1
+        value
+    }
+
+    fn send(&self, value u8) void {
+        self.thrPending = true
+        if (self.mcr & 16) != 0 {
+            self.Receive(value)
+            return
+        }
+        if self.outCount == self.output.size {
+            self.Flush()
+        }
+        self.output.Poke8(self.outCount, value)
+        self.outCount += 1
+        if value == 10 {
+            self.Flush()
+        }
+    }
+
+    // Queues a byte typed on the host.
+    fn Receive(&self, value u8) void {
+        if self.inCount == self.input.size return
+        self.input.Poke8((self.inHead + self.inCount) % self.input.size, value)
+        self.inCount += 1
+    }
+
+    // Writes what the guest sent to standard output.
+    fn Flush(&self) void {
+        var done u64 = 0
+        while done < self.outCount {
+            var wrote isize = 0
+            const from = self.output.At(done, self.outCount - done)
+            // SAFETY: At checked the range lies in the output block.
+            unsafe {
+                wrote = syscall("write", 1, from, self.outCount - done)
+            }
+            if wrote == -4 continue
+            if wrote <= 0 break
+            done += wordOf(wrote)
+        }
+        self.outCount = 0
+    }
+}
+
+fn NewSerial() Serial {
+    Serial {
+        ier = 0
+        lcr = 3
+        mcr = 8
+        scratch = 0
+        dll = 12
+        dlm = 0
+        fcr = 0
+        thrPending = false
+        input = NewBlock(65536)
+        inHead = 0
+        inCount = 0
+        output = NewBlock(4096)
+        outCount = 0
+    }
+}

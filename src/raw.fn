@@ -1,0 +1,198 @@
+package sinty.virtualization
+
+import std.text
+
+extern c fn zeroedMemory(count usize, size usize) *void as calloc
+extern c fn releaseMemory(memory *void) void as free
+extern c fn copyMemory(target *void, source *const void, size usize) *void as memcpy
+
+// Memory outside the Foundation heap, addressed by byte offset. Every
+// access is checked against `size`.
+struct Block {
+    base *u8
+    size u64
+
+    // Returns the address of `offset`, panicking when `length` bytes from
+    // it leave the block.
+    fn At(self, offset u64, length u64) *u8 {
+        if offset > self.size || length > self.size - offset {
+            panic("block access out of range")
+        }
+        // SAFETY: the range was checked against the block just above.
+        unsafe {
+            return self.base + usize.From(offset)
+        }
+    }
+
+    fn Poke8(self, offset u64, value u8) void {
+        const at = self.At(offset, 1)
+        // SAFETY: At checked the byte lies inside the block.
+        unsafe {
+            *at = value
+        }
+    }
+
+    fn Poke16(self, offset u64, value u16) void {
+        const at = self.At(offset, 2)
+        // SAFETY: At checked both bytes lie inside the block; x86 and arm64 allow unaligned stores.
+        unsafe {
+            *pointerCast<*u16>(at) = value
+        }
+    }
+
+    fn Poke32(self, offset u64, value u32) void {
+        const at = self.At(offset, 4)
+        // SAFETY: At checked the four bytes lie inside the block.
+        unsafe {
+            *pointerCast<*u32>(at) = value
+        }
+    }
+
+    fn Poke64(self, offset u64, value u64) void {
+        const at = self.At(offset, 8)
+        // SAFETY: At checked the eight bytes lie inside the block.
+        unsafe {
+            *pointerCast<*u64>(at) = value
+        }
+    }
+
+    fn Peek8(self, offset u64) u8 {
+        const at = self.At(offset, 1)
+        // SAFETY: At checked the byte lies inside the block.
+        unsafe {
+            return *at
+        }
+    }
+
+    fn Peek16(self, offset u64) u16 {
+        const at = self.At(offset, 2)
+        // SAFETY: At checked both bytes lie inside the block.
+        unsafe {
+            return *pointerCast<*u16>(at)
+        }
+    }
+
+    fn Peek32(self, offset u64) u32 {
+        const at = self.At(offset, 4)
+        // SAFETY: At checked the four bytes lie inside the block.
+        unsafe {
+            return *pointerCast<*u32>(at)
+        }
+    }
+
+    fn Peek64(self, offset u64) u64 {
+        const at = self.At(offset, 8)
+        // SAFETY: At checked the eight bytes lie inside the block.
+        unsafe {
+            return *pointerCast<*u64>(at)
+        }
+    }
+
+    // Copies `length` bytes from another block.
+    fn CopyFrom(self, offset u64, source Block, from u64, length u64) void {
+        if length == 0 return
+        const target = self.At(offset, length)
+        const origin = source.At(from, length)
+        // SAFETY: both ranges were checked by At.
+        unsafe {
+            discard copyMemory(pointerCast<*void>(target), pointerCast<*const void>(origin), usize.From(length))
+        }
+    }
+
+    // Writes the bytes of a text.
+    fn PokeText(self, offset u64, value String) void {
+        const length = u64.From(len(value))
+        var at u64 = 0
+        while at < length {
+            self.Poke8(offset + at, textByte(value, at))
+            at += 1
+        }
+    }
+}
+
+// Allocates a zeroed block on the C heap.
+fn NewBlock(size u64) Block {
+    // SAFETY: calloc returns null or size zeroed bytes; null is refused.
+    unsafe {
+        const memory = pointerCast<*u8>(zeroedMemory(usize.From(size), 1))
+        if isNull(memory) {
+            panic("out of memory")
+        }
+        return Block { base = memory size = size }
+    }
+}
+
+fn FreeBlock(block Block) void {
+    // SAFETY: the block came from NewBlock.
+    unsafe {
+        releaseMemory(pointerCast<*void>(block.base))
+    }
+}
+
+// Maps `size` bytes of anonymous memory, or returns the errno.
+fn MapAnonymous(size u64) Result<Block, i32> {
+    // SAFETY: mmap takes integers only; the result is checked before use.
+    unsafe {
+        const address = syscall("mmap", 0, size, 3, 16418, -1, 0)
+        if address < 0 && address >= -4095 return .Err(errnoOf(address))
+        discard syscall("madvise", address, size, 14)
+        return .Ok(Block { base = addressPointer(address) size = size })
+    }
+}
+
+// Maps `size` bytes of a descriptor shared, or returns the errno.
+fn MapShared(descriptor i32, size u64) Result<Block, i32> {
+    // SAFETY: mmap takes integers only; the result is checked before use.
+    unsafe {
+        const address = syscall("mmap", 0, size, 3, 1, descriptor, 0)
+        if address < 0 && address >= -4095 return .Err(errnoOf(address))
+        return .Ok(Block { base = addressPointer(address) size = size })
+    }
+}
+
+fn Unmap(block Block) void {
+    // SAFETY: the block is a mapping made by MapAnonymous or MapShared.
+    unsafe {
+        discard syscall("munmap", block.base, block.size)
+    }
+}
+
+fn addressPointer(address isize) *u8 {
+    // SAFETY: the slot is allocated here and freed before returning; it reinterprets an integer address.
+    unsafe {
+        const slot = pointerCast<*isize>(zeroedMemory(1, 8))
+        *slot = address
+        const found = *pointerCast<**u8>(slot)
+        releaseMemory(pointerCast<*void>(slot))
+        return found
+    }
+}
+
+// Returns the integer address of a pointer.
+fn pointerAddress(at *u8) u64 {
+    // SAFETY: the slot is allocated here and freed before returning; it reinterprets a pointer as an integer.
+    unsafe {
+        const slot = pointerCast<**u8>(zeroedMemory(1, 8))
+        *slot = at
+        const found = *pointerCast<*u64>(slot)
+        releaseMemory(pointerCast<*void>(slot))
+        return found
+    }
+}
+
+fn errnoOf(result isize) i32 {
+    match i32.From(-result) {
+        Ok(code): code
+        Err(error): 5
+    }
+}
+
+fn textByte(value String, at u64) u8 {
+    const found = text.ByteAt(value, at) else {
+        return 0
+    }
+    match u8.From(found) {
+        Ok(byte): byte
+        Err(error): 0
+    }
+}

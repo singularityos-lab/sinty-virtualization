@@ -1,0 +1,84 @@
+package sinty.virtualization
+
+// The CMOS real-time clock, reading the host's clock in UTC, with BCD
+// values and a 24-hour day.
+struct Rtc {
+    index u8
+    nmi u8
+
+    fn Read(self, port u64) u8 {
+        if port == 112 return self.index
+        rtcRegister(self.index & 127)
+    }
+
+    fn Write(&self, port u64, value u8) void {
+        if port == 112 {
+            self.index = value & 127
+            self.nmi = value & 128
+        }
+    }
+}
+
+fn bcd(value u64) u8 {
+    narrow8((value / 10) * 16 + value % 10)
+}
+
+fn rtcRegister(index u8) u8 {
+    if index == 10 return 38
+    if index == 11 return 2
+    if index == 12 return 0
+    if index == 13 return 128
+    if index > 9 return 0
+    const now = hostSeconds()
+    const days = now / 86400
+    const seconds = now % 86400
+    if index == 0 return bcd(seconds % 60)
+    if index == 2 return bcd(seconds / 60 % 60)
+    if index == 4 return bcd(seconds / 3600)
+    if index == 6 return narrow8((days + 4) % 7 + 1)
+    const date = civilDate(days)
+    if index == 7 return bcd(date % 100)
+    if index == 8 return bcd(date / 100 % 100)
+    if index == 9 return bcd(date / 10000 % 100)
+    0
+}
+
+// Returns a day count since 1970 as year * 10000 + month * 100 + day.
+fn civilDate(days u64) u64 {
+    const shifted = days + 719468
+    const era = shifted / 146097
+    const dayOfEra = shifted - era * 146097
+    const yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365
+    const dayOfYear = dayOfEra - (yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100)
+    const monthIndex = (dayOfYear * 5 + 2) / 153
+    const day = dayOfYear - (monthIndex * 153 + 2) / 5 + 1
+    const month = monthIndex + 3 if monthIndex < 10 else monthIndex - 9
+    var year = yearOfEra + era * 400
+    if month <= 2 {
+        year += 1
+    }
+    year * 10000 + month * 100 + day
+}
+
+fn hostSeconds() u64 {
+    const slot = NewBlock(16)
+    // SAFETY: the block holds one struct timespec.
+    unsafe {
+        discard syscall("clock_gettime", 0, slot.base)
+    }
+    const seconds = slot.Peek64(0)
+    FreeBlock(slot)
+    seconds
+}
+
+// Returns the monotonic clock in microseconds.
+fn monotonicMicroseconds() u64 {
+    const slot = NewBlock(16)
+    // SAFETY: the block holds one struct timespec.
+    unsafe {
+        discard syscall("clock_gettime", 1, slot.base)
+    }
+    const value = slot.Peek64(0) * 1000000 + slot.Peek64(8) / 1000
+    FreeBlock(slot)
+    value
+}

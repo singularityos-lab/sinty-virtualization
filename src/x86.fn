@@ -1,0 +1,504 @@
+package sinty.virtualization
+
+import linux
+import std.collections
+import std.text
+
+// The x86-64 side of the monitor: the in-kernel interrupt controller
+// and timer, the CPUID table, long mode, and the Linux boot protocol.
+
+fn x86ZeroPage() u64 {
+    28672
+}
+
+fn x86CommandLine() u64 {
+    131072
+}
+
+fn x86KernelStart() u64 {
+    1048576
+}
+
+// Returns where the hole for devices starts below 4 GiB.
+fn X86HoleStart() u64 {
+    3221225472
+}
+
+// Returns the guest address of the framebuffer, inside the hole.
+fn X86FramebufferAddress() u64 {
+    3489660928
+}
+
+// Creates the interrupt controllers and the timer the guest expects on a
+// PC.
+fn X86Prepare(machine Machine) Result<void, String> {
+    const tss = kvmCall(machine.vm, kvmRequest(0, 71, 0), 4294692864)
+    if tss < 0 return .Err(kvmFailure("KVM_SET_TSS_ADDR", tss))
+    const slot = NewBlock(8)
+    slot.Poke64(0, 4294688768)
+    const identity = kvmCall(machine.vm, kvmRequest(1, 72, 8), pointerAddress(slot.base))
+    FreeBlock(slot)
+    if identity < 0 return .Err(kvmFailure("KVM_SET_IDENTITY_MAP_ADDR", identity))
+    const chip = kvmCall(machine.vm, kvmRequest(0, 96, 0), 0)
+    if chip < 0 return .Err(kvmFailure("KVM_CREATE_IRQCHIP", chip))
+    const config = NewBlock(64)
+    config.Poke32(0, 1)
+    const pit = kvmCall(machine.vm, kvmRequest(1, 119, 64), pointerAddress(config.base))
+    FreeBlock(config)
+    if pit < 0 return .Err(kvmFailure("KVM_CREATE_PIT2", pit))
+    .Ok
+}
+
+// Gives the vCPU the host's supported CPUID table, marked as a guest.
+fn x86SetCpuid(machine Machine) Result<void, String> {
+    const count u64 = 128
+    const table = NewBlock(8 + count * 40)
+    table.Poke32(0, 128)
+    const got = kvmCall(machine.system, kvmRequest(3, 5, 8), pointerAddress(table.base))
+    if got < 0 {
+        FreeBlock(table)
+        return .Err(kvmFailure("KVM_GET_SUPPORTED_CPUID", got))
+    }
+    const entries = u64.From(table.Peek32(0))
+    var at u64 = 0
+    while at < entries {
+        const entry = at * 40 + 8
+        const function = table.Peek32(entry)
+        if function == 1 {
+            table.Poke32(entry + 16, table.Peek32(entry + 16) & 16777215)
+            table.Poke32(entry + 20, table.Peek32(entry + 20) | 2147483648)
+        }
+        at += 1
+    }
+    const set = kvmCall(machine.vcpu, kvmRequest(1, 144, 8), pointerAddress(table.base))
+    FreeBlock(table)
+    if set < 0 return .Err(kvmFailure("KVM_SET_CPUID2", set))
+    .Ok
+}
+
+fn x86Segment(sregs Block, offset u64, selector u16, kind u8, code bool) void {
+    sregs.Poke64(offset, 0)
+    sregs.Poke32(offset + 8, 4294967295)
+    sregs.Poke16(offset + 12, selector)
+    sregs.Poke8(offset + 14, kind)
+    sregs.Poke8(offset + 15, 1)
+    sregs.Poke8(offset + 16, 0)
+    sregs.Poke8(offset + 17, 0 if code else 1)
+    sregs.Poke8(offset + 18, 1)
+    sregs.Poke8(offset + 19, 1 if code else 0)
+    sregs.Poke8(offset + 20, 1)
+    sregs.Poke8(offset + 21, 0)
+    sregs.Poke8(offset + 22, 0)
+}
+
+// Puts the vCPU in 64-bit mode with the first 4 GiB identity mapped,
+// ready to enter a Linux kernel at `entry` with the zero page in rsi.
+fn X86StartVcpu(machine Machine, ram Ram, entry u64) Result<void, String> {
+    x86SetCpuid(machine) else reason {
+        return .Err(reason)
+    }
+    ram.Write64(1280, 0)
+    ram.Write64(1288, 0)
+    ram.Write64(1296, 49428545226735615)
+    ram.Write64(1304, 58426948388454399)
+    ram.Write64(1312, 40403753785950207)
+    ram.Write64(36864, 40960 + 3)
+    var directory u64 = 0
+    while directory < 4 {
+        ram.Write64(40960 + directory * 8, 45056 + directory * 4096 + 3)
+        directory += 1
+    }
+    var page u64 = 0
+    while page < 2048 {
+        ram.Write64(45056 + page * 8, page * 2097152 + 131)
+        page += 1
+    }
+    const sregs = NewBlock(312)
+    const got = kvmCall(machine.vcpu, kvmRequest(2, 131, 312), pointerAddress(sregs.base))
+    if got < 0 return .Err(kvmFailure("KVM_GET_SREGS", got))
+    x86Segment(sregs, 0, 16, 11, true)
+    x86Segment(sregs, 24, 24, 3, false)
+    x86Segment(sregs, 48, 24, 3, false)
+    x86Segment(sregs, 72, 24, 3, false)
+    x86Segment(sregs, 96, 24, 3, false)
+    x86Segment(sregs, 120, 24, 3, false)
+    x86Segment(sregs, 144, 32, 11, false)
+    sregs.Poke8(144 + 18, 0)
+    sregs.Poke8(144 + 19, 0)
+    sregs.Poke8(144 + 17, 0)
+    sregs.Poke64(192, 1280)
+    sregs.Poke16(200, 39)
+    sregs.Poke64(208, 0)
+    sregs.Poke16(216, 0)
+    sregs.Poke64(224, 2147483697)
+    sregs.Poke64(240, 36864)
+    sregs.Poke64(248, 32)
+    sregs.Poke64(264, 1280)
+    const set = kvmCall(machine.vcpu, kvmRequest(1, 132, 312), pointerAddress(sregs.base))
+    FreeBlock(sregs)
+    if set < 0 return .Err(kvmFailure("KVM_SET_SREGS", set))
+    const registers = NewBlock(144)
+    registers.Poke64(32, x86ZeroPage())
+    registers.Poke64(48, 36848)
+    registers.Poke64(56, 36848)
+    registers.Poke64(128, entry)
+    registers.Poke64(136, 2)
+    const done = machine.SetRegisters(registers)
+    FreeBlock(registers)
+    done
+}
+
+// A file put into the guest's initial RAM disk at a path.
+struct GuestFile {
+    Path String
+    Host String
+}
+
+// What the guest kernel is booted with.
+struct LinuxBoot {
+    Kernel String
+    Initrd String
+    CommandLine String
+    Files own collections.Queue<GuestFile>
+}
+
+fn hexDigit(value u64) u8 {
+    const nibble = narrow8(value & 15)
+    if nibble < 10 return 48 + nibble
+    87 + nibble
+}
+
+fn narrow8(value u64) u8 {
+    match u8.From(value & 255) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn narrow16(value u64) u16 {
+    match u16.From(value & 65535) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn narrow32(value u64) u32 {
+    match u32.From(value & 4294967295) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn alignUp(value u64, unit u64) u64 {
+    (value + unit - 1) / unit * unit
+}
+
+// Writes newc cpio entries into guest memory, from `at` on.
+struct cpioWriter {
+    ram Ram
+    at u64
+    inode u64
+    limit u64
+
+    fn field(&self, value u64) void {
+        var shift u64 = 28
+        var index u64 = 0
+        while index < 8 {
+            self.ram.Write8(self.at + index, hexDigit(value >> shift))
+            if shift >= 4 {
+                shift -= 4
+            }
+            index += 1
+        }
+        self.at += 8
+    }
+
+    fn header(&self, name String, mode u64, size u64) Result<void, String> {
+        const nameSize = u64.From(len(name)) + 1
+        const need = alignUp(110 + nameSize, 4) + alignUp(size, 4)
+        if self.at + need > self.limit return .Err("initial RAM disk does not fit below its limit")
+        self.ram.WriteText(self.at, "070701")
+        self.at += 6
+        self.inode += 1
+        self.field(self.inode)
+        self.field(mode)
+        self.field(0)
+        self.field(0)
+        self.field(1)
+        self.field(0)
+        self.field(size)
+        self.field(0)
+        self.field(0)
+        self.field(0)
+        self.field(0)
+        self.field(nameSize)
+        self.field(0)
+        self.ram.WriteText(self.at, name)
+        self.at = alignUp(self.at + nameSize, 4)
+        .Ok
+    }
+
+    fn directory(&self, name String) Result<void, String> {
+        self.header(name, 16877, 0)
+    }
+
+    fn file(&self, name String, host String) Result<void, String> {
+        const opened = OpenRead(host) else reason {
+            return .Err(reason)
+        }
+        self.header(name, 33188, opened.Size) else reason {
+            linux.CloseDescriptor(opened.Descriptor)
+            return .Err(reason)
+        }
+        const loaded = self.ram.LoadFile(self.at, opened.Descriptor, 0, opened.Size)
+        linux.CloseDescriptor(opened.Descriptor)
+        loaded else reason {
+            return .Err(host + ": " + reason)
+        }
+        self.at = alignUp(self.at + opened.Size, 4)
+        .Ok
+    }
+}
+
+fn parentsOf(path String) own collections.Queue<String> {
+    var found = collections.NewQueue<String>()
+    const length = u64.From(len(path))
+    var at u64 = 1
+    while at < length {
+        if textByte(path, at) == 47 {
+            match text.Slice(path, 0, at) {
+                Ok(parent): found.Enqueue($parent)
+                Err(error): {}
+            }
+        }
+        at += 1
+    }
+    found
+}
+
+fn fileSizeOf(path String) Result<u64, String> {
+    const opened = OpenRead(path) else reason {
+        return .Err(reason)
+    }
+    linux.CloseDescriptor(opened.Descriptor)
+    .Ok(opened.Size)
+}
+
+fn entrySize(name String, size u64) u64 {
+    alignUp(110 + u64.From(len(name)) + 1, 4) + alignUp(size, 4)
+}
+
+// Where the initial RAM disk landed.
+struct InitrdPlace {
+    Address u64
+    Size u64
+}
+
+// Places the initial RAM disk, with the extra files appended as a cpio
+// archive, ending below `limit`.
+fn x86LoadInitrd(ram Ram, &boot LinuxBoot, limit u64) Result<InitrdPlace, String> {
+    var base u64 = 0
+    if boot.Initrd != "" {
+        const size = fileSizeOf(boot.Initrd) else reason {
+            return .Err(reason)
+        }
+        base = alignUp(size, 4)
+    }
+    var total = base
+    const count = boot.Files.Len()
+    var index = 0
+    while index < count {
+        index += 1
+        match boot.Files.Dequeue() {
+            Some(entry): {
+                const size = fileSizeOf(entry.Host) else reason {
+                    return .Err(reason)
+                }
+                var parents = parentsOf(entry.Path)
+                while parents.Len() > 0 {
+                    match parents.Dequeue() {
+                        Some(parent): {
+                            total += entrySize(parent, 0)
+                        }
+                        None: {}
+                    }
+                }
+                total += entrySize(entry.Path, size)
+                boot.Files.Enqueue($entry)
+            }
+            None: {}
+        }
+    }
+    if count > 0 {
+        total += entrySize("TRAILER!!!", 0)
+    }
+    if total == 0 return .Ok(InitrdPlace { Address = 0 Size = 0 })
+    if total + 16777216 > limit return .Err("initial RAM disk too large for guest memory")
+    const start = (limit - total) / 4096 * 4096
+    if boot.Initrd != "" {
+        const opened = OpenRead(boot.Initrd) else reason {
+            return .Err(reason)
+        }
+        const loaded = ram.LoadFile(start, opened.Descriptor, 0, opened.Size)
+        linux.CloseDescriptor(opened.Descriptor)
+        loaded else reason {
+            return .Err(boot.Initrd + ": " + reason)
+        }
+    }
+    var writer = cpioWriter { ram = ram at = start + base inode = 300000 limit = start + total }
+    index = 0
+    while index < count {
+        index += 1
+        match boot.Files.Dequeue() {
+            Some(entry): {
+                var parents = parentsOf(entry.Path)
+                while parents.Len() > 0 {
+                    match parents.Dequeue() {
+                        Some(parent): {
+                            writer.directory(parent) else reason {
+                                return .Err(reason)
+                            }
+                        }
+                        None: {}
+                    }
+                }
+                writer.file(entry.Path, entry.Host) else reason {
+                    return .Err(reason)
+                }
+                boot.Files.Enqueue($entry)
+            }
+            None: {}
+        }
+    }
+    if count > 0 {
+        writer.header("TRAILER!!!", 0, 0) else reason {
+            return .Err(reason)
+        }
+    }
+    .Ok(InitrdPlace { Address = start Size = writer.at - start })
+}
+
+// Describes a linear framebuffer to the guest.
+struct FramebufferMode {
+    Address u64
+    Width u32
+    Height u32
+    Stride u32
+}
+
+// Loads a bzImage, its initial RAM disk and command line, writes the zero
+// page with the memory map and framebuffer, and returns the 64-bit entry.
+fn X86LoadLinux(ram Ram, &boot LinuxBoot, screen Option<FramebufferMode>) Result<u64, String> {
+    const kernel = OpenRead(boot.Kernel) else reason {
+        return .Err(reason)
+    }
+    const header = NewBlock(4096)
+    var got isize = 0
+    // SAFETY: the block holds 4096 bytes and the read asks for 4096 at most.
+    unsafe {
+        got = syscall("pread64", kernel.Descriptor, header.base, 4096, 0)
+    }
+    if got < 1024 {
+        linux.CloseDescriptor(kernel.Descriptor)
+        return .Err(boot.Kernel + ": too short for a bzImage")
+    }
+    if header.Peek32(514) != 1400005704 {
+        linux.CloseDescriptor(kernel.Descriptor)
+        return .Err(boot.Kernel + ": no Linux boot header")
+    }
+    const protocol = header.Peek16(518)
+    if protocol < 524 {
+        linux.CloseDescriptor(kernel.Descriptor)
+        return .Err(boot.Kernel + ": boot protocol older than 2.12")
+    }
+    if (header.Peek16(566) & 1) == 0 {
+        linux.CloseDescriptor(kernel.Descriptor)
+        return .Err(boot.Kernel + ": no 64-bit entry")
+    }
+    var sectors = u64.From(header.Peek8(497))
+    if sectors == 0 {
+        sectors = 4
+    }
+    const setupSize = (sectors + 1) * 512
+    const zero = x86ZeroPage()
+    var at u64 = 0
+    while at < 4096 {
+        ram.Write8(zero + at, 0)
+        at += 1
+    }
+    const headerEnd = u64.From(header.Peek8(513)) + 514
+    at = 497
+    while at < headerEnd {
+        ram.Write8(zero + at, header.Peek8(at))
+        at += 1
+    }
+    FreeBlock(header)
+    const loaded = ram.LoadFile(x86KernelStart(), kernel.Descriptor, setupSize, kernel.Size - setupSize)
+    linux.CloseDescriptor(kernel.Descriptor)
+    loaded else reason {
+        return .Err(boot.Kernel + ": " + reason)
+    }
+    ram.Write8(zero + 528, 255)
+    ram.Write8(zero + 529, ram.Read8(zero + 529) | 129)
+    ram.Write16(zero + 548, 65024)
+    ram.Write16(zero + 506, 65535)
+    const commandSize = u64.From(len(boot.CommandLine))
+    if commandSize > 2047 return .Err("command line longer than 2047 bytes")
+    ram.WriteText(x86CommandLine(), boot.CommandLine)
+    ram.Write32(zero + 552, narrow32(x86CommandLine()))
+    var initrdLimit = u64.From(ram.Read32(zero + 556)) + 1
+    if initrdLimit > ram.low.size {
+        initrdLimit = ram.low.size
+    }
+    const initrd = x86LoadInitrd(ram, &boot, initrdLimit) else reason {
+        return .Err(reason)
+    }
+    ram.Write32(zero + 536, narrow32(initrd.Address))
+    ram.Write32(zero + 540, narrow32(initrd.Size))
+    x86MemoryMap(ram)
+    match screen {
+        Some(mode): x86Screen(ram, mode)
+        None: {}
+    }
+    .Ok(x86KernelStart() + 512)
+}
+
+fn x86MapEntry(ram Ram, index u64, start u64, size u64, kind u32) void {
+    const entry = x86ZeroPage() + 720 + index * 20
+    ram.Write64(entry, start)
+    ram.Write64(entry + 8, size)
+    ram.Write32(entry + 16, kind)
+}
+
+fn x86MemoryMap(ram Ram) void {
+    x86MapEntry(ram, 0, 0, 654336, 1)
+    x86MapEntry(ram, 1, 654336, 1024, 2)
+    x86MapEntry(ram, 2, 983040, 65536, 2)
+    x86MapEntry(ram, 3, 1048576, ram.low.size - 1048576, 1)
+    var entries u8 = 4
+    if ram.high.size > 0 {
+        x86MapEntry(ram, 4, ram.highStart, ram.high.size, 1)
+        entries = 5
+    }
+    ram.Write8(x86ZeroPage() + 488, entries)
+}
+
+fn x86Screen(ram Ram, mode FramebufferMode) void {
+    const zero = x86ZeroPage()
+    ram.Write8(zero + 15, 112)
+    ram.Write16(zero + 18, narrow16(u64.From(mode.Width)))
+    ram.Write16(zero + 20, narrow16(u64.From(mode.Height)))
+    ram.Write16(zero + 22, 32)
+    ram.Write32(zero + 24, narrow32(mode.Address))
+    ram.Write32(zero + 28, mode.Stride * mode.Height)
+    ram.Write16(zero + 36, narrow16(u64.From(mode.Stride)))
+    ram.Write8(zero + 38, 8)
+    ram.Write8(zero + 39, 16)
+    ram.Write8(zero + 40, 8)
+    ram.Write8(zero + 41, 8)
+    ram.Write8(zero + 42, 8)
+    ram.Write8(zero + 43, 0)
+    ram.Write8(zero + 44, 8)
+    ram.Write8(zero + 45, 24)
+    ram.Write16(zero + 50, 1)
+}

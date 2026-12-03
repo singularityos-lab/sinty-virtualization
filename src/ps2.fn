@@ -1,0 +1,336 @@
+package sinty.virtualization
+
+// An i8042 keyboard controller with a PS/2 keyboard and an IntelliMouse
+// behind it. The keyboard speaks scan code set 1, what the controller
+// gives with translation on.
+struct Ps2 {
+    control u8
+    queue Block
+    head u64
+    count u64
+    full bool
+    data u8
+    fromAux bool
+    lastCommand bool
+    controllerCommand u8
+    keyboardCommand u8
+    mouseCommand u8
+    mouseReporting bool
+    mouseId u8
+    rates u32
+    keyboardLine bool
+    mouseLine bool
+    resetAsked bool
+
+    fn Read(&self, port u64) u8 {
+        if port == 100 {
+            var status u8 = 20
+            if self.full {
+                status = status | 1
+            }
+            if self.full && self.fromAux {
+                status = status | 32
+            }
+            if self.lastCommand {
+                status = status | 8
+            }
+            return status
+        }
+        const value = self.data
+        self.full = false
+        self.fill()
+        value
+    }
+
+    fn Write(&self, port u64, value u8) void {
+        if port == 100 {
+            self.lastCommand = true
+            self.command(value)
+            return
+        }
+        self.lastCommand = false
+        const pending = self.controllerCommand
+        self.controllerCommand = 0
+        if pending == 96 {
+            self.control = value
+            return
+        }
+        if pending == 210 {
+            self.push(value, false)
+            return
+        }
+        if pending == 211 {
+            self.push(value, true)
+            return
+        }
+        if pending == 212 {
+            self.mouse(value)
+            return
+        }
+        if pending == 209 return
+        self.keyboard(value)
+    }
+
+    fn command(&self, value u8) void {
+        if value == 32 {
+            self.reply(self.control)
+            return
+        }
+        if value == 96 || value == 209 || value == 210 || value == 211 || value == 212 {
+            self.controllerCommand = value
+            return
+        }
+        if value == 167 {
+            self.control = self.control | 32
+            return
+        }
+        if value == 168 {
+            self.control = self.control & 223
+            return
+        }
+        if value == 169 || value == 171 {
+            self.reply(0)
+            return
+        }
+        if value == 170 {
+            self.reply(85)
+            return
+        }
+        if value == 173 {
+            self.control = self.control | 16
+            return
+        }
+        if value == 174 {
+            self.control = self.control & 239
+            return
+        }
+        if value == 254 {
+            self.resetAsked = true
+        }
+    }
+
+    fn keyboard(&self, value u8) void {
+        const pending = self.keyboardCommand
+        self.keyboardCommand = 0
+        if pending == 240 {
+            self.push(250, false)
+            if value == 0 {
+                self.push(2, false)
+            }
+            return
+        }
+        if pending != 0 {
+            self.push(250, false)
+            return
+        }
+        if value == 255 {
+            self.push(250, false)
+            self.push(170, false)
+            return
+        }
+        if value == 242 {
+            self.push(250, false)
+            self.push(171, false)
+            self.push(131, false)
+            return
+        }
+        if value == 238 {
+            self.push(238, false)
+            return
+        }
+        if value == 237 || value == 240 || value == 243 {
+            self.keyboardCommand = value
+        }
+        self.push(250, false)
+    }
+
+    fn mouse(&self, value u8) void {
+        const pending = self.mouseCommand
+        self.mouseCommand = 0
+        if pending == 243 {
+            self.rates = ((self.rates << 8) | u32.From(value)) & 16777215
+            if self.rates == 13132880 {
+                self.mouseId = 3
+            }
+            self.push(250, true)
+            return
+        }
+        if pending != 0 {
+            self.push(250, true)
+            return
+        }
+        if value == 255 {
+            self.mouseId = 0
+            self.mouseReporting = false
+            self.push(250, true)
+            self.push(170, true)
+            self.push(0, true)
+            return
+        }
+        if value == 242 {
+            self.push(250, true)
+            self.push(self.mouseId, true)
+            return
+        }
+        if value == 244 {
+            self.mouseReporting = true
+            self.push(250, true)
+            return
+        }
+        if value == 245 {
+            self.mouseReporting = false
+            self.push(250, true)
+            return
+        }
+        if value == 246 {
+            self.mouseId = 0
+            self.push(250, true)
+            return
+        }
+        if value == 233 {
+            self.push(250, true)
+            self.push(0, true)
+            self.push(2, true)
+            self.push(100, true)
+            return
+        }
+        if value == 235 {
+            self.push(250, true)
+            self.push(8, true)
+            self.push(0, true)
+            self.push(0, true)
+            return
+        }
+        if value == 243 || value == 232 {
+            self.mouseCommand = value
+        }
+        self.push(250, true)
+    }
+
+    // Puts a controller answer in the output buffer.
+    fn reply(&self, value u8) void {
+        self.push(value, false)
+    }
+
+    fn push(&self, value u8, aux bool) void {
+        if self.count == self.queue.size / 2 return
+        const slot = ((self.head + self.count) % (self.queue.size / 2)) * 2
+        self.queue.Poke8(slot, value)
+        self.queue.Poke8(slot + 1, 1 if aux else 0)
+        self.count += 1
+        self.fill()
+    }
+
+    fn fill(&self) void {
+        if self.full || self.count == 0 return
+        const slot = self.head * 2
+        self.data = self.queue.Peek8(slot)
+        self.fromAux = self.queue.Peek8(slot + 1) != 0
+        self.head = (self.head + 1) % (self.queue.size / 2)
+        self.count -= 1
+        self.full = true
+        if self.fromAux {
+            self.mouseLine = (self.control & 2) != 0
+            return
+        }
+        self.keyboardLine = (self.control & 1) != 0
+    }
+
+    // Takes the interrupts to pulse: bit 0 for the keyboard, bit 1 for
+    // the mouse.
+    fn TakeLines(&self) u8 {
+        var lines u8 = 0
+        if self.keyboardLine {
+            lines = lines | 1
+        }
+        if self.mouseLine {
+            lines = lines | 2
+        }
+        self.keyboardLine = false
+        self.mouseLine = false
+        lines
+    }
+
+    // Sends a key press or release, by its scan code in set 1, with the
+    // 0xE0 prefix when `extended`.
+    fn Key(&self, code u8, extended bool, pressed bool) void {
+        if (self.control & 16) != 0 return
+        if extended {
+            self.push(224, false)
+        }
+        self.push(code if pressed else code | 128, false)
+    }
+
+    // Sends mouse motion, buttons held and wheel steps.
+    fn Motion(&self, dx i32, dy i32, buttons u8, wheel i32) void {
+        if !self.mouseReporting || (self.control & 32) != 0 return
+        var leftX = dx
+        var leftY = dy
+        var leftWheel = wheel
+        var first = true
+        while first || leftX != 0 || leftY != 0 || leftWheel != 0 {
+            first = false
+            const stepX = clampStep(leftX)
+            const stepY = clampStep(leftY)
+            const stepWheel = clampWheel(leftWheel)
+            leftX -= stepX
+            leftY -= stepY
+            leftWheel -= stepWheel
+            var head u8 = 8 | (buttons & 7)
+            if stepX < 0 {
+                head = head | 16
+            }
+            if stepY > 0 {
+                head = head | 32
+            }
+            self.push(head, true)
+            self.push(lowByte(stepX), true)
+            self.push(lowByte(0 - stepY), true)
+            if self.mouseId == 3 {
+                self.push(lowByte(stepWheel), true)
+            }
+        }
+    }
+}
+
+fn clampStep(value i32) i32 {
+    if value > 255 return 255
+    if value < -255 return -255
+    value
+}
+
+fn clampWheel(value i32) i32 {
+    if value > 7 return 7
+    if value < -8 return -8
+    value
+}
+
+fn lowByte(value i32) u8 {
+    const wide = i64.From(value) + 256
+    match u8.From(wide % 256) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn NewPs2() Ps2 {
+    Ps2 {
+        control = 71
+        queue = NewBlock(2048)
+        head = 0
+        count = 0
+        full = false
+        data = 0
+        fromAux = false
+        lastCommand = false
+        controllerCommand = 0
+        keyboardCommand = 0
+        mouseCommand = 0
+        mouseReporting = false
+        mouseId = 0
+        rates = 0
+        keyboardLine = false
+        mouseLine = false
+        resetAsked = false
+    }
+}

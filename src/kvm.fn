@@ -1,0 +1,169 @@
+package sinty.virtualization
+
+import linux
+import std.format
+
+// Returns the number of a KVM request: `direction` is 0 for none, 1 for
+// write, 2 for read and 3 for both.
+fn kvmRequest(direction u64, number u64, size u64) u64 {
+    direction * 1073741824 + size * 65536 + 44544 + number
+}
+
+fn kvmCall(descriptor i32, request u64, argument u64) isize {
+    var result isize = -4
+    while result == -4 || result == -11 {
+        // SAFETY: every request passes either an integer or the address of a block sized for it.
+        unsafe {
+            result = syscall("ioctl", descriptor, request, argument)
+        }
+    }
+    result
+}
+
+fn kvmFailure(what String, result isize) String {
+    what + ": " + linux.ErrorText(errnoOf(result))
+}
+
+// The exits a vCPU returns from `Run`.
+fn ExitIo() u32 {
+    2
+}
+
+fn ExitHalt() u32 {
+    5
+}
+
+fn ExitMmio() u32 {
+    6
+}
+
+fn ExitShutdown() u32 {
+    8
+}
+
+fn ExitFailEntry() u32 {
+    9
+}
+
+fn ExitInterrupted() u32 {
+    10
+}
+
+fn ExitInternal() u32 {
+    17
+}
+
+fn ExitSystemEvent() u32 {
+    24
+}
+
+// A KVM virtual machine with one vCPU.
+struct Machine {
+    system i32
+    vm i32
+    vcpu i32
+    run Block
+
+    // Asserts or clears an interrupt line of the in-kernel interrupt
+    // controller.
+    fn Line(self, line u32, level bool) void {
+        const request = NewBlock(8)
+        request.Poke32(0, line)
+        request.Poke32(4, 1 if level else 0)
+        discard kvmCall(self.vm, kvmRequest(1, 97, 8), pointerAddress(request.base))
+        FreeBlock(request)
+    }
+
+    // Gives the guest a block of host memory at a guest physical address.
+    fn AddMemory(self, slot u32, address u64, memory Block) Result<void, String> {
+        const region = NewBlock(32)
+        region.Poke32(0, slot)
+        region.Poke32(4, 0)
+        region.Poke64(8, address)
+        region.Poke64(16, memory.size)
+        region.Poke64(24, pointerAddress(memory.base))
+        const result = kvmCall(self.vm, kvmRequest(1, 70, 32), pointerAddress(region.base))
+        FreeBlock(region)
+        if result < 0 return .Err(kvmFailure("KVM_SET_USER_MEMORY_REGION", result))
+        .Ok
+    }
+
+    // Runs the vCPU until it exits, returning the exit reason, or
+    // `ExitInterrupted` when a signal stopped it.
+    fn Run(self) u32 {
+        var result isize = 0
+        // SAFETY: KVM_RUN takes no argument; the run area is mapped for the vCPU.
+        unsafe {
+            result = syscall("ioctl", self.vcpu, 44672, 0)
+        }
+        if result == -4 || result == -11 return ExitInterrupted()
+        if result < 0 {
+            print(kvmFailure("KVM_RUN", result))
+            return ExitInternal()
+        }
+        self.run.Peek32(8)
+    }
+
+    // Reads the vCPU's general registers into a block of 144 bytes.
+    fn Registers(self) Block {
+        const registers = NewBlock(144)
+        discard kvmCall(self.vcpu, kvmRequest(2, 129, 144), pointerAddress(registers.base))
+        registers
+    }
+
+    fn SetRegisters(self, registers Block) Result<void, String> {
+        const result = kvmCall(self.vcpu, kvmRequest(1, 130, 144), pointerAddress(registers.base))
+        if result < 0 return .Err(kvmFailure("KVM_SET_REGS", result))
+        .Ok
+    }
+}
+
+// Opens KVM, creates a machine and its vCPU.
+fn OpenMachine() Result<Machine, String> {
+    var system isize = 0
+    // SAFETY: the path is a NUL-terminated literal.
+    unsafe {
+        system = syscall("openat", -100, cString("/dev/kvm"), 524290, 0)
+    }
+    if system < 0 return .Err(kvmFailure("open /dev/kvm", system))
+    const kvm = descriptorOf(system)
+    const version = kvmCall(kvm, kvmRequest(0, 0, 0), 0)
+    if version != 12 return .Err("KVM API version " + format.Isize(version) + " is not 12")
+    const vm = kvmCall(kvm, kvmRequest(0, 1, 0), 0)
+    if vm < 0 return .Err(kvmFailure("KVM_CREATE_VM", vm))
+    .Ok(Machine {
+        system = kvm
+        vm = descriptorOf(vm)
+        vcpu = -1
+        run = Block { base = addressPointer(0) size = 0 }
+    })
+}
+
+// Creates vCPU 0 and maps its run area.
+fn CreateVcpu(&machine Machine) Result<void, String> {
+    const vcpu = kvmCall(machine.vm, kvmRequest(0, 65, 0), 0)
+    if vcpu < 0 return .Err(kvmFailure("KVM_CREATE_VCPU", vcpu))
+    const size = kvmCall(machine.system, kvmRequest(0, 4, 0), 0)
+    if size <= 0 return .Err(kvmFailure("KVM_GET_VCPU_MMAP_SIZE", size))
+    const descriptor = descriptorOf(vcpu)
+    const run = MapShared(descriptor, wordOf(size)) else code {
+        return .Err("mmap vcpu: " + linux.ErrorText(code))
+    }
+    machine.vcpu = descriptor
+    machine.run = run
+    .Ok
+}
+
+fn descriptorOf(value isize) i32 {
+    match i32.From(value) {
+        Ok(found): found
+        Err(error): -1
+    }
+}
+
+fn wordOf(value isize) u64 {
+    match u64.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
