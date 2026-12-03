@@ -34,6 +34,8 @@ struct Window {
     buttons u32
     wheel f64
     failure String
+    shown u64
+    released u64
 
     fn send(&self, &request wayland.Request) void {
         match self.connection.Send(&request) {
@@ -49,6 +51,16 @@ struct Window {
     fn empty(&self, object u32, opcode u16) void {
         var request = wayland.NewRequest(object, opcode)
         self.send(&request)
+    }
+
+    // Returns how many frames the compositor showed and how many buffers
+    // it gave back.
+    fn Shown(self) u64 {
+        self.shown
+    }
+
+    fn Released(self) u64 {
+        self.released
     }
 
     // Tells whether the compositor closed the window or the connection.
@@ -112,14 +124,17 @@ struct Window {
         }
         if object == self.frameWait && object != 0 {
             self.frameWait = 0
+            self.shown += 1
             return
         }
         if object == self.buffers[0] {
             self.busy[0] = false
+            self.released += 1
             return
         }
         if object == self.buffers[1] {
             self.busy[1] = false
+            self.released += 1
             return
         }
         if object == self.seat {
@@ -139,6 +154,15 @@ struct Window {
         if event.Opcode != 0 return
         var args = wayland.ArgsOf(event)
         const capabilities = args.U32()
+        if (capabilities & 1) == 0 && self.pointer != 0 {
+            self.empty(self.pointer, 1)
+            self.pointer = 0
+            self.havePosition = false
+        }
+        if (capabilities & 2) == 0 && self.keyboard != 0 {
+            self.empty(self.keyboard, 0)
+            self.keyboard = 0
+        }
         if (capabilities & 1) != 0 && self.pointer == 0 {
             self.pointer = self.connection.NewId()
             var request = wayland.NewRequest(self.seat, 0)
@@ -364,6 +388,8 @@ fn NoWindow() own Window {
         buttons = 0
         wheel = 0.0
         failure = ""
+        shown = 0
+        released = 0
     }
 }
 

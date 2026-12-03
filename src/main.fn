@@ -245,6 +245,7 @@ fn run(machine Machine, &window Window, framebuffer Block, $control Control) i32
     var lastService u64 = 0
     var lastFrame u64 = 0
     var exits u64 = 0
+    var lastReport u64 = 0
     const scratch = NewBlock(4096)
     while true {
         const reason = machine.Run()
@@ -281,6 +282,10 @@ fn run(machine Machine, &window Window, framebuffer Block, $control Control) i32
         if now - lastFrame >= 33000 {
             lastFrame = now
             window.Present(framebuffer)
+        }
+        if now - lastReport >= 10000000 && parsedWindow(window) {
+            lastReport = now
+            discard io.WriteStderrText("sinty-virtualization: display showed " + format.U64(window.Shown()) + " frames, " + format.U64(window.Released()) + " buffers returned\n")
         }
         if window.Closed() {
             devices.serial.Flush()
@@ -360,4 +365,8 @@ fn mmioExit(machine Machine) void {
     const area = machine.run
     if area.Peek8(52) != 0 return
     area.Poke64(40, 18446744073709551615)
+}
+
+fn parsedWindow(window Window) bool {
+    window.active
 }
