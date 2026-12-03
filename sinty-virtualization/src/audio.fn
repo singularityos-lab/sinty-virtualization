@@ -1,0 +1,276 @@
+package sinty.virtualization
+
+import linux
+import std.bytes
+import std.collections
+
+// Bytes of 16-bit stereo samples at 48 kHz in one second.
+fn audioBytesPerSecond() u64 {
+    192000
+}
+
+// One stream of the Sinty audio device: a ring in guest memory that the
+// device walks a period at a time, at the pace of the host clock.
+struct AudioStream {
+    ring u64
+    bytes u32
+    period u32
+    running bool
+    position u32
+    started u64
+    periods u64
+
+    fn Read(self, offset u64) u32 {
+        if offset == 0 return narrow32(self.ring)
+        if offset == 4 return narrow32(self.ring >> 32)
+        if offset == 8 return self.bytes
+        if offset == 12 return self.period
+        if offset == 16 return 1 if self.running else 0
+        if offset == 20 return self.position
+        0
+    }
+
+    fn Write(&self, offset u64, value u32, now u64) void {
+        if offset == 0 {
+            self.ring = withHalf(self.ring, false, value)
+            self.position = 0
+            return
+        }
+        if offset == 4 {
+            self.ring = withHalf(self.ring, true, value)
+            return
+        }
+        if offset == 8 {
+            self.bytes = value
+            return
+        }
+        if offset == 12 {
+            self.period = value
+            return
+        }
+        if offset == 16 {
+            self.running = (value & 1) != 0 && self.usable()
+            self.started = now
+            self.periods = 0
+        }
+    }
+
+    fn usable(self) bool {
+        self.period > 0 && self.bytes >= self.period && self.bytes % self.period == 0
+    }
+
+    // How many periods are due by `now` and not done yet, skipping ahead
+    // when the device fell more than a whole ring behind.
+    fn due(&self, now u64) u64 {
+        if !self.running || now < self.started return 0
+        const played = (now - self.started) * audioBytesPerSecond() / 1000000
+        const wanted = played / u64.From(self.period)
+        if wanted <= self.periods return 0
+        const ringPeriods = u64.From(self.bytes / self.period)
+        if wanted - self.periods > ringPeriods {
+            self.periods = wanted - ringPeriods
+        }
+        wanted - self.periods
+    }
+
+    fn step(&self) void {
+        self.position = (self.position + self.period) % self.bytes
+        self.periods += 1
+    }
+}
+
+// The Sinty audio device: a playback and a capture stream of 16-bit
+// stereo samples at 48 kHz, the same on every architecture.
+//
+// Registers, 32 bits each: 0 version, 4 features (bit 0 playback, bit 1
+// capture), 8 status (bit N: a period of stream N ended, cleared by
+// reading). Stream N starts at 64 + 64 * N: 0 and 4 ring address, 8 ring
+// bytes, 12 period bytes, 16 control (bit 0 running), 20 position.
+struct SintyAudio {
+    ram Ram
+    machine Machine
+    line u32
+    playing AudioStream
+    recording AudioStream
+    status u32
+    asserted bool
+    played own collections.Queue<own bytes.Bytes>
+
+    fn Read(&self, offset u64) u32 {
+        if offset == 0 return 1
+        if offset == 4 return 3
+        if offset == 8 {
+            const value = self.status
+            self.status = 0
+            self.Signal()
+            return value
+        }
+        if offset >= 64 && offset < 128 return self.playing.Read(offset - 64)
+        if offset >= 128 && offset < 192 return self.recording.Read(offset - 128)
+        0
+    }
+
+    fn Write(&self, offset u64, value u32) void {
+        const now = monotonicMicroseconds()
+        if offset >= 64 && offset < 128 {
+            self.playing.Write(offset - 64, value, now)
+            return
+        }
+        if offset >= 128 && offset < 192 {
+            self.recording.Write(offset - 128, value, now)
+        }
+    }
+
+    // Plays and records the periods due by now, keeping the played ones
+    // for `TakePlayed`.
+    fn Advance(&self) void {
+        const now = monotonicMicroseconds()
+        var count = self.playing.due(now)
+        while count > 0 {
+            const size = u64.From(self.playing.period)
+            const at = self.playing.ring + u64.From(self.playing.position)
+            match self.ram.Span(at, size) {
+                Some(span): {
+                    match bytes.CopyFromRaw(span.At(0, size), size) {
+                        Ok(chunk): {
+                            if self.played.Len() < 64 {
+                                self.played.Enqueue($chunk)
+                            }
+                        }
+                        Err(error): {}
+                    }
+                }
+                None: {}
+            }
+            self.playing.step()
+            self.status = self.status | 1
+            count -= 1
+        }
+        count = self.recording.due(now)
+        while count > 0 {
+            const size = u64.From(self.recording.period)
+            const at = self.recording.ring + u64.From(self.recording.position)
+            match self.ram.Span(at, size) {
+                Some(span): clearBlock(span)
+                None: {}
+            }
+            self.recording.step()
+            self.status = self.status | 2
+            count -= 1
+        }
+        self.Signal()
+    }
+
+    fn TakePlayed(&self) Option<own bytes.Bytes> {
+        self.played.Dequeue()
+    }
+
+    fn Signal(&self) void {
+        const level = self.status != 0
+        if level == self.asserted return
+        self.asserted = level
+        self.machine.Line(self.line, level)
+    }
+}
+
+fn clearBlock(block Block) void {
+    var at u64 = 0
+    while at + 8 <= block.size {
+        block.Poke64(at, 0)
+        at += 8
+    }
+    while at < block.size {
+        block.Poke8(at, 0)
+        at += 1
+    }
+}
+
+fn newAudioStream() AudioStream {
+    AudioStream {
+        ring = 0
+        bytes = 0
+        period = 0
+        running = false
+        position = 0
+        started = 0
+        periods = 0
+    }
+}
+
+fn NewSintyAudio(machine Machine, ram Ram, line u32) SintyAudio {
+    SintyAudio {
+        ram = ram
+        machine = machine
+        line = line
+        playing = newAudioStream()
+        recording = newAudioStream()
+        status = 0
+        asserted = false
+        played = collections.NewQueue<own bytes.Bytes>()
+    }
+}
+
+// Wakes the PCI task every 5 ms so the audio streams keep their pace.
+task tickAudio($ticks Sender<void>) void {
+    const pause = NewBlock(16)
+    pause.Poke64(8, 5000000)
+    while true {
+        // SAFETY: the block holds one struct timespec.
+        unsafe {
+            discard syscall("clock_nanosleep", 1, 0, pause.base, 0)
+        }
+        const sent = ticks.send()
+        match sent {
+            Ok: {}
+            Err(error): {
+                FreeBlock(pause)
+                return
+            }
+        }
+    }
+}
+
+// Takes the periods the guest played and keeps them in `recording`, a
+// new file of raw samples, when it is not empty.
+task playAudio($recording String, $periods Receiver<own bytes.Bytes>) void {
+    var descriptor i32 = -1
+    if recording != "" {
+        discard linux.RemovePath(recording)
+        match linux.CreateNew(recording, 420) {
+            Ok(opened): {
+                descriptor = opened
+            }
+            Err(error): {}
+        }
+    }
+    while true {
+        const got = periods.receive()
+        match got {
+            Ok(chunk): {
+                if descriptor >= 0 {
+                    discard writeBytes(descriptor, chunk)
+                }
+            }
+            Err(error): {
+                return
+            }
+        }
+    }
+}
+
+fn writeBytes(descriptor i32, data bytes.Bytes) bool {
+    const size = data.Len() else {
+        return false
+    }
+    const block = NewBlock(size)
+    const copied = data.CopyToRaw(block.At(0, size), size)
+    var complete = false
+    match copied {
+        Ok: {
+            complete = WriteAll(descriptor, block)
+        }
+        Err(error): {}
+    }
+    FreeBlock(block)
+    complete
+}

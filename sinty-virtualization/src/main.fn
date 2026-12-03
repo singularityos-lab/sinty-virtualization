@@ -2,6 +2,7 @@ package sinty.virtualization
 
 import foundation.worker
 import linux
+import std.bytes
 import std.collections
 import std.format
 import std.io
@@ -277,7 +278,21 @@ fn main(args [String]) i32 {
         sender as inputSender
         receiver as inputReceiver
     } = channel<InputReport>(256)
-    const pool = worker.NewPool(u64.From(processors) + 2)
+    const Channel {
+        sender as tickSender
+        receiver as tickReceiver
+    } = channel<void>(1)
+    const Channel {
+        sender as playedSender
+        receiver as playedReceiver
+    } = channel<own bytes.Bytes>(64)
+    var recording = ""
+    if parsed.control != "" {
+        recording = parsed.control + "/playback.raw"
+    }
+    const pool = worker.NewPool(u64.From(processors) + 4)
+    pool.Start(spawn tickAudio($tickSender))
+    pool.Start(spawn playAudio($recording, $playedReceiver))
     pool.Start(spawn runPci(
             machine,
             ram.Layout(),
@@ -285,7 +300,9 @@ fn main(args [String]) i32 {
             second,
             parsed.sintyInput,
             $busReceiver,
-            $inputReceiver
+            $inputReceiver,
+            $tickReceiver,
+            $playedSender
         ))
     var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0

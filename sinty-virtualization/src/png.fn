@@ -124,6 +124,14 @@ fn writeWhole(path String, data Block) Result<void, String> {
     const descriptor = linux.CreateNew(path, 420) else error {
         return .Err(path + ": " + linux.Describe(error))
     }
+    const complete = WriteAll(descriptor, data)
+    linux.CloseDescriptor(descriptor)
+    if !complete return .Err(path + ": short write")
+    .Ok
+}
+
+// Writes the whole block to a descriptor, returning whether it all went.
+fn WriteAll(descriptor i32, data Block) bool {
     var done u64 = 0
     while done < data.size {
         var wrote isize = 0
@@ -133,12 +141,8 @@ fn writeWhole(path String, data Block) Result<void, String> {
             wrote = syscall("write", descriptor, from, data.size - done)
         }
         if wrote == -4 continue
-        if wrote <= 0 {
-            linux.CloseDescriptor(descriptor)
-            return .Err(path + ": short write")
-        }
+        if wrote <= 0 return false
         done += wordOf(wrote)
     }
-    linux.CloseDescriptor(descriptor)
-    .Ok
+    true
 }

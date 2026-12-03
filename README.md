@@ -26,6 +26,10 @@ Both architectures share one memory map: RAM from 0 up to 3 GiB and from
   button and the control directory's `press` and `release` become contacts,
   and keys go to its keyboard. Always present on arm64, with
   `--sinty-input` on x86_64
+- the Sinty audio device in PCI slot 3: a playback and a capture stream of
+  16-bit stereo samples at 48 kHz. The guest kernel needs
+  `CONFIG_SND_SINTY_AUDIO`. With `--control DIR`, what the guest plays is
+  kept in `DIR/playback.raw`; the capture stream records silence for now
 - linear framebuffer, shown in a Wayland window; only the rows the guest wrote
   since the last frame are copied
 - PCI host bridge, reached through ports 0xcf8 and 0xcfc on x86_64 and as

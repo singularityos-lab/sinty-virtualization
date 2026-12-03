@@ -1,14 +1,17 @@
 package sinty.virtualization
 
+import std.bytes
+
 // The PCI configuration space of bus 0, reached through ports 0xCF8 and
 // 0xCFC on the PC and as ECAM memory on arm64: a host bridge in slot 0,
-// the disk controller in slot 1 and, when asked for, the Sinty input
-// device in slot 2.
+// the disk controller in slot 1, when asked for the Sinty input device in
+// slot 2, and the Sinty audio device in slot 3.
 struct Pci {
     address u32
     disk PciFunction
     input PciFunction
     inputPresent bool
+    audio PciFunction
 
     fn In(self, port u64, size u64) u32 {
         if port == 3320 && size == 4 return self.address
@@ -36,7 +39,7 @@ struct Pci {
     }
 
     fn ConfigWrite(&self, slot u32, offset u32, size u64, value u32) void {
-        if slot != 8 && !(slot == 16 && self.inputPresent) return
+        if slot != 8 && slot != 24 && !(slot == 16 && self.inputPresent) return
         const register = offset & 4092
         const shift = u64.From(offset & 3) * 8
         const old = self.read(slot, register)
@@ -45,6 +48,10 @@ struct Pci {
         const merged = (old - (old & mask)) | (placed & mask)
         if slot == 8 {
             self.disk.Write(register, merged)
+            return
+        }
+        if slot == 24 {
+            self.audio.Write(register, merged)
             return
         }
         self.input.Write(register, merged)
@@ -58,6 +65,7 @@ struct Pci {
         if slot == 0 return hostBridgeWord(register)
         if slot == 8 return self.diskWord(register)
         if slot == 16 && self.inputPresent return self.inputWord(register)
+        if slot == 24 return self.audioWord(register)
         4294967295
     }
 
@@ -75,6 +83,13 @@ struct Pci {
         self.input.Word(register, 0)
     }
 
+    fn audioWord(self, register u32) u32 {
+        if register == 0 return 2 * 65536 + 21321
+        if register == 8 return 67174401
+        if register == 44 return 2 * 65536 + 21321
+        self.audio.Word(register, 0)
+    }
+
     // Where the guest put the controller registers, or 0 while their
     // decoding is off.
     fn DiskBase(self) u64 {
@@ -84,6 +99,14 @@ struct Pci {
     fn InputBase(self) u64 {
         if !self.inputPresent return 0
         self.input.Base()
+    }
+
+    fn AudioBase(self) u64 {
+        self.audio.Base()
+    }
+
+    fn AudioMaster(self) bool {
+        (self.audio.command & 4) != 0
     }
 
     fn BusMaster(self) bool {
@@ -150,12 +173,13 @@ fn newPciFunction(base u64, line u8) PciFunction {
     }
 }
 
-fn NewPci(diskBase u64, inputBase u64, inputPresent bool) Pci {
+fn NewPci(diskBase u64, inputBase u64, inputPresent bool, audioBase u64) Pci {
     Pci {
         address = 0
         disk = newPciFunction(diskBase, 16)
         input = newPciFunction(inputBase, 17)
         inputPresent = inputPresent
+        audio = newPciFunction(audioBase, 18)
     }
 }
 
@@ -169,12 +193,15 @@ task runPci(
     second Namespace,
     inputPresent bool,
     $requests Receiver<Exit>,
-    $inputs Receiver<InputReport>
+    $inputs Receiver<InputReport>,
+    $ticks Receiver<void>,
+    $played Sender<own bytes.Bytes>
 ) void {
-    var bus = NewPci(3758096384, 3758112768, inputPresent)
+    var bus = NewPci(3758096384, 3758112768, inputPresent, 3758129152)
     var disk = NewNvme(machine, RamAt(layout), first, second)
     var input = NewSintyInput(machine, RamAt(layout), 17)
     var clock = NewPl031()
+    var audio = NewSintyAudio(machine, RamAt(layout), 18)
     while true {
         select {
             const got = requests.receive(): {
@@ -209,6 +236,7 @@ task runPci(
                         &disk,
                         &input,
                         &clock,
+                        &audio,
                         Write,
                         Address,
                         size,
@@ -233,6 +261,23 @@ task runPci(
                     input.Report(report)
                 }
             }
+            ticks.receive(): {
+                if bus.AudioMaster() {
+                    audio.Advance()
+                }
+                var more = true
+                while more {
+                    match audio.TakePlayed() {
+                        Some(chunk): {
+                            const sent = played.send($chunk)
+                            discard sent
+                        }
+                        None: {
+                            more = false
+                        }
+                    }
+                }
+            }
             else error: {
                 discard error
                 return
@@ -246,6 +291,7 @@ fn memoryAccess(
     &disk Nvme,
     &input SintyInput,
     &clock Pl031,
+    &audio SintyAudio,
     write bool,
     address u64,
     size u64,
@@ -271,6 +317,14 @@ fn memoryAccess(
             return 0
         }
         return u64.From(bus.ConfigRead(slot, offset, size))
+    }
+    const audioBase = bus.AudioBase()
+    if audioBase != 0 && address >= audioBase && address - audioBase < 16384 {
+        if write {
+            audio.Write(address - audioBase, narrow32(value & 4294967295))
+            return 0
+        }
+        return u64.From(audio.Read(address - audioBase))
     }
     const inputBase = bus.InputBase()
     if inputBase != 0 && address >= inputBase && address - inputBase < 16384 {

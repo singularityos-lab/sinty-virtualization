@@ -354,7 +354,7 @@ fn arm64Processors(&tree Fdt, processors u32) void {
 }
 
 // The PCI host bridge over ECAM, keeping the BARs the device model set,
-// with INTA of slot 1 on line 16 and of slot 2 on line 17.
+// with INTA of slots 1, 2 and 3 on lines 16, 17 and 18.
 fn arm64Pci(&tree Fdt, gic u32) void {
     tree.Begin("pcie@" + hexText(Arm64EcamBase()))
     tree.Text("compatible", "pci-host-ecam-generic")
@@ -375,9 +375,10 @@ fn arm64Pci(&tree Fdt, gic u32) void {
     tree.Next(narrow32(arm64PciWindow()))
     tree.Next(0)
     tree.Next(narrow32(arm64PciWindowSize()))
-    tree.Cells("interrupt-map", 16)
+    tree.Cells("interrupt-map", 24)
     arm64PciInterrupt(&tree, gic, 1, 16)
     arm64PciInterrupt(&tree, gic, 2, 17)
+    arm64PciInterrupt(&tree, gic, 3, 18)
     tree.Cells("interrupt-map-mask", 4)
     tree.Next(63488)
     tree.Next(0)
