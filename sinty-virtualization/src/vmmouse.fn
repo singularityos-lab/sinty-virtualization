@@ -9,6 +9,9 @@ struct VmMouse {
     count u64
     enabled bool
     absolute bool
+    waiting Block
+    waitHead u64
+    waitCount u64
 
     fn push(&self, value u32) void {
         const capacity = self.words.size / 4
@@ -31,13 +34,43 @@ struct VmMouse {
         self.enabled && self.absolute
     }
 
-    // Queues a position, the buttons held and wheel steps.
+    // Queues a position, the buttons held and wheel steps. The guest
+    // driver reports everything it reads at once as one input frame, so
+    // reports reach it one at a time, and a motion that follows a motion
+    // with the same buttons replaces it.
     fn Report(&self, x u32, y u32, buttons u32, wheel i32) void {
-        if self.count + 4 > self.words.size / 4 return
-        self.push(buttons)
-        self.push(x)
-        self.push(y)
-        self.push(narrow32(u64.From(lowByte(wheel))))
+        const capacity = self.waiting.size / 16
+        const wheelWord = narrow32(u64.From(lowByte(wheel)))
+        if self.waitCount > 0 && wheel == 0 {
+            const last = ((self.waitHead + self.waitCount - 1) % capacity) * 16
+            if self.waiting.Peek32(last) == buttons && self.waiting.Peek32(last + 12) == 0 {
+                self.waiting.Poke32(last + 4, x)
+                self.waiting.Poke32(last + 8, y)
+                return
+            }
+        }
+        if self.waitCount == capacity return
+        const slot = ((self.waitHead + self.waitCount) % capacity) * 16
+        self.waiting.Poke32(slot, buttons)
+        self.waiting.Poke32(slot + 4, x)
+        self.waiting.Poke32(slot + 8, y)
+        self.waiting.Poke32(slot + 12, wheelWord)
+        self.waitCount += 1
+    }
+
+    // Hands the guest the next report once it read the last one; true
+    // when the guest should be told with a mouse packet.
+    fn Deliver(&self) bool {
+        if self.count != 0 || self.waitCount == 0 || !self.Active() return false
+        const capacity = self.waiting.size / 16
+        const slot = self.waitHead * 16
+        self.push(self.waiting.Peek32(slot))
+        self.push(self.waiting.Peek32(slot + 4))
+        self.push(self.waiting.Peek32(slot + 8))
+        self.push(self.waiting.Peek32(slot + 12))
+        self.waitHead = (self.waitHead + 1) % capacity
+        self.waitCount -= 1
+        true
     }
 
     // Answers a backdoor call; `registers` holds the vCPU's registers and
@@ -91,5 +124,14 @@ struct VmMouse {
 }
 
 fn NewVmMouse() VmMouse {
-    VmMouse { words = NewBlock(4096) head = 0 count = 0 enabled = false absolute = false }
+    VmMouse {
+        words = NewBlock(4096)
+        head = 0
+        count = 0
+        enabled = false
+        absolute = false
+        waiting = NewBlock(4096)
+        waitHead = 0
+        waitCount = 0
+    }
 }

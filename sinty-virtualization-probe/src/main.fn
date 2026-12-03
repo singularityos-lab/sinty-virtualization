@@ -1,0 +1,514 @@
+package sinty.virtualization.probe
+
+import linux
+import std.format
+import std.io
+import std.text
+import wayland
+
+extern c fn zeroedMemory(count usize, size usize) *void as calloc
+extern c fn releaseMemory(memory *void) void as free
+
+// Drives a compositor from outside for tests: `shot FILE` writes the
+// first output as a PPM picture, `click X Y W H` and `move X Y W H` move
+// the pointer within an output of W by H and click, `drag X Y TOX TOY W H`
+// drags, `key CODE` presses and releases a key.
+struct session {
+    connection own wayland.Connection
+    registry u32
+    shm u32
+    output u32
+    screencopy u32
+    pointers u32
+    keyboards u32
+    seat u32
+
+    fn send(&self, &request wayland.Request) void {
+        discard self.connection.Send(&request)
+    }
+
+    fn bind(&self, &globals wayland.Globals, iface String, wanted u32) u32 {
+        match globals.Find(iface) {
+            Some(found): {
+                const version = wanted if wanted < found.Version else found.Version
+                const id = self.connection.NewId()
+                var request = wayland.NewRequest(self.registry, 0)
+                request.U32(found.Name)
+                request.Text(found.Interface)
+                request.U32(version)
+                request.U32(id)
+                self.send(&request)
+                id
+            }
+            None: 0
+        }
+    }
+}
+
+fn connect() Result<own session, String> {
+    const reached = wayland.Connect(wayland.SessionSocket(), 2000) else error {
+        return .Err(wayland.Describe(error))
+    }
+    var connection = reached
+    const registry = wayland.GetRegistry(&connection) else error {
+        return .Err(wayland.Describe(error))
+    }
+    const answered = connection.Roundtrip(2000) else error {
+        return .Err(wayland.Describe(error))
+    }
+    var events = answered
+    var globals = wayland.NewGlobals()
+    while events.Len() > 0 {
+        match events.Dequeue() {
+            Some(event): match wayland.GlobalOf(event, registry) {
+                Some(found): globals.Add(found)
+                None: {}
+            }
+            None: {}
+        }
+    }
+    var made = own session {
+        connection = connection
+        registry = registry
+        shm = 0
+        output = 0
+        screencopy = 0
+        pointers = 0
+        keyboards = 0
+        seat = 0
+    }
+    made.shm = made.bind(&globals, "wl_shm", 1)
+    made.output = made.bind(&globals, "wl_output", 1)
+    made.seat = made.bind(&globals, "wl_seat", 1)
+    made.screencopy = made.bind(&globals, "zwlr_screencopy_manager_v1", 3)
+    made.pointers = made.bind(&globals, "zwlr_virtual_pointer_manager_v1", 1)
+    made.keyboards = made.bind(&globals, "zwp_virtual_keyboard_manager_v1", 1)
+    .Ok(made)
+}
+
+fn pointerAt(address isize) *u8 {
+    // SAFETY: the slot is allocated and freed here; it reinterprets an address.
+    unsafe {
+        const slot = pointerCast<*isize>(zeroedMemory(1, 8))
+        *slot = address
+        const found = *pointerCast<**u8>(slot)
+        releaseMemory(pointerCast<*void>(slot))
+        return found
+    }
+}
+
+fn shot(path String) Result<void, String> {
+    const opened = connect() else reason {
+        return .Err(reason)
+    }
+    var link = opened
+    if link.screencopy == 0 || link.output == 0 return .Err("no screencopy")
+    const frame = link.connection.NewId()
+    var asked = wayland.NewRequest(link.screencopy, 0)
+    asked.U32(frame)
+    asked.I32(1)
+    asked.U32(link.output)
+    link.send(&asked)
+    var width u32 = 0
+    var height u32 = 0
+    var stride u32 = 0
+    var pixelFormat u32 = 0
+    var pixels = pointerAt(0)
+    var size u64 = 0
+    var done = false
+    var pending u32 = 0
+    var rounds = 0
+    while !done && rounds < 200 {
+        rounds += 1
+        shortPause()
+        const got = link.connection.Roundtrip(2000) else error {
+            return .Err(wayland.Describe(error))
+        }
+        var events = got
+        while events.Len() > 0 {
+            match events.Dequeue() {
+                Some(event): {
+                    if event.Object == frame && event.Opcode == 0 {
+                        var args = wayland.ArgsOf(event)
+                        pixelFormat = args.U32()
+                        width = args.U32()
+                        height = args.U32()
+                        stride = args.U32()
+                        size = u64.From(stride) * u64.From(height)
+                        const descriptor = linux.MemoryFile("probe", size) else error {
+                            return .Err("memfd")
+                        }
+                        var address isize = 0
+                        // SAFETY: mmap takes integers only.
+                        unsafe {
+                            address = syscall("mmap", 0, size, 3, 1, descriptor, 0)
+                        }
+                        pixels = pointerAt(address)
+                        const pool = link.connection.NewId()
+                        var made = wayland.NewRequest(link.shm, 0)
+                        made.U32(pool)
+                        made.Pass(descriptor)
+                        made.I32(sized(size))
+                        link.send(&made)
+                        const buffer = link.connection.NewId()
+                        var shaped = wayland.NewRequest(pool, 0)
+                        shaped.U32(buffer)
+                        shaped.I32(0)
+                        shaped.I32(sized(u64.From(width)))
+                        shaped.I32(sized(u64.From(height)))
+                        shaped.I32(sized(u64.From(stride)))
+                        shaped.U32(pixelFormat)
+                        link.send(&shaped)
+                        pending = buffer
+                    }
+                    if event.Object == frame && event.Opcode == 6 && pending != 0 {
+                        var copy = wayland.NewRequest(frame, 0)
+                        copy.U32(pending)
+                        link.send(&copy)
+                    }
+                    if event.Object == frame && event.Opcode == 2 {
+                        done = true
+                    }
+                    if event.Object == frame && event.Opcode == 3 return .Err("asked failed")
+                }
+                None: {}
+            }
+        }
+    }
+    if !done return .Err("asked timed out")
+    writePpm(path, pixels, width, height, stride)
+}
+
+fn sized(value u64) i32 {
+    match i32.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn writePpm(path String, pixels *u8, width u32, height u32, stride u32) Result<void, String> {
+    discard linux.RemovePath(path)
+    const descriptor = linux.CreateNew(path, 420) else error {
+        return .Err(linux.Describe(error))
+    }
+    const row = u64.From(width) * 3
+    const line = pointerCast0(zeroedMemoryOf(row))
+    // SAFETY: header bytes are a live String for this call.
+    unsafe {
+        discard syscall("write", descriptor, cString("P6\n"), 3)
+    }
+    const dims = format.U32(width) + " " + format.U32(height) + "\n255\n"
+    writeText(descriptor, dims)
+    var y u64 = 0
+    while y < u64.From(height) {
+        var x u64 = 0
+        while x < u64.From(width) {
+            // SAFETY: the pixel lies inside the captured buffer; the line holds width * 3 bytes.
+            unsafe {
+                const pixel = *pointerCast<*u32>(pixels + usize.From(y * u64.From(stride) + x * 4))
+                *(line + usize.From(x * 3)) = byteOf(pixel >> 16)
+                *(line + usize.From(x * 3 + 1)) = byteOf(pixel >> 8)
+                *(line + usize.From(x * 3 + 2)) = byteOf(pixel)
+            }
+            x += 1
+        }
+        // SAFETY: the line holds row bytes.
+        unsafe {
+            discard syscall("write", descriptor, line, row)
+        }
+        y += 1
+    }
+    linux.CloseDescriptor(descriptor)
+    .Ok
+}
+
+fn zeroedMemoryOf(size u64) *void {
+    // SAFETY: calloc returns size zeroed bytes or null; null panics.
+    unsafe {
+        const memory = zeroedMemory(usize.From(size), 1)
+        if isNull(memory) {
+            panic("out of memory")
+        }
+        return memory
+    }
+}
+
+fn pointerCast0(memory *void) *u8 {
+    // SAFETY: memory is a byte allocation.
+    unsafe {
+        return pointerCast<*u8>(memory)
+    }
+}
+
+fn writeText(descriptor i32, value String) void {
+    const length = u64.From(len(value))
+    var at u64 = 0
+    while at < length {
+        const found = text.ByteAt(value, at) else {
+            return
+        }
+        const slot = pointerCast0(zeroedMemoryOf(1))
+        // SAFETY: the slot holds one byte.
+        unsafe {
+            *slot = byteOf(narrowed(found))
+            discard syscall("write", descriptor, slot, 1)
+        }
+        at += 1
+    }
+}
+
+fn narrowed(value u64) u32 {
+    match u32.From(value & 255) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn byteOf(value u32) u8 {
+    match u8.From(value & 255) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn number(value String) u32 {
+    var result u32 = 0
+    const length = u64.From(len(value))
+    var at u64 = 0
+    while at < length {
+        const found = text.ByteAt(value, at) else {
+            return result
+        }
+        result = result * 10 + narrowed(found - 48)
+        at += 1
+    }
+    result
+}
+
+fn click(x u32, y u32, width u32, height u32, button u32) Result<void, String> {
+    const opened = connect() else reason {
+        return .Err(reason)
+    }
+    var link = opened
+    if link.pointers == 0 return .Err("no virtual pointer")
+    const pointer = link.connection.NewId()
+    var made = wayland.NewRequest(link.pointers, 0)
+    made.U32(link.seat)
+    made.U32(pointer)
+    link.send(&made)
+    var motion = wayland.NewRequest(pointer, 1)
+    motion.U32(0)
+    motion.U32(x)
+    motion.U32(y)
+    motion.U32(width)
+    motion.U32(height)
+    link.send(&motion)
+    var frame = wayland.NewRequest(pointer, 4)
+    link.send(&frame)
+    discard link.connection.Roundtrip(2000)
+    pause()
+    var again = wayland.NewRequest(pointer, 1)
+    again.U32(5)
+    again.U32(x + 1)
+    again.U32(y)
+    again.U32(width)
+    again.U32(height)
+    link.send(&again)
+    var settled = wayland.NewRequest(pointer, 4)
+    link.send(&settled)
+    discard link.connection.Roundtrip(2000)
+    pause()
+    if button != 0 {
+        var press = wayland.NewRequest(pointer, 2)
+        press.U32(10)
+        press.U32(button)
+        press.U32(1)
+        link.send(&press)
+        var framed = wayland.NewRequest(pointer, 4)
+        link.send(&framed)
+        discard link.connection.Roundtrip(2000)
+        shortPause()
+        shortPause()
+        shortPause()
+        shortPause()
+        shortPause()
+        var release = wayland.NewRequest(pointer, 2)
+        release.U32(60)
+        release.U32(button)
+        release.U32(0)
+        link.send(&release)
+        var last = wayland.NewRequest(pointer, 4)
+        link.send(&last)
+    }
+    discard link.connection.Roundtrip(2000)
+    pause()
+    .Ok
+}
+
+fn keyPress(code u32) Result<void, String> {
+    const opened = connect() else reason {
+        return .Err(reason)
+    }
+    var link = opened
+    if link.keyboards == 0 return .Err("no virtual keyboard")
+    const keyboard = link.connection.NewId()
+    var made = wayland.NewRequest(link.keyboards, 0)
+    made.U32(link.seat)
+    made.U32(keyboard)
+    link.send(&made)
+    const keymap = "xkb_keymap {\n xkb_keycodes { include \"evdev+aliases(qwerty)\" };\n" +
+        " xkb_types { include \"complete\" };\n xkb_compat { include \"complete\" };\n" +
+        " xkb_symbols { include \"pc+us+inet(evdev)\" };\n};\n"
+    const size = u64.From(len(keymap)) + 1
+    const descriptor = linux.MemoryFile("keymap", size) else error {
+        return .Err("memfd")
+    }
+    writeText(descriptor, keymap)
+    var map = wayland.NewRequest(keyboard, 0)
+    map.U32(1)
+    map.Pass(descriptor)
+    map.U32(match u32.From(size) {
+        Ok(found): found
+        Err(error): 0
+    })
+    link.send(&map)
+    discard link.connection.Roundtrip(2000)
+    pause()
+    discard link.connection.Roundtrip(2000)
+    var press = wayland.NewRequest(keyboard, 1)
+    press.U32(10)
+    press.U32(code)
+    press.U32(1)
+    link.send(&press)
+    discard link.connection.Roundtrip(2000)
+    pause()
+    var release = wayland.NewRequest(keyboard, 1)
+    release.U32(60)
+    release.U32(code)
+    release.U32(0)
+    link.send(&release)
+    discard link.connection.Roundtrip(2000)
+    pause()
+    .Ok
+}
+
+fn shortPause() void {
+    const slot = pointerCast0(zeroedMemoryOf(16))
+    // SAFETY: the slot holds one struct timespec of 20 milliseconds.
+    unsafe {
+        *pointerCast<*u64>(slot + 8) = 20000000
+        discard syscall("nanosleep", slot, 0)
+    }
+}
+
+fn pause() void {
+    const slot = pointerCast0(zeroedMemoryOf(16))
+    // SAFETY: the slot holds one struct timespec of half a second.
+    unsafe {
+        *pointerCast<*u64>(slot + 8) = 500000000
+        discard syscall("nanosleep", slot, 0)
+    }
+}
+
+fn drag(x u32, y u32, toX u32, toY u32, width u32, height u32) Result<void, String> {
+    const opened = connect() else reason {
+        return .Err(reason)
+    }
+    var link = opened
+    if link.pointers == 0 return .Err("no virtual pointer")
+    const pointer = link.connection.NewId()
+    var made = wayland.NewRequest(link.pointers, 0)
+    made.U32(link.seat)
+    made.U32(pointer)
+    link.send(&made)
+    var step u32 = 0
+    while step <= 20 {
+        const atX = x + (toX - x) * step / 20 if toX >= x else x - (x - toX) * step / 20
+        const atY = y + (toY - y) * step / 20 if toY >= y else y - (y - toY) * step / 20
+        var motion = wayland.NewRequest(pointer, 1)
+        motion.U32(step * 20)
+        motion.U32(atX)
+        motion.U32(atY)
+        motion.U32(width)
+        motion.U32(height)
+        link.send(&motion)
+        var frame = wayland.NewRequest(pointer, 4)
+        link.send(&frame)
+        discard link.connection.Roundtrip(2000)
+        if step == 1 {
+            pause()
+            var press = wayland.NewRequest(pointer, 2)
+            press.U32(30)
+            press.U32(272)
+            press.U32(1)
+            link.send(&press)
+            var framed = wayland.NewRequest(pointer, 4)
+            link.send(&framed)
+            discard link.connection.Roundtrip(2000)
+        }
+        shortPause()
+        shortPause()
+        step += 1
+    }
+    var release = wayland.NewRequest(pointer, 2)
+    release.U32(500)
+    release.U32(272)
+    release.U32(0)
+    link.send(&release)
+    var last = wayland.NewRequest(pointer, 4)
+    link.send(&last)
+    discard link.connection.Roundtrip(2000)
+    pause()
+    .Ok
+}
+
+fn main(args [String]) i32 {
+    if len(args) < 2 {
+        discard io.WriteStderrText(
+            "usage: probe shot FILE | click X Y W H | move X Y W H\n" +
+            "             drag X Y TOX TOY W H | key CODE\n"
+        )
+        return 2
+    }
+    const command = text.Copy(args[0])
+    if command == "shot" {
+        shot(text.Copy(args[1])) else reason {
+            discard io.WriteStderrText(reason + "\n")
+            return 1
+        }
+        return 0
+    }
+    if command == "key" {
+        keyPress(number(text.Copy(args[1]))) else reason {
+            discard io.WriteStderrText(reason + "\n")
+            return 1
+        }
+        return 0
+    }
+    if command == "drag" && len(args) >= 7 {
+        const fromX = number(text.Copy(args[1]))
+        const fromY = number(text.Copy(args[2]))
+        const toX = number(text.Copy(args[3]))
+        const toY = number(text.Copy(args[4]))
+        const width = number(text.Copy(args[5]))
+        const height = number(text.Copy(args[6]))
+        drag(fromX, fromY, toX, toY, width, height) else reason {
+            discard io.WriteStderrText(reason + "\n")
+            return 1
+        }
+        return 0
+    }
+    if len(args) < 5 return 2
+    const x = number(text.Copy(args[1]))
+    const y = number(text.Copy(args[2]))
+    const width = number(text.Copy(args[3]))
+    const height = number(text.Copy(args[4]))
+    const button u32 = 272 if command == "click" else 0
+    match click(x, y, width, height, button) {
+        Ok: 0
+        Err(reason): {
+            discard io.WriteStderrText(reason + "\n")
+            1
+        }
+    }
+}

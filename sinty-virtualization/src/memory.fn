@@ -88,7 +88,10 @@ fn NewRam(size u64, holeStart u64) Result<Ram, String> {
     const low = MapAnonymous(lowSize) else code {
         return .Err("mmap guest memory: " + linux.ErrorText(code))
     }
-    if highSize == 0 return .Ok(Ram { low = low high = Block { base = addressPointer(0) size = 0 } highStart = fourGiB })
+    if highSize == 0 {
+        const none = Block { base = addressPointer(0) size = 0 }
+        return .Ok(Ram { low = low high = none highStart = fourGiB })
+    }
     const high = MapAnonymous(highSize) else code {
         return .Err("mmap guest memory: " + linux.ErrorText(code))
     }

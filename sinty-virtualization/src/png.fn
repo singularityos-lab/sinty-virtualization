@@ -62,11 +62,37 @@ fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result
     bigEndian32(out, 29, crcOf(table, out, 12, 17))
     bigEndian32(out, 33, narrow32(idat))
     out.PokeText(37, "IDAT")
-    var at u64 = 41
+    const at = storedRows(out, 41, pixels, width, height, stride) + 4
+    bigEndian32(out, at - 4, crcOf(table, out, 37, at - 41))
+    bigEndian32(out, at, 0)
+    out.PokeText(at + 4, "IEND")
+    bigEndian32(out, at + 8, crcOf(table, out, at + 4, 4))
+    FreeBlock(table)
+    const written = writeWhole(path, out)
+    FreeBlock(out)
+    written
+}
+
+// Returns the byte of the picture at a column of a PNG row, where column 0
+// is the filter byte and each pixel gives red, green and blue.
+fn rowByte(pixels Block, row u64, column u64, stride u32) u8 {
+    if column == 0 return 0
+    const pixel = pixels.Peek32(row * u64.From(stride) + (column - 1) / 3 * 4)
+    const channel = (column - 1) % 3
+    if channel == 0 return narrow8(u64.From(pixel >> 16))
+    if channel == 1 return narrow8(u64.From(pixel >> 8))
+    narrow8(u64.From(pixel))
+}
+
+// Writes the rows as a zlib stream of stored blocks from `at`, with its
+// checksum, and returns where it ends.
+fn storedRows(out Block, start u64, pixels Block, width u32, height u32, stride u32) u64 {
+    const rowBytes = u64.From(width) * 3 + 1
+    var at = start
     out.Poke8(at, 120)
     out.Poke8(at + 1, 1)
     at += 2
-    var left = raw
+    var left = rowBytes * u64.From(height)
     var adlerA u32 = 1
     var adlerB u32 = 0
     var row u64 = 0
@@ -80,13 +106,7 @@ fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result
         at += 5
         var done u64 = 0
         while done < chunk {
-            var byte u8 = 0
-            if column > 0 {
-                const pixel = pixels.Peek32(row * u64.From(stride) + (column - 1) / 3 * 4)
-                const channel = (column - 1) % 3
-                const shift u32 = 16 if channel == 0 else (8 if channel == 1 else 0)
-                byte = narrow8(u64.From(pixel >> shift))
-            }
+            const byte = rowByte(pixels, row, column, stride)
             out.Poke8(at, byte)
             adlerA = (adlerA + u32.From(byte)) % 65521
             adlerB = (adlerB + adlerA) % 65521
@@ -100,16 +120,7 @@ fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result
         }
     }
     bigEndian32(out, at, (adlerB << 16) | adlerA)
-    at += 4
-    bigEndian32(out, at, crcOf(table, out, 37, at - 37))
-    at += 4
-    bigEndian32(out, at, 0)
-    out.PokeText(at + 4, "IEND")
-    bigEndian32(out, at + 8, crcOf(table, out, at + 4, 4))
-    FreeBlock(table)
-    const written = writeWhole(path, out)
-    FreeBlock(out)
-    written
+    at + 4
 }
 
 fn writeWhole(path String, data Block) Result<void, String> {

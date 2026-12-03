@@ -1,0 +1,30 @@
+package sinty.virtualization
+
+// A scan code of set 1; `Extended` codes follow the 0xE0 prefix.
+struct ScanCode {
+    Code u8
+    Extended bool
+}
+
+// Maps a Linux input key code, as Wayland sends it, to set 1. Codes
+// below 89 are set 1 codes already; code 0 means no key.
+fn ScanCodeOf(key u32) ScanCode {
+    if key < 84 || key == 86 || key == 87 || key == 88 {
+        return ScanCode { Code = narrow8(u64.From(key)) Extended = false }
+    }
+    if key == 119 return ScanCode { Code = 69 Extended = false }
+    const keys [24]u32 = [
+        96, 97, 98, 99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 113, 114, 115, 116,
+        125, 126, 127, 158, 172
+    ]
+    const codes [24]u8 = [
+        28, 29, 53, 55, 56, 71, 72, 73, 75, 77, 79, 80, 81, 82, 83, 32, 46, 48, 94, 91, 92, 93, 106,
+        50
+    ]
+    var index usize = 0
+    while index < len(keys) {
+        if keys[index] == key return ScanCode { Code = codes[index]Extended = true }
+        index += 1
+    }
+    ScanCode { Code = 0 Extended = false }
+}

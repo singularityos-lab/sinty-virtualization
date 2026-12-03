@@ -254,7 +254,7 @@ fn run(machine Machine, &window Window, framebuffer Block, $control Control) i32
             ioExit(machine, &devices)
             if devices.ps2.resetAsked {
                 devices.serial.Flush()
-                discard io.WriteStderrText("sinty-virtualization: guest asked for a reset\n")
+                say("guest asked for a reset")
                 return 0
             }
         }
@@ -263,12 +263,13 @@ fn run(machine Machine, &window Window, framebuffer Block, $control Control) i32
         }
         if reason == ExitShutdown() || reason == ExitSystemEvent() {
             devices.serial.Flush()
-            discard io.WriteStderrText("sinty-virtualization: guest stopped (" + format.U32(reason) + ")\n")
+            say("guest stopped (" + format.U32(reason) + ")")
             return 0
         }
         if reason == ExitFailEntry() || reason == ExitInternal() {
             devices.serial.Flush()
-            return fail("vCPU failed with exit " + format.U32(reason) + " suberror " + format.U32(machine.run.Peek32(32)))
+            const detail = format.U32(machine.run.Peek32(32))
+            return fail("vCPU failed with exit " + format.U32(reason) + " suberror " + detail)
         }
         if reason != ExitInterrupted() && exits % 64 != 0 continue
         const now = monotonicMicroseconds()
@@ -285,11 +286,13 @@ fn run(machine Machine, &window Window, framebuffer Block, $control Control) i32
         }
         if now - lastReport >= 10000000 && parsedWindow(window) {
             lastReport = now
-            discard io.WriteStderrText("sinty-virtualization: display showed " + format.U64(window.Shown()) + " frames, " + format.U64(window.Released()) + " buffers returned\n")
+            const shown = format.U64(window.Shown())
+            const released = format.U64(window.Released())
+            say("display showed " + shown + " frames, " + released + " buffers returned")
         }
         if window.Closed() {
             devices.serial.Flush()
-            discard io.WriteStderrText("sinty-virtualization: window closed " + window.failure + "\n")
+            say("window closed " + window.failure)
             return 0
         }
         driver.Poll(now, framebuffer, &devices)
@@ -369,4 +372,8 @@ fn mmioExit(machine Machine) void {
 
 fn parsedWindow(window Window) bool {
     window.active
+}
+
+fn say(message String) void {
+    discard io.WriteStderrText("sinty-virtualization: " + message + "\n")
 }

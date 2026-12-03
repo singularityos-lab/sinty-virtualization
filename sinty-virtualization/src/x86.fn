@@ -433,7 +433,8 @@ fn X86LoadLinux(ram Ram, &boot LinuxBoot, screen Option<FramebufferMode>) Result
         at += 1
     }
     FreeBlock(header)
-    const loaded = ram.LoadFile(x86KernelStart(), kernel.Descriptor, setupSize, kernel.Size - setupSize)
+    const body = kernel.Size - setupSize
+    const loaded = ram.LoadFile(x86KernelStart(), kernel.Descriptor, setupSize, body)
     linux.CloseDescriptor(kernel.Descriptor)
     loaded else reason {
         return .Err(boot.Kernel + ": " + reason)

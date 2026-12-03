@@ -95,7 +95,9 @@ struct Block {
         const origin = source.At(from, length)
         // SAFETY: both ranges were checked by At.
         unsafe {
-            discard copyMemory(pointerCast<*void>(target), pointerCast<*const void>(origin), usize.From(length))
+            const into = pointerCast<*void>(target)
+            const from = pointerCast<*const void>(origin)
+            discard copyMemory(into, from, usize.From(length))
         }
     }
 
@@ -158,7 +160,7 @@ fn Unmap(block Block) void {
 }
 
 fn addressPointer(address isize) *u8 {
-    // SAFETY: the slot is allocated here and freed before returning; it reinterprets an integer address.
+    // SAFETY: the slot is allocated and freed here; it reinterprets an integer address.
     unsafe {
         const slot = pointerCast<*isize>(zeroedMemory(1, 8))
         *slot = address
@@ -170,7 +172,7 @@ fn addressPointer(address isize) *u8 {
 
 // Returns the integer address of a pointer.
 fn pointerAddress(at *u8) u64 {
-    // SAFETY: the slot is allocated here and freed before returning; it reinterprets a pointer as an integer.
+    // SAFETY: the slot is allocated and freed here; it reinterprets a pointer as an integer.
     unsafe {
         const slot = pointerCast<**u8>(zeroedMemory(1, 8))
         *slot = at

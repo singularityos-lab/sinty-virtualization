@@ -55,7 +55,6 @@ struct Devices {
                 held = held | 8
             }
             self.pointer.Report(x, y, held, wheel)
-            self.ps2.Motion(0, 0, 0, 0)
             return
         }
         self.ps2.Motion(dx, dy, narrow8(u64.From(buttons & 7)), wheel)
@@ -70,6 +69,9 @@ struct Devices {
 
     // Brings the interrupt lines in line with the devices.
     fn Signal(&self, machine Machine) void {
+        if self.pointer.Deliver() {
+            self.ps2.Motion(0, 0, 0, 0)
+        }
         const serialWants = self.serial.Pending()
         if serialWants != self.serialLine {
             self.serialLine = serialWants

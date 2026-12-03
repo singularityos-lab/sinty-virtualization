@@ -33,7 +33,8 @@ struct Control {
         match linux.Status(request) {
             Ok(found): {
                 discard linux.RemovePath(request)
-                match WritePng(self.directory + "/latest.png", framebuffer, self.width, self.height, self.width * 4) {
+                const path = self.directory + "/latest.png"
+                match WritePng(path, framebuffer, self.width, self.height, self.width * 4) {
                     Ok: {}
                     Err(reason): {
                         discard io.WriteStderrText("sinty-virtualization: " + reason + "\n")
@@ -97,7 +98,9 @@ struct Control {
         }
         const buttons u32 = 1 if first == "press" else 0
         if first == "move" || first == "press" || first == "release" {
-            devices.Pointer(screenScaled(x, self.width), screenScaled(y, self.height), 0, 0, buttons, 0)
+            const atX = screenScaled(x, self.width)
+            const atY = screenScaled(y, self.height)
+            devices.Pointer(atX, atY, 0, 0, buttons, 0)
         }
     }
 }
