@@ -50,7 +50,9 @@ drive the guest: a file named `request` in DIR asks for a screen dump in
 `DIR/latest.png`, and a file named `input` holds lines run every quarter of a
 second: `move X Y`, `press X Y`, `release X Y`, `key CODE` with a Linux key code,
 and `wait`. With `--control` and no `--window` the guest still gets a screen,
-so screen dumps work on machines without a display.
+so screen dumps work on machines without a display. `--pixel-order xbgr`
+describes the framebuffer to the guest with red in the low byte, the order
+Android's composer renders in; the default is `xrgb`.
 
 ### Android-x86
 
@@ -62,6 +64,20 @@ ext4 on first boot and mounted as `/data` with discard.
 
 ```sh
 guest/android-x86/run.sh build/sinty-virtualization IMAGES DATA
+```
+
+### LineageOS
+
+IMAGES holds `kernel` (a guest kernel built with `board/vm` of the OS
+repository), `initrd.img` and `system.disk`, the partitioned disk with the
+system, system_ext, product, vendor, odm, vendor_dlkm and system_dlkm
+partitions. `guest/lineage/adapt.sh IMAGES` labels the microVM's NVMe block
+devices in the vendor file contexts once. DATA is the second disk, holding
+metadata and userdata.
+
+```sh
+guest/lineage/adapt.sh IMAGES
+guest/lineage/run.sh build/sinty-virtualization IMAGES DATA
 ```
 
 ## Build
