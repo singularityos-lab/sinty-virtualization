@@ -1,0 +1,411 @@
+package sinty.virtualization
+
+import linux
+import std.text
+
+// The arm64 machine shares the memory map of the PC: RAM from 0 up to the
+// hole at 3 GiB and from 4 GiB on, the framebuffer and the PCI memory
+// window in the hole. Devices the PC reaches through ports sit in the
+// hole as memory: the serial port, the PCI configuration space as ECAM,
+// and the interrupt controller.
+fn Arm64SerialBase() u64 {
+    4026531840
+}
+
+fn Arm64EcamBase() u64 {
+    4043309056
+}
+
+fn Arm64EcamSize() u64 {
+    1048576
+}
+
+fn arm64DistributorBase() u64 {
+    4060086272
+}
+
+fn arm64RedistributorBase() u64 {
+    4061134848
+}
+
+fn arm64RedistributorSize() u64 {
+    131072
+}
+
+fn arm64PciWindow() u64 {
+    3758096384
+}
+
+fn arm64PciWindowSize() u64 {
+    268435456
+}
+
+fn arm64KernelStart() u64 {
+    2097152
+}
+
+fn arm64InterruptLines() u32 {
+    128
+}
+
+fn arm64Phandle() u32 {
+    1
+}
+
+// Where the device tree goes: the last 2 MiB of the RAM below the hole.
+fn arm64TreeAddress(ram Ram) u64 {
+    ram.low.size - 2097152
+}
+
+// Turns an interrupt line of the device model into the shared peripheral
+// interrupt of the same number, as KVM_IRQ_LINE takes it.
+fn Arm64Interrupt(line u32) u32 {
+    16777216 + 32 + line
+}
+
+fn arm64Register(offset u64) u64 {
+    6931039826524241920 + offset / 4
+}
+
+fn arm64SetRegister(vcpu Vcpu, id u64, value u64) Result<void, String> {
+    const word = NewBlock(8)
+    word.Poke64(0, value)
+    const request = NewBlock(16)
+    request.Poke64(0, id)
+    request.Poke64(8, pointerAddress(word.base))
+    const result = kvmCall(vcpu.Descriptor, kvmRequest(1, 172, 16), pointerAddress(request.base))
+    FreeBlock(request)
+    FreeBlock(word)
+    if result < 0 return .Err(kvmFailure("KVM_SET_ONE_REG", result))
+    .Ok
+}
+
+// Initialises a vCPU as the host's preferred target with PSCI 0.2; every
+// vCPU but the first starts powered off and waits for PSCI CPU_ON.
+fn Arm64PrepareVcpu(machine Machine, vcpu Vcpu) Result<void, String> {
+    const init = NewBlock(32)
+    const preferred = kvmCall(machine.vm, kvmRequest(2, 175, 32), pointerAddress(init.base))
+    if preferred < 0 {
+        FreeBlock(init)
+        return .Err(kvmFailure("KVM_ARM_PREFERRED_TARGET", preferred))
+    }
+    var features u32 = 4
+    if vcpu.Index > 0 {
+        features = features | 1
+    }
+    init.Poke32(4, features)
+    const done = kvmCall(vcpu.Descriptor, kvmRequest(1, 174, 32), pointerAddress(init.base))
+    FreeBlock(init)
+    if done < 0 return .Err(kvmFailure("KVM_ARM_VCPU_INIT", done))
+    .Ok
+}
+
+// Enters the kernel at `entry` in EL1 with interrupts masked and the
+// device tree in x0.
+fn Arm64StartVcpu(vcpu Vcpu, ram Ram, entry u64) Result<void, String> {
+    arm64SetRegister(vcpu, arm64Register(0), arm64TreeAddress(ram)) else reason {
+        return .Err(reason)
+    }
+    arm64SetRegister(vcpu, arm64Register(256), entry) else reason {
+        return .Err(reason)
+    }
+    arm64SetRegister(vcpu, arm64Register(264), 965)
+}
+
+fn arm64DeviceAttribute(device i32, group u32, key u64, value Block) Result<void, String> {
+    const request = NewBlock(24)
+    request.Poke32(4, group)
+    request.Poke64(8, key)
+    request.Poke64(16, pointerAddress(value.base))
+    const result = kvmCall(device, kvmRequest(1, 225, 24), pointerAddress(request.base))
+    FreeBlock(request)
+    if result < 0 return .Err(kvmFailure("KVM_SET_DEVICE_ATTR", result))
+    .Ok
+}
+
+// Creates the GICv3 once every vCPU exists, places its distributor and
+// redistributors and initialises it.
+fn Arm64Finish(machine Machine) Result<void, String> {
+    const create = NewBlock(12)
+    create.Poke32(0, 7)
+    const made = kvmCall(machine.vm, kvmRequest(3, 224, 12), pointerAddress(create.base))
+    const device = i32.From(create.Peek32(4)) else {
+        FreeBlock(create)
+        return .Err("KVM_CREATE_DEVICE: descriptor out of range")
+    }
+    FreeBlock(create)
+    if made < 0 return .Err(kvmFailure("KVM_CREATE_DEVICE", made))
+    const value = NewBlock(8)
+    value.Poke64(0, arm64DistributorBase())
+    arm64DeviceAttribute(device, 0, 2, value) else reason {
+        FreeBlock(value)
+        return .Err(reason)
+    }
+    value.Poke64(0, arm64RedistributorBase())
+    arm64DeviceAttribute(device, 0, 3, value) else reason {
+        FreeBlock(value)
+        return .Err(reason)
+    }
+    value.Poke32(0, arm64InterruptLines())
+    arm64DeviceAttribute(device, 3, 0, value) else reason {
+        FreeBlock(value)
+        return .Err(reason)
+    }
+    const result = arm64DeviceAttribute(device, 4, 0, value)
+    FreeBlock(value)
+    result
+}
+
+// Loads an arm64 Image and its initial RAM disk, writes the device tree
+// and returns the entry point.
+fn Arm64LoadLinux(
+    ram Ram,
+    &boot LinuxBoot,
+    screen Option<FramebufferMode>,
+    processors u32
+) Result<u64, String> {
+    const kernel = OpenRead(boot.Kernel) else reason {
+        return .Err(reason)
+    }
+    const header = NewBlock(64)
+    var got isize = 0
+    // SAFETY: the block holds 64 bytes and the read asks for 64.
+    unsafe {
+        got = syscall("pread64", kernel.Descriptor, header.base, 64, 0)
+    }
+    const magic = header.Peek32(56)
+    const offset = header.Peek64(8)
+    var size = header.Peek64(16)
+    FreeBlock(header)
+    if got < 64 || magic != 1682788929 {
+        linux.CloseDescriptor(kernel.Descriptor)
+        return .Err(boot.Kernel + ": not an arm64 Image")
+    }
+    if size == 0 {
+        size = kernel.Size
+    }
+    const start = arm64KernelStart() + offset
+    const tree = arm64TreeAddress(ram)
+    if start + size > tree {
+        linux.CloseDescriptor(kernel.Descriptor)
+        return .Err(boot.Kernel + ": too large for guest memory")
+    }
+    const loaded = ram.LoadFile(start, kernel.Descriptor, 0, kernel.Size)
+    linux.CloseDescriptor(kernel.Descriptor)
+    loaded else reason {
+        return .Err(boot.Kernel + ": " + reason)
+    }
+    const initrd = LoadInitrd(ram, &boot, tree) else reason {
+        return .Err(reason)
+    }
+    if initrd.Size > 0 && initrd.Address < start + size {
+        return .Err("initial RAM disk overlaps the kernel")
+    }
+    var description = NewFdt()
+    arm64Tree(&description, ram, boot.CommandLine, initrd, screen, processors)
+    const placed = description.Place(ram, tree) else reason {
+        return .Err(reason)
+    }
+    discard placed
+    .Ok(start)
+}
+
+fn arm64Tree(
+    &tree Fdt,
+    ram Ram,
+    commandLine String,
+    initrd InitrdPlace,
+    screen Option<FramebufferMode>,
+    processors u32
+) void {
+    const gic = arm64Phandle()
+    tree.Begin("")
+    tree.Text("compatible", "sinty,microvm")
+    tree.Text("model", "Sinty microVM")
+    tree.Cell("#address-cells", 2)
+    tree.Cell("#size-cells", 2)
+    tree.Cell("interrupt-parent", gic)
+    arm64Chosen(&tree, commandLine, initrd, screen)
+    arm64Memory(&tree, ram)
+    arm64Processors(&tree, processors)
+    tree.Begin("psci")
+    tree.Text("compatible", "arm,psci-0.2")
+    tree.Text("method", "hvc")
+    tree.End()
+    tree.Begin("intc@" + hexText(arm64DistributorBase()))
+    tree.Text("compatible", "arm,gic-v3")
+    tree.Cell("#interrupt-cells", 3)
+    tree.Cell("#address-cells", 0)
+    tree.Empty("interrupt-controller")
+    tree.Cells("reg", 8)
+    arm64Region(&tree, arm64DistributorBase(), 65536)
+    arm64Region(&tree, arm64RedistributorBase(), u64.From(processors) * arm64RedistributorSize())
+    tree.Cell("phandle", gic)
+    tree.End()
+    tree.Begin("timer")
+    tree.Text("compatible", "arm,armv8-timer")
+    tree.Cells("interrupts", 12)
+    arm64Private(&tree, 13)
+    arm64Private(&tree, 14)
+    arm64Private(&tree, 11)
+    arm64Private(&tree, 10)
+    tree.Empty("always-on")
+    tree.End()
+    tree.Begin("serial@" + hexText(Arm64SerialBase()))
+    tree.Text("compatible", "ns16550a")
+    tree.Pair("reg", Arm64SerialBase(), 8)
+    tree.Cell("clock-frequency", 1843200)
+    tree.Cell("reg-shift", 0)
+    tree.Cell("reg-io-width", 1)
+    tree.Cells("interrupts", 3)
+    arm64Shared(&tree, 4)
+    tree.End()
+    arm64Pci(&tree, gic)
+    tree.End()
+}
+
+fn arm64Chosen(
+    &tree Fdt,
+    commandLine String,
+    initrd InitrdPlace,
+    screen Option<FramebufferMode>
+) void {
+    tree.Begin("chosen")
+    tree.Text("bootargs", commandLine)
+    tree.Text("stdout-path", "/serial@" + hexText(Arm64SerialBase()))
+    tree.Cell("linux,pci-probe-only", 1)
+    if initrd.Size > 0 {
+        tree.Wide("linux,initrd-start", initrd.Address)
+        tree.Wide("linux,initrd-end", initrd.Address + initrd.Size)
+    }
+    match screen {
+        Some(mode): {
+            tree.Begin("framebuffer@" + hexText(mode.Address))
+            tree.Text("compatible", "simple-framebuffer")
+            tree.Pair("reg", mode.Address, u64.From(mode.Stride) * u64.From(mode.Height))
+            tree.Cell("width", mode.Width)
+            tree.Cell("height", mode.Height)
+            tree.Cell("stride", mode.Stride)
+            var layout = "x8r8g8b8"
+            if blueShift(mode.Order) == 16 {
+                layout = "x8b8g8r8"
+            }
+            tree.Text("format", layout)
+            tree.End()
+        }
+        None: {}
+    }
+    tree.End()
+}
+
+fn arm64Memory(&tree Fdt, ram Ram) void {
+    tree.Begin("memory@0")
+    tree.Text("device_type", "memory")
+    if ram.high.size == 0 {
+        tree.Pair("reg", 0, ram.low.size)
+        tree.End()
+        return
+    }
+    tree.Cells("reg", 8)
+    arm64Region(&tree, 0, ram.low.size)
+    arm64Region(&tree, ram.highStart, ram.high.size)
+    tree.End()
+}
+
+fn arm64Processors(&tree Fdt, processors u32) void {
+    tree.Begin("cpus")
+    tree.Cell("#address-cells", 1)
+    tree.Cell("#size-cells", 0)
+    var index u32 = 0
+    while index < processors {
+        const affinity = (index / 16) * 256 + index % 16
+        tree.Begin("cpu@" + hexText(u64.From(affinity)))
+        tree.Text("device_type", "cpu")
+        tree.Text("compatible", "arm,arm-v8")
+        tree.Cell("reg", affinity)
+        tree.Text("enable-method", "psci")
+        tree.End()
+        index += 1
+    }
+    tree.End()
+}
+
+// The PCI host bridge over ECAM, keeping the BARs the device model set,
+// with INTA of slot 1 on line 16 and of slot 2 on line 17.
+fn arm64Pci(&tree Fdt, gic u32) void {
+    tree.Begin("pcie@" + hexText(Arm64EcamBase()))
+    tree.Text("compatible", "pci-host-ecam-generic")
+    tree.Text("device_type", "pci")
+    tree.Cell("#address-cells", 3)
+    tree.Cell("#size-cells", 2)
+    tree.Cell("#interrupt-cells", 1)
+    tree.Pair("reg", Arm64EcamBase(), Arm64EcamSize())
+    tree.Cells("bus-range", 2)
+    tree.Next(0)
+    tree.Next(0)
+    tree.Empty("dma-coherent")
+    tree.Cells("ranges", 7)
+    tree.Next(33554432)
+    tree.Next(0)
+    tree.Next(narrow32(arm64PciWindow()))
+    tree.Next(0)
+    tree.Next(narrow32(arm64PciWindow()))
+    tree.Next(0)
+    tree.Next(narrow32(arm64PciWindowSize()))
+    tree.Cells("interrupt-map", 16)
+    arm64PciInterrupt(&tree, gic, 1, 16)
+    arm64PciInterrupt(&tree, gic, 2, 17)
+    tree.Cells("interrupt-map-mask", 4)
+    tree.Next(63488)
+    tree.Next(0)
+    tree.Next(0)
+    tree.Next(7)
+    tree.End()
+}
+
+fn arm64PciInterrupt(&tree Fdt, gic u32, slot u32, line u32) void {
+    tree.Next(slot * 2048)
+    tree.Next(0)
+    tree.Next(0)
+    tree.Next(1)
+    tree.Next(gic)
+    tree.Next(0)
+    tree.Next(line)
+    tree.Next(4)
+}
+
+fn arm64Region(&tree Fdt, start u64, size u64) void {
+    tree.Next(narrow32(start >> 32))
+    tree.Next(narrow32(start))
+    tree.Next(narrow32(size >> 32))
+    tree.Next(narrow32(size))
+}
+
+fn arm64Private(&tree Fdt, number u32) void {
+    tree.Next(1)
+    tree.Next(number)
+    tree.Next(4)
+}
+
+fn arm64Shared(&tree Fdt, line u32) void {
+    tree.Next(0)
+    tree.Next(line)
+    tree.Next(4)
+}
+
+fn hexText(value u64) String {
+    if value == 0 return "0"
+    var digits = ""
+    var rest = value
+    while rest > 0 {
+        const nibble = rest & 15
+        match text.Slice("0123456789abcdef", nibble, nibble + 1) {
+            Ok(digit): {
+                digits = digit + digits
+            }
+            Err(error): {}
+        }
+        rest = rest >> 4
+    }
+    digits
+}

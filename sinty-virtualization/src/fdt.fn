@@ -1,0 +1,158 @@
+package sinty.virtualization
+
+fn fdtCapacity() u64 {
+    65536
+}
+
+// Builds a flattened device tree: nodes and properties go into the
+// structure block, property names into the strings block, both
+// big-endian, and `Place` writes the finished blob into guest memory.
+struct Fdt {
+    structure Block
+    used u64
+    strings Block
+    stringsUsed u64
+    failed bool
+
+    fn word(&self, value u32) void {
+        if self.used + 4 > fdtCapacity() {
+            self.failed = true
+            return
+        }
+        pokeBig32(self.structure, self.used, value)
+        self.used += 4
+    }
+
+    fn bytes(&self, value String) void {
+        const length = u64.From(len(value))
+        const padded = alignUp(length + 1, 4)
+        if self.used + padded > fdtCapacity() {
+            self.failed = true
+            return
+        }
+        self.structure.PokeText(self.used, value)
+        var at = length
+        while at < padded {
+            self.structure.Poke8(self.used + at, 0)
+            at += 1
+        }
+        self.used += padded
+    }
+
+    fn name(&self, value String) u32 {
+        const length = u64.From(len(value))
+        if self.stringsUsed + length + 1 > fdtCapacity() {
+            self.failed = true
+            return 0
+        }
+        const at = self.stringsUsed
+        self.strings.PokeText(at, value)
+        self.strings.Poke8(at + length, 0)
+        self.stringsUsed += length + 1
+        narrow32(at)
+    }
+
+    fn Begin(&self, node String) void {
+        self.word(1)
+        self.bytes(node)
+    }
+
+    fn End(&self) void {
+        self.word(2)
+    }
+
+    fn property(&self, key String, length u64) void {
+        self.word(3)
+        self.word(narrow32(length))
+        self.word(self.name(key))
+    }
+
+    fn Empty(&self, key String) void {
+        self.property(key, 0)
+    }
+
+    fn Text(&self, key String, value String) void {
+        self.property(key, u64.From(len(value)) + 1)
+        self.bytes(value)
+    }
+
+    fn Cell(&self, key String, value u32) void {
+        self.property(key, 4)
+        self.word(value)
+    }
+
+    // A property of 64-bit values, each as two cells.
+    fn Pair(&self, key String, first u64, second u64) void {
+        self.property(key, 16)
+        self.word(narrow32(first >> 32))
+        self.word(narrow32(first))
+        self.word(narrow32(second >> 32))
+        self.word(narrow32(second))
+    }
+
+    fn Wide(&self, key String, value u64) void {
+        self.property(key, 8)
+        self.word(narrow32(value >> 32))
+        self.word(narrow32(value))
+    }
+
+    // Starts a property of `count` cells, to be followed by `Next`.
+    fn Cells(&self, key String, count u64) void {
+        self.property(key, count * 4)
+    }
+
+    fn Next(&self, value u32) void {
+        self.word(value)
+    }
+
+    // Writes the blob at `address`, returning its size.
+    fn Place(&self, ram Ram, address u64) Result<u64, String> {
+        self.word(9)
+        if self.failed return .Err("device tree larger than 64 KiB")
+        const header u64 = 40
+        const reserved u64 = 16
+        const structureAt = header + reserved
+        const stringsAt = structureAt + self.used
+        const total = stringsAt + self.stringsUsed
+        const blob = NewBlock(total)
+        pokeBig32(blob, 0, 3490578157)
+        pokeBig32(blob, 4, narrow32(total))
+        pokeBig32(blob, 8, narrow32(structureAt))
+        pokeBig32(blob, 12, narrow32(stringsAt))
+        pokeBig32(blob, 16, narrow32(header))
+        pokeBig32(blob, 20, 17)
+        pokeBig32(blob, 24, 16)
+        pokeBig32(blob, 28, 0)
+        pokeBig32(blob, 32, narrow32(self.stringsUsed))
+        pokeBig32(blob, 36, narrow32(self.used))
+        blob.CopyFrom(structureAt, self.structure, 0, self.used)
+        blob.CopyFrom(stringsAt, self.strings, 0, self.stringsUsed)
+        var at u64 = 0
+        while at < total {
+            ram.Write8(address + at, blob.Peek8(at))
+            at += 1
+        }
+        FreeBlock(blob)
+        FreeBlock(self.structure)
+        FreeBlock(self.strings)
+        .Ok(total)
+    }
+}
+
+fn NewFdt() Fdt {
+    Fdt {
+        structure = NewBlock(fdtCapacity())
+        used = 0
+        strings = NewBlock(fdtCapacity())
+        stringsUsed = 0
+        failed = false
+    }
+}
+
+fn pokeBig32(block Block, offset u64, value u32) void {
+    const wide = u64.From(value)
+    block.Poke8(offset, narrow8(wide >> 24))
+    block.Poke8(offset + 1, narrow8(wide >> 16))
+    block.Poke8(offset + 2, narrow8(wide >> 8))
+    block.Poke8(offset + 3, narrow8(wide))
+}

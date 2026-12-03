@@ -1,6 +1,7 @@
 package sinty.virtualization
 
 fn archPrepare(machine Machine) Result<void, String> {
+    if machine.arm return .Ok
     X86Prepare(machine)
 }
 
@@ -13,18 +14,28 @@ fn archFramebufferAddress() u64 {
 }
 
 fn archLoadLinux(
+    machine Machine,
     ram Ram,
     &boot LinuxBoot,
     screen Option<FramebufferMode>,
     processors u32
 ) Result<u64, String> {
+    if machine.arm return Arm64LoadLinux(ram, &boot, screen, processors)
     X86LoadLinux(ram, &boot, screen, processors)
 }
 
 fn archPrepareVcpu(machine Machine, vcpu Vcpu) Result<void, String> {
+    if machine.arm return Arm64PrepareVcpu(machine, vcpu)
     X86PrepareVcpu(machine, vcpu)
 }
 
-fn archStart(vcpu Vcpu, ram Ram, entry u64) Result<void, String> {
+fn archStart(machine Machine, vcpu Vcpu, ram Ram, entry u64) Result<void, String> {
+    if machine.arm return Arm64StartVcpu(vcpu, ram, entry)
     X86StartVcpu(vcpu, ram, entry)
+}
+
+// Finishes the machine once every vCPU exists.
+fn archFinish(machine Machine) Result<void, String> {
+    if machine.arm return Arm64Finish(machine)
+    .Ok
 }

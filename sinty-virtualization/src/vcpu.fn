@@ -178,6 +178,20 @@ struct access {
 }
 
 fn describeAccess(area Block, mmio bool) access {
+    const serial = Arm64SerialBase()
+    if mmio && area.Peek64(32) >= serial && area.Peek64(32) - serial < 8 {
+        return access {
+            mmio = false
+            write = area.Peek8(52) != 0
+            size = u64.From(area.Peek32(48))
+            port = 1016 + area.Peek64(32) - serial
+            address = 0
+            count = 1
+            offset = 40
+            backdoor = false
+            bus = false
+        }
+    }
     if mmio {
         return access {
             mmio = true

@@ -60,12 +60,17 @@ struct Machine {
     system i32
     vm i32
     runSize u64
+    arm bool
 
     // Asserts or clears an interrupt line of the in-kernel interrupt
     // controller.
     fn Line(self, line u32, level bool) void {
         const request = NewBlock(8)
-        request.Poke32(0, line)
+        var number = line
+        if self.arm {
+            number = Arm64Interrupt(line)
+        }
+        request.Poke32(0, number)
         request.Poke32(4, 1 if level else 0)
         discard kvmCall(self.vm, kvmRequest(1, 97, 8), pointerAddress(request.base))
         FreeBlock(request)
@@ -161,7 +166,12 @@ fn OpenMachine() Result<Machine, String> {
     if size <= 0 return .Err(kvmFailure("KVM_GET_VCPU_MMAP_SIZE", size))
     const vm = kvmCall(kvm, kvmRequest(0, 1, 0), 0)
     if vm < 0 return .Err(kvmFailure("KVM_CREATE_VM", vm))
-    .Ok(Machine { system = kvm vm = descriptorOf(vm) runSize = wordOf(size) })
+    .Ok(Machine {
+        system = kvm
+        vm = descriptorOf(vm)
+        runSize = wordOf(size)
+        arm = linux.Machine() == "aarch64"
+    })
 }
 
 fn CreateVcpu(machine Machine, index u32) Result<Vcpu, String> {

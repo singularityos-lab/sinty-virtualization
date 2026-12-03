@@ -1,8 +1,9 @@
 package sinty.virtualization
 
 // The PCI configuration space of bus 0, reached through ports 0xCF8 and
-// 0xCFC: a host bridge in slot 0, the disk controller in slot 1 and, when
-// asked for, the Sinty input device in slot 2.
+// 0xCFC on the PC and as ECAM memory on arm64: a host bridge in slot 0,
+// the disk controller in slot 1 and, when asked for, the Sinty input
+// device in slot 2.
 struct Pci {
     address u32
     disk PciFunction
@@ -13,9 +14,7 @@ struct Pci {
         if port == 3320 && size == 4 return self.address
         if port < 3324 || port > 3327 return allOnes(size)
         if (self.address & 2147483648) == 0 return allOnes(size)
-        const word = self.read(self.slot(), self.address & 252)
-        const shift = (port - 3324) * 8
-        narrow32(u64.From(word) / pow2(shift)) & allOnes(size)
+        self.ConfigRead(self.slot(), (self.address & 252) + narrow32(port - 3324), size)
     }
 
     fn Out(&self, port u64, size u64, value u32) void {
@@ -24,10 +23,22 @@ struct Pci {
             return
         }
         if port < 3324 || port > 3327 || (self.address & 2147483648) == 0 return
-        const slot = self.slot()
+        self.ConfigWrite(self.slot(), (self.address & 252) + narrow32(port - 3324), size, value)
+    }
+
+    // Reads `size` bytes at `offset` of the configuration space of a slot,
+    // given as bus, device and function the way both the ports and ECAM
+    // number them.
+    fn ConfigRead(self, slot u32, offset u32, size u64) u32 {
+        const word = self.read(slot, offset & 4092)
+        const shift = u64.From(offset & 3) * 8
+        narrow32(u64.From(word) / pow2(shift)) & allOnes(size)
+    }
+
+    fn ConfigWrite(&self, slot u32, offset u32, size u64, value u32) void {
         if slot != 8 && !(slot == 16 && self.inputPresent) return
-        const register = self.address & 252
-        const shift = (port - 3324) * 8
+        const register = offset & 4092
+        const shift = u64.From(offset & 3) * 8
         const old = self.read(slot, register)
         const mask = narrow32((u64.From(allOnes(size)) * pow2(shift)) & 4294967295)
         const placed = narrow32((u64.From(value) * pow2(shift)) & 4294967295)
@@ -232,6 +243,16 @@ fn memoryAccess(
     var unclaimed u64 = u64.From(allOnes(size))
     if size == 8 {
         unclaimed = 18446744073709551615
+    }
+    if address >= Arm64EcamBase() && address - Arm64EcamBase() < Arm64EcamSize() {
+        const ecam = address - Arm64EcamBase()
+        const slot = narrow32(ecam / 4096)
+        const offset = narrow32(ecam % 4096)
+        if write {
+            bus.ConfigWrite(slot, offset, size, narrow32(value & 4294967295))
+            return 0
+        }
+        return u64.From(bus.ConfigRead(slot, offset, size))
     }
     const inputBase = bus.InputBase()
     if inputBase != 0 && address >= inputBase && address - inputBase < 16384 {

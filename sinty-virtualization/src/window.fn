@@ -383,12 +383,14 @@ fn readable(descriptor i32) bool {
     const slot = NewBlock(8)
     slot.Poke32(0, unsignedOf(descriptor))
     slot.Poke16(4, 1)
+    const immediately = NewBlock(16)
     var result isize = 0
-    // SAFETY: the block holds one struct pollfd.
+    // SAFETY: the blocks hold one struct pollfd and a zero struct timespec.
     unsafe {
-        result = syscall("poll", slot.base, 1, 0)
+        result = syscall("ppoll", slot.base, 1, immediately.base, 0, 8)
     }
     const events = slot.Peek16(6)
+    FreeBlock(immediately)
     FreeBlock(slot)
     result > 0 && events != 0
 }

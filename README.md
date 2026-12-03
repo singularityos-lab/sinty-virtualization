@@ -1,37 +1,53 @@
 # Sinty Virtualization
 
-The virtual machine monitor of Sinty OS. It runs a guest on KVM with a small
-set of emulated PC devices that unmodified guests already drive, and shows the
-guest screen in a Wayland window. There are no virtio devices.
+The virtual machine monitor of Sinty OS. It runs a guest on KVM, on x86_64 and
+arm64 hosts, with the same small set of devices on both, and shows the guest
+screen in a Wayland window. There are no virtio devices.
 
 ## Status
 
-In development. x86_64 hosts only. Each vCPU runs on its own thread, one per
+In development. Each vCPU runs on its own thread, one per
 host processor unless `--processors` says otherwise. Guest memory is mapped
 without a reservation and filled as the guest touches it, but memory the guest
 frees is not given back to the host yet. The Android-x86 9.0 guest boots to its
-launcher and runs apps with keyboard and pointer input. arm64 hosts and
-separate windows for guest apps are not implemented yet.
+launcher and runs apps with keyboard and pointer input. An arm64 guest boots
+with its disk and the Sinty input device; it has no real time clock yet.
+Separate windows for guest apps are not implemented yet.
 
 ## Devices
 
-- 16550 serial port on COM1, used as the guest console
-- i8042 keyboard controller with a PS/2 keyboard
-- CMOS real time clock
-- VMware backdoor absolute pointer
-- with `--sinty-input`, the Sinty input device in PCI slot 2: a direct
-  multi-touch screen and a keyboard that work the same on every
-  architecture. The guest kernel needs `CONFIG_INPUT_SINTY`. The window's
-  left button and the control directory's `press` and `release` become
-  contacts, and keys go to its keyboard instead of PS/2
-- in-kernel local APICs, I/O APIC and PIT, described to the guest by an MP table
+Both architectures share one memory map: RAM from 0 up to 3 GiB and from
+4 GiB on, devices in between.
+
+- 16550 serial port, used as the guest console: COM1 on x86_64, memory at
+  0xf0000000 on arm64
+- the Sinty input device in PCI slot 2: a direct multi-touch screen and a
+  keyboard. The guest kernel needs `CONFIG_INPUT_SINTY`. The window's left
+  button and the control directory's `press` and `release` become contacts,
+  and keys go to its keyboard. Always present on arm64, with
+  `--sinty-input` on x86_64
 - linear framebuffer, shown in a Wayland window; only the rows the guest wrote
   since the last frame are copied
-- PCI host bridge and an NVMe controller with up to two namespaces backed by
+- PCI host bridge, reached through ports 0xcf8 and 0xcfc on x86_64 and as
+  ECAM at 0xf1000000 on arm64, and an NVMe controller with up to two namespaces backed by
   host files: `--disk FILE` is read-only, `--data FILE` is writable and is
   created sparse when missing. Writes of zeros, Write Zeroes and deallocate
   commands punch holes in the host file, so it holds only what the guest
   keeps
+
+On x86_64 only:
+
+- i8042 keyboard controller with a PS/2 keyboard, used when the Sinty input
+  device is not asked for
+- CMOS real time clock
+- VMware backdoor absolute pointer
+- in-kernel local APICs, I/O APIC and PIT, described to the guest by an MP table
+
+On arm64 only:
+
+- in-kernel GICv3 with its distributor at 0xf2000000 and redistributors from
+  0xf2100000, the architected timer and PSCI 0.2; the monitor writes the
+  device tree that describes them
 
 ## Components
 
@@ -49,6 +65,7 @@ sinty-virtualization --kernel bzImage --initrd initrd.img \
     --append "console=ttyS0" --memory 2048 --window
 ```
 
+The kernel is a bzImage on x86_64 and an Image on arm64.
 `--file GUEST=HOST` appends a host file to the initrd at the guest path.
 `--size WIDTHxHEIGHT` sets the screen size. `--control DIR` lets other programs
 drive the guest: a file named `request` in DIR asks for a screen dump in

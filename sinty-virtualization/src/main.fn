@@ -23,7 +23,7 @@ struct options {
 }
 
 fn usage() String {
-    "usage: sinty-virtualization --kernel BZIMAGE [--initrd FILE] [--append CMDLINE]\n" +
+    "usage: sinty-virtualization --kernel KERNEL [--initrd FILE] [--append CMDLINE]\n" +
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
         "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
@@ -207,6 +207,9 @@ fn main(args [String]) i32 {
         return fail(reason)
     }
     const machine = opened
+    if machine.arm {
+        parsed.sintyInput = true
+    }
     archPrepare(machine) else reason {
         return fail(reason)
     }
@@ -229,7 +232,7 @@ fn main(args [String]) i32 {
         })
     }
     const processors = processorCount(parsed.processors)
-    const entry = archLoadLinux(ram, &parsed.boot, screen, processors) else reason {
+    const entry = archLoadLinux(machine, ram, &parsed.boot, screen, processors) else reason {
         return fail(reason)
     }
     var window = NoWindow()
@@ -284,13 +287,23 @@ fn main(args [String]) i32 {
             $busReceiver,
             $inputReceiver
         ))
+    var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0
     while index < processors {
         const vcpu = prepareVcpu(machine, index, ram, entry) else reason {
             return fail(reason)
         }
-        pool.Start(spawn runVcpu(vcpu, exitSender.clone(), busSender.clone()))
+        vcpus.Enqueue($vcpu)
         index += 1
+    }
+    archFinish(machine) else reason {
+        return fail(reason)
+    }
+    while vcpus.Len() > 0 {
+        match vcpus.Dequeue() {
+            Some(vcpu): pool.Start(spawn runVcpu(vcpu, exitSender.clone(), busSender.clone()))
+            None: {}
+        }
     }
     pool.Start(spawn watch(window.Descriptor(), $wakeSender, $resumeReceiver))
     say("started " + format.U32(processors) + " vCPUs")
@@ -351,7 +364,7 @@ fn prepareVcpu(machine Machine, index u32, ram Ram, entry u64) Result<Vcpu, Stri
         return .Err(reason)
     }
     if index == 0 {
-        archStart(vcpu, ram, entry) else reason {
+        archStart(machine, vcpu, ram, entry) else reason {
             return .Err(reason)
         }
     }
@@ -383,7 +396,7 @@ task watch(descriptor i32, $wakes Sender<void>, $resumes Receiver<bool>) void {
         var ready isize = 0
         // SAFETY: the block holds two struct pollfd.
         unsafe {
-            ready = syscall("poll", slots.base, 2, -1)
+            ready = syscall("ppoll", slots.base, 2, 0, 0, 8)
         }
         if ready < 0 && ready != -4 {
             FreeBlock(slots)
