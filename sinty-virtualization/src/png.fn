@@ -41,7 +41,7 @@ fn bigEndian32(out Block, at u64, value u32) void {
 }
 
 // Writes an XRGB8888 picture as an uncompressed PNG file.
-fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result<void, String> {
+fn WritePng(path String, pixels Block, width u32, height u32, stride u32, order PixelOrder) Result<void, String> {
     const rowBytes = u64.From(width) * 3 + 1
     const raw = rowBytes * u64.From(height)
     const blocks = (raw + 65534) / 65535
@@ -62,7 +62,7 @@ fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result
     bigEndian32(out, 29, crcOf(table, out, 12, 17))
     bigEndian32(out, 33, narrow32(idat))
     out.PokeText(37, "IDAT")
-    const at = storedRows(out, 41, pixels, width, height, stride) + 4
+    const at = storedRows(out, 41, pixels, width, height, stride, order) + 4
     bigEndian32(out, at - 4, crcOf(table, out, 37, at - 41))
     bigEndian32(out, at, 0)
     out.PokeText(at + 4, "IEND")
@@ -73,16 +73,16 @@ fn WritePng(path String, pixels Block, width u32, height u32, stride u32) Result
     written
 }
 
-fn rowByte(pixels Block, row u64, column u64, stride u32) u8 {
+fn rowByte(pixels Block, row u64, column u64, stride u32, order PixelOrder) u8 {
     if column == 0 return 0
     const pixel = pixels.Peek32(row * u64.From(stride) + (column - 1) / 3 * 4)
     const channel = (column - 1) % 3
-    if channel == 0 return narrow8(u64.From(pixel >> 16))
+    if channel == 0 return narrow8(u64.From(pixel >> redShift(order)))
     if channel == 1 return narrow8(u64.From(pixel >> 8))
-    narrow8(u64.From(pixel))
+    narrow8(u64.From(pixel >> blueShift(order)))
 }
 
-fn storedRows(out Block, start u64, pixels Block, width u32, height u32, stride u32) u64 {
+fn storedRows(out Block, start u64, pixels Block, width u32, height u32, stride u32, order PixelOrder) u64 {
     const rowBytes = u64.From(width) * 3 + 1
     var at = start
     out.Poke8(at, 120)
@@ -102,7 +102,7 @@ fn storedRows(out Block, start u64, pixels Block, width u32, height u32, stride 
         at += 5
         var done u64 = 0
         while done < chunk {
-            const byte = rowByte(pixels, row, column, stride)
+            const byte = rowByte(pixels, row, column, stride, order)
             out.Poke8(at, byte)
             adlerA = (adlerA + u32.From(byte)) % 65521
             adlerB = (adlerB + adlerA) % 65521

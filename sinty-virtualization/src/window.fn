@@ -465,7 +465,7 @@ fn NoWindow() own Window {
 }
 
 // Opens a window the size of the framebuffer.
-fn OpenWindow(title String, width u32, height u32) Result<own Window, String> {
+fn OpenWindow(title String, width u32, height u32, order PixelOrder) Result<own Window, String> {
     const socket = wayland.SessionSocket()
     const reached = wayland.Connect(socket, 2000) else error {
         return .Err(socket + ": " + wayland.Describe(error))
@@ -524,7 +524,7 @@ fn OpenWindow(title String, width u32, height u32) Result<own Window, String> {
         buffer.I32(sizeI32(u64.From(width)))
         buffer.I32(sizeI32(u64.From(height)))
         buffer.I32(sizeI32(u64.From(width) * 4))
-        buffer.U32(1)
+        buffer.U32(shmFormat(order))
         window.send(&buffer)
         window.buffers[index] = id
         index += 1

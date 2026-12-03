@@ -14,6 +14,7 @@ struct options {
     window bool
     width u32
     height u32
+    order PixelOrder
     control String
     disk String
     data String
@@ -23,6 +24,7 @@ struct options {
 fn usage() String {
     "usage: sinty-virtualization --kernel BZIMAGE [--initrd FILE] [--append CMDLINE]\n" +
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
+        "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n"
 }
 
@@ -52,6 +54,7 @@ fn parseOptions(args [String]) own options {
         window = false
         width = 1280
         height = 800
+        order = .Xrgb
         control = ""
         disk = ""
         data = ""
@@ -118,6 +121,17 @@ fn applyOption(&parsed options, name String, value String) String {
         return ""
     }
     if name == "--size" return applySize(&parsed, value)
+    if name == "--pixel-order" {
+        match parsePixelOrder(value) {
+            Some(order): {
+                parsed.order = order
+            }
+            None: {
+                return "bad pixel order " + value
+            }
+        }
+        return ""
+    }
     if name == "--file" return applyFile(&parsed, value)
     "unknown option " + name
 }
@@ -203,6 +217,7 @@ fn main(args [String]) i32 {
             Width = parsed.width
             Height = parsed.height
             Stride = parsed.width * 4
+            Order = parsed.order
         })
     }
     const processors = processorCount(parsed.processors)
@@ -211,7 +226,7 @@ fn main(args [String]) i32 {
     }
     var window = NoWindow()
     if parsed.window {
-        const made = OpenWindow("Sinty Virtualization", parsed.width, parsed.height) else reason {
+        const made = OpenWindow("Sinty Virtualization", parsed.width, parsed.height, parsed.order) else reason {
             return fail(reason)
         }
         window = made
@@ -220,6 +235,7 @@ fn main(args [String]) i32 {
         directory = text.Copy(parsed.control)
         width = parsed.width
         height = parsed.height
+        order = parsed.order
         checked = 0
         script = ""
         at = 0

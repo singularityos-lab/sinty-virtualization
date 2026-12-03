@@ -1,0 +1,36 @@
+package sinty.virtualization
+
+// The byte order of the guest framebuffer. Xrgb keeps blue in the low byte;
+// Xbgr keeps red there, which is what Android draws.
+enum PixelOrder {
+    Xrgb
+    Xbgr
+}
+
+fn parsePixelOrder(value String) Option<PixelOrder> {
+    if value == "xrgb" return .Some(.Xrgb)
+    if value == "xbgr" return .Some(.Xbgr)
+    .None
+}
+
+fn redShift(order PixelOrder) u32 {
+    match order {
+        Xrgb: 16
+        Xbgr: 0
+    }
+}
+
+fn blueShift(order PixelOrder) u32 {
+    match order {
+        Xrgb: 0
+        Xbgr: 16
+    }
+}
+
+// The wl_shm format that shows the framebuffer bytes unchanged.
+fn shmFormat(order PixelOrder) u32 {
+    match order {
+        Xrgb: 1
+        Xbgr: 875709016
+    }
+}

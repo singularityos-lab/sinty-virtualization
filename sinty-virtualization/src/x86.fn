@@ -377,6 +377,7 @@ struct FramebufferMode {
     Width u32
     Height u32
     Stride u32
+    Order PixelOrder
 }
 
 // Loads a bzImage, its initial RAM disk and command line, writes the zero
@@ -493,11 +494,11 @@ fn x86Screen(ram Ram, mode FramebufferMode) void {
     ram.Write32(zero + 28, mode.Stride * mode.Height)
     ram.Write16(zero + 36, narrow16(u64.From(mode.Stride)))
     ram.Write8(zero + 38, 8)
-    ram.Write8(zero + 39, 16)
+    ram.Write8(zero + 39, narrow8(u64.From(redShift(mode.Order))))
     ram.Write8(zero + 40, 8)
     ram.Write8(zero + 41, 8)
     ram.Write8(zero + 42, 8)
-    ram.Write8(zero + 43, 0)
+    ram.Write8(zero + 43, narrow8(u64.From(blueShift(mode.Order))))
     ram.Write8(zero + 44, 8)
     ram.Write8(zero + 45, 24)
     ram.Write16(zero + 50, 1)

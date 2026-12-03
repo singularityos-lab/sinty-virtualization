@@ -13,6 +13,7 @@ struct Control {
     directory String
     width u32
     height u32
+    order PixelOrder
     checked u64
     script String
     at u64
@@ -34,7 +35,7 @@ struct Control {
             Ok(found): {
                 discard linux.RemovePath(request)
                 const path = self.directory + "/latest.png"
-                match WritePng(path, framebuffer, self.width, self.height, self.width * 4) {
+                match WritePng(path, framebuffer, self.width, self.height, self.width * 4, self.order) {
                     Ok: {}
                     Err(reason): {
                         discard io.WriteStderrText("sinty-virtualization: " + reason + "\n")
