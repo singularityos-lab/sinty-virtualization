@@ -72,7 +72,8 @@ IMAGES holds `kernel` (a guest kernel built with `board/vm` of the OS
 repository), `initrd.img` and `system.disk`, the partitioned disk with the
 system, system_ext, product, vendor, odm, vendor_dlkm and system_dlkm
 partitions. `guest/lineage/adapt.sh IMAGES` labels the microVM's NVMe block
-devices in the vendor file contexts once. DATA is the second disk, holding
+devices in the vendor file contexts and stops the vendor module loader, since
+the guest kernel has no modules. Run it once. DATA is the second disk, holding
 metadata and userdata.
 
 ```sh

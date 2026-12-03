@@ -35,5 +35,11 @@ EOF
 }
 replace /etc/selinux vendor_file_contexts "$work/contexts" u:object_r:vendor_configs_file:s0 0100644
 
+debugfs -R "dump /etc/init/dlkm_loader_mainline.rc $work/dlkm.rc" "$work/vendor.img" 2>/dev/null
+if [ -s "$work/dlkm.rc" ]; then
+    sed -i '/^ *start vendor.dlkm_loader_mainline$/d' "$work/dlkm.rc"
+    replace /etc/init dlkm_loader_mainline.rc "$work/dlkm.rc" u:object_r:vendor_configs_file:s0 0100644
+fi
+
 e2fsck -fn "$work/vendor.img" >/dev/null 2>&1
 dd if="$work/vendor.img" of="$disk" bs=512 seek="$start" conv=notrunc status=none
