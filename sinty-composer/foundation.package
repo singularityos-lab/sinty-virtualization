@@ -4,6 +4,7 @@ version 0.1.0
 language 1
 source src
 target linux
+dependency androidlog ^0.1.0 registry foundation
 dependency binder ^0.1.1 registry foundation
-dependency drm ^0.1.0 registry foundation
+dependency drm ^0.2.0 registry foundation
 dependency linux ^0.2.2 registry foundation

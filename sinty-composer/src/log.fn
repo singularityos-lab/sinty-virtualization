@@ -1,52 +1,9 @@
 package sinty.composer
 
-import linux
-import std.bytes
-import std.time
-
-fn little(&builder bytes.Builder, value u64, count u64) bool {
-    var at u64 = 0
-    while at < count {
-        builder.WriteByte((value >> (at * 8)) & 255) else {
-            return false
-        }
-        at += 1
-    }
-    true
-}
-
-fn text(&builder bytes.Builder, value String) bool {
-    builder.Write(bytes.FromText(value)) else {
-        return false
-    }
-    little(&builder, 0, 1)
-}
-
-fn record(priority u64, message String) Option<own bytes.Bytes> {
-    const made = bytes.NewBuilder(4096) else {
-        return .None
-    }
-    var builder = made
-    const header = little(&builder, 0, 3) && little(&builder, time.Now().Unix(), 4)
-    const filled = header && little(&builder, 0, 4) && little(&builder, priority, 1)
-    if !filled || !text(&builder, "sinty-composer") || !text(&builder, message) return .None
-    const finished = builder.Finish() else {
-        return .None
-    }
-    .Some(finished)
-}
+import androidlog
 
 // Writes one line to the Android log, where logcat shows it.
 fn Log(message String) void {
-    const socket = linux.LocalDatagramTo("/dev/socket/logdw") else error {
-        return
-    }
-    match record(4, message) {
-        Some(line): {
-            socket.Send(line) else error {
-                return
-            }
-        }
-        None: {}
-    }
+    var logger = androidlog.NewLogger("sinty-composer")
+    logger.Info(message)
 }
