@@ -152,6 +152,18 @@ fn MapShared(descriptor i32, size u64) Result<Block, i32> {
     }
 }
 
+// Maps `size` bytes of guest memory from `offset` in its memory file,
+// asking for huge pages, or returns the errno.
+fn MapGuestMemory(descriptor i32, size u64, offset u64) Result<Block, i32> {
+    // SAFETY: mmap takes integers only; the result is checked before use.
+    unsafe {
+        const address = syscall("mmap", 0, size, 3, 1, descriptor, offset)
+        if address < 0 && address >= -4095 return .Err(errnoOf(address))
+        discard syscall("madvise", address, size, 14)
+        return .Ok(Block { base = addressPointer(address) size = size })
+    }
+}
+
 fn Unmap(block Block) void {
     // SAFETY: the block is a mapping made by MapAnonymous or MapShared.
     unsafe {

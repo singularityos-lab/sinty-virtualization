@@ -66,6 +66,10 @@ On arm64 only:
 - `sinty-virtualization-probe/`: a Wayland client that takes screenshots and
   moves the pointer through wlroots protocols, for testing the window on a
   running compositor
+- `sinty-composer/` and `sinty-tasks/`: the guest's display composer and task
+  bridge for LineageOS
+- `sinty-windows/`: the host program that shows each Android app in a
+  Singularity window
 - `guest/android-x86/`: the patched Android-x86 init and the script that boots
   Android-x86 in the monitor
 
@@ -86,6 +90,8 @@ and `wait`. With `--control` and no `--window` the guest still gets a screen,
 so screen dumps work on machines without a display. `--pixel-order xbgr`
 describes the framebuffer to the guest with red in the low byte, the order
 Android's composer renders in; the default is `xrgb`.
+`--heads SOCKET` hands the heads of the display, one per app, to the program
+that connects to the Unix socket SOCKET instead of opening windows for them.
 
 ### Android-x86
 
@@ -118,17 +124,28 @@ installs it in place of the vendor composer.
 
 `sinty-tasks` connects Android's tasks to host windows. It reports each task
 that opens, comes forward or closes over the display's task channel, and
-moves and resizes tasks as the monitor asks, with the display in freeform
-mode. Given its binary with `--tasks`, `adapt.sh` installs it in system_ext
-with its SELinux policy and turns on freeform windows. With `--window`, the
-monitor gives each task that comes forward a window of its own, showing the
-part of the guest screen the task was placed on. Both binaries are linked
-statically, since the guest has no glibc.
+launches each app the monitor asks for on a display of its own. Given its
+binary with `--tasks`, `adapt.sh` installs it in system_ext with its SELinux
+policy. The Sinty display has a head for every app: the composer shows head n
+as Android display n, plugged in when the app opens and unplugged when its
+last task closes, and each head has its own touchscreen. With `--window` the
+monitor opens a window for each head; with `--heads` it passes the heads to
+`sinty-windows`. Both guest binaries are linked statically, since the guest
+has no glibc.
 
 ```sh
 guest/lineage/adapt.sh IMAGES [--composer COMPOSER] [--tasks TASKS]
 guest/lineage/run.sh build/sinty-virtualization IMAGES DATA
 ```
+
+### App windows
+
+`sinty-windows SOCKET` connects to a monitor started with `--heads SOCKET` and
+opens a Singularity window for every app. For each head the monitor sends the
+size and a memory file with the head's two frames, the app id and title, and
+which frame to show with the rows it changed; the window sends back pointer,
+wheel and key input, and asks to close the app when it is closed. Every
+record is eight little-endian 32-bit words, the kind and the head first.
 
 ## Build
 
@@ -136,6 +153,12 @@ Foundation SDK 1.1.0. The monitor needs `/dev/kvm`.
 
 ```sh
 foundation build . -o build
+```
+
+`sinty-windows` is built with Meson and needs libsingularity.
+
+```sh
+meson setup build/sinty-windows sinty-windows && ninja -C build/sinty-windows
 ```
 
 ## License

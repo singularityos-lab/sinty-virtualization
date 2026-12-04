@@ -16,6 +16,7 @@ struct options {
     height u32
     order virtualization.PixelOrder
     control String
+    heads String
     disk String
     data String
     failure String
@@ -26,7 +27,7 @@ fn usage() String {
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
         "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
-        "         [--sinty-input] [--no-sound]\n"
+        "         [--sinty-input] [--no-sound] [--heads SOCKET]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -59,6 +60,7 @@ fn parseOptions(args [String]) own options {
         height = 800
         order = .Xrgb
         control = ""
+        heads = ""
         disk = ""
         data = ""
         failure = ""
@@ -123,6 +125,10 @@ fn applyOption(&parsed options, name String, value String) String {
     }
     if name == "--control" {
         parsed.control = text.Copy(value)
+        return ""
+    }
+    if name == "--heads" {
+        parsed.heads = text.Copy(value)
         return ""
     }
     if name == "--processors" {
@@ -219,6 +225,7 @@ fn main(args [String]) i32 {
         height as height
         order as order
         control as control
+        heads as heads
         disk as disk
         data as data
         failure as failure
@@ -235,6 +242,7 @@ fn main(args [String]) i32 {
         Height = height
         Order = order
         Control = control
+        Heads = heads
         Disk = disk
         Data = data
     })

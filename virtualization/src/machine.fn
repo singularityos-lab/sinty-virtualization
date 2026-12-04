@@ -31,6 +31,9 @@ struct Config {
     // Names the directory other programs drive the machine through, or
     // nothing.
     Control String
+    // Names the Unix socket a program of the host's session connects to
+    // to show the heads of the display in windows of its own, or nothing.
+    Heads String
     // Names the disk image of the system, or nothing.
     Disk String
     // Names the image of the data partition, created when missing, or
@@ -86,6 +89,14 @@ fn Run($config own Config) i32 {
             return fail(reason)
         }
         window = made
+    }
+    if parsed.Heads != "" {
+        match window.ServeHeads(parsed.Heads) {
+            Ok: {}
+            Err(reason): {
+                return fail(reason)
+            }
+        }
     }
     const control = Control {
         directory = text.Copy(parsed.Control)
@@ -436,7 +447,10 @@ task drive(
                     Rdx
                     Answer as reply
                 } = exit
-                if Stopped return stopped(&devices, Reason)
+                if Stopped {
+                    shown.CloseLink()
+                    return stopped(&devices, Reason)
+                }
                 const access = portExit {
                     Backdoor = Backdoor
                     Write = Write
@@ -450,7 +464,10 @@ task drive(
                 }
                 const answered = reply.send(answerPort(&devices, access))
                 discard answered
-                if devices.ps2.resetAsked return stopped(&devices, "guest asked for a reset")
+                if devices.ps2.resetAsked {
+                    shown.CloseLink()
+                    return stopped(&devices, "guest asked for a reset")
+                }
             }
             wakes.receive(): {
                 if stdinOpen {
@@ -471,12 +488,15 @@ task drive(
             else error: {
                 discard error
                 say("vCPU channel closed")
+                shown.CloseLink()
                 return 1
             }
         }
         devices.serial.Flush()
+        shown.PollLink(&devices)
         if shown.Closed() {
             say("window closed " + shown.failure)
+            shown.CloseLink()
             return 0
         }
         const now = monotonicMicroseconds()
@@ -542,7 +562,7 @@ fn headLeft(&shown Window, message TaskMessage) void {
 // screen changed to those still to show.
 fn takeFrame(&shown Window, composed frameDamage, frame DisplayFrame) frameDamage {
     if frame.Head == 0 return withRows(composed, frame.First, frame.Last)
-    shown.ShowHead(frame.Head, frame.Buffer)
+    shown.ShowHead(frame.Head, frame.Buffer, frame.First, frame.Last)
     composed
 }
 
@@ -569,7 +589,7 @@ fn headFor(&shown Window, &command TaskMessage) HeadRequest {
         shown.CloseHead(head)
         return HeadRequest { Head = head Width = 0 Height = 0 Pixels = 0 Size = 0 }
     }
-    if command.Kind != taskLaunch() || !shown.active return none
+    if command.Kind != taskLaunch() || !shown.HostsHeads() return none
     var head u32 = 1
     while head < displayHeads() {
         if !shown.HasHead(head) {
@@ -620,7 +640,7 @@ fn show(
     lastReport u64
 ) u64 {
     present(machine, &shown, framebuffer, bitmap, composed)
-    if now - lastReport < 10000000 || !parsedWindow(shown) return lastReport
+    if now - lastReport < 10000000 || !shown.HostsHeads() return lastReport
     report(shown)
     now
 }
@@ -744,6 +764,15 @@ fn present(
 }
 
 fn report(window Window) void {
+    if !window.active {
+        const passed = format.U64(window.LinkSent())
+        if window.LinkConnected() {
+            say("link passed " + passed + " frames to its program")
+            return
+        }
+        say("link passed " + passed + " frames, no program connected")
+        return
+    }
     const count = format.U64(window.Shown())
     const released = format.U64(window.Released())
     say("display showed " + count + " frames, " + released + " buffers returned")
@@ -782,10 +811,6 @@ fn loadSized(area Block, at u64, size u64) u32 {
     if size == 1 return u32.From(area.Peek8(at))
     if size == 2 return u32.From(area.Peek16(at))
     area.Peek32(at)
-}
-
-fn parsedWindow(window Window) bool {
-    window.active
 }
 
 fn say(message String) void {

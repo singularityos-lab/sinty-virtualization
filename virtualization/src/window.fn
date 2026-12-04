@@ -161,6 +161,7 @@ struct Window {
     shown u64
     released u64
     commands own collections.Queue<TaskMessage>
+    link own Link
 
     fn send(&self, &request wayland.Request) void {
         match self.connection.Send(&request) {
@@ -197,7 +198,43 @@ struct Window {
     // Returns the next message for the guest's tasks: the window of a
     // head was closed.
     fn TakeCommand(&self) Option<TaskMessage> {
-        self.commands.Dequeue()
+        match self.commands.Dequeue() {
+            Some(command): .Some(command)
+            None: self.link.TakeCommand()
+        }
+    }
+
+    // Shows the heads through a program that connects to the socket at
+    // `path` instead of in windows of the machine's own.
+    fn ServeHeads(&self, path String) Result<void, String> {
+        const opened = OpenLink(path) else reason {
+            return .Err(reason)
+        }
+        self.link = opened
+        .Ok
+    }
+
+    // Tells whether heads can be shown, in windows or through the link.
+    fn HostsHeads(self) bool {
+        self.active || self.link.Active()
+    }
+
+    // Takes what the program of the link sent, passing its input to the
+    // guest's devices.
+    fn PollLink(&self, &devices Devices) void {
+        self.link.Poll(&devices)
+    }
+
+    fn LinkSent(self) u64 {
+        self.link.Sent()
+    }
+
+    fn LinkConnected(self) bool {
+        self.link.Connected()
+    }
+
+    fn CloseLink(&self) void {
+        self.link.Close()
     }
 
     // Handles everything the compositor sent, passing input to the
@@ -558,6 +595,7 @@ struct Window {
     // and returns the memory it shows: two frames, one after the other,
     // that the display draws into. Returns none when every view is taken.
     fn OpenHead(&self, head u32, title String, appId String, width u32, height u32) Option<Block> {
+        if self.link.Active() return self.link.OpenHead(head, title, appId, width, height)
         if !self.active || head == 0 || width == 0 || height == 0 return .None
         var slot usize = 1
         while slot < windowViews() {
@@ -584,9 +622,14 @@ struct Window {
         .None
     }
 
-    // Shows frame `buffer` of head `head` once the compositor is ready for
-    // a frame; a newer frame replaces one still waiting.
-    fn ShowHead(&self, head u32, buffer u32) void {
+    // Shows frame `buffer` of head `head`, rows `first` to `last` of it
+    // changed, once the compositor is ready for a frame; a newer frame
+    // replaces one still waiting.
+    fn ShowHead(&self, head u32, buffer u32, first u32, last u32) void {
+        if self.link.Active() {
+            self.link.ShowHead(head, buffer, first, last)
+            return
+        }
         var slot usize = 1
         while slot < windowViews() {
             if self.views[slot].used && self.views[slot].head == head {
@@ -604,6 +647,7 @@ struct Window {
 
     // Tells whether head `head` has a window.
     fn HasHead(self, head u32) bool {
+        if self.link.Active() return self.link.HasHead(head)
         var slot usize = 1
         while slot < windowViews() {
             if self.views[slot].used && self.views[slot].head == head return true
@@ -614,6 +658,10 @@ struct Window {
 
     // Closes the window of head `head`, if it has one.
     fn CloseHead(&self, head u32) void {
+        if self.link.Active() {
+            self.link.CloseHead(head)
+            return
+        }
         var slot usize = 1
         while slot < windowViews() {
             if self.views[slot].used && self.views[slot].head == head {
@@ -847,6 +895,7 @@ fn NoWindow() own Window {
         shown = 0
         released = 0
         commands = collections.NewQueue<TaskMessage>()
+        link = NoLink()
     }
 }
 

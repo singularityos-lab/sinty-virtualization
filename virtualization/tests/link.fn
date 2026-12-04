@@ -1,0 +1,152 @@
+package virtualization
+
+import linux
+
+fn testLinkPath() String {
+    "@sinty-virtualization-link-test"
+}
+
+// Reads what the link sent into a block, closing every descriptor that
+// came with it and returning how many there were in `passed`. A read ends
+// where a record that carries a descriptor ends.
+fn testLinkRead(client i32, &passed u64) Block {
+    const read = linux.ReadWithDescriptors(client, 4096) else error {
+        return emptyBlock()
+    }
+    var carried = read
+    passed = 0
+    var open = true
+    while open {
+        match carried.Descriptors.Dequeue() {
+            Some(descriptor): {
+                linux.CloseDescriptor(descriptor)
+                passed += 1
+            }
+            None: {
+                open = false
+            }
+        }
+    }
+    const size = carried.Data.Len() else {
+        return emptyBlock()
+    }
+    const block = NewBlock(size)
+    match carried.Data.CopyToRaw(block.At(0, size), size) {
+        Ok: {}
+        Err(error): {}
+    }
+    block
+}
+
+test "a program that connects is told about every open head" {
+    const made = OpenLink(testLinkPath()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    var size u64 = 0
+    match link.OpenHead(1, "Files", "app.files", 4, 2) {
+        Some(memory): {
+            size = memory.size
+        }
+        None: {}
+    }
+    expect(size == 64)
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    var passed u64 = 0
+    const opened = testLinkRead(client, &passed)
+    expect(passed == 1)
+    expect(opened.size == 32)
+    expect(opened.Peek32(0) == linkOpen())
+    expect(opened.Peek32(4) == 1)
+    expect(opened.Peek32(8) == 4)
+    expect(opened.Peek32(12) == 2)
+    expect(opened.Peek32(16) == 16)
+    FreeBlock(opened)
+    const named = testLinkRead(client, &passed)
+    expect(passed == 0)
+    expect(named.size == 48)
+    expect(named.Peek32(0) == linkTitle())
+    expect(named.Peek32(8) == 15)
+    expect(named.Peek8(32) == 97)
+    FreeBlock(named)
+    linux.CloseDescriptor(client)
+    link.Close()
+}
+
+test "frames name their buffer and rows within the head" {
+    const made = OpenLink(testLinkPath()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    match link.OpenHead(2, "Settings", "app.settings", 4, 2) {
+        Some(memory): {}
+        None: {
+            expect(false)
+        }
+    }
+    var passed u64 = 0
+    const announced = testLinkRead(client, &passed)
+    FreeBlock(announced)
+    const named = testLinkRead(client, &passed)
+    FreeBlock(named)
+    link.ShowHead(2, 3, 0, 9)
+    const frame = testLinkRead(client, &passed)
+    expect(passed == 0)
+    expect(frame.size == 32)
+    expect(frame.Peek32(0) == linkFrame())
+    expect(frame.Peek32(4) == 2)
+    expect(frame.Peek32(8) == 1)
+    expect(frame.Peek32(12) == 0)
+    expect(frame.Peek32(16) == 1)
+    FreeBlock(frame)
+    link.CloseHead(2)
+    expect(!link.HasHead(2))
+    const closed = testLinkRead(client, &passed)
+    expect(closed.Peek32(0) == linkClose())
+    FreeBlock(closed)
+    linux.CloseDescriptor(client)
+    link.Close()
+}
+
+fn testNoOffset() u64 {
+    18446744073709551615
+}
+
+fn testOffset(ram Ram, address u64, length u64) u64 {
+    match ram.FileOffset(address, length) {
+        Some(offset): offset
+        None: testNoOffset()
+    }
+}
+
+test "guest addresses map to their place in the memory file" {
+    const made = NewRam(8192, 4096) else reason {
+        expect(false)
+        return
+    }
+    expect(made.descriptor >= 0)
+    expect(testOffset(made, 4000, 96) == 4000)
+    expect(testOffset(made, 4000, 200) == testNoOffset())
+    expect(testOffset(made, 4294967296 + 16, 64) == 4096 + 16)
+    expect(testOffset(made, 8192, 1) == testNoOffset())
+    made.high.Poke8(16, 7)
+    const again = MapShared(made.descriptor, 8192) else code {
+        expect(false)
+        return
+    }
+    expect(again.Peek8(4096 + 16) == 7)
+    Unmap(again)
+}

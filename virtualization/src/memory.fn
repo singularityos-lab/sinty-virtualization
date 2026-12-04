@@ -3,11 +3,14 @@ package virtualization
 import linux
 
 // Guest RAM: `low` from guest address 0 up to the hole below 4 GiB and
-// `high` from 4 GiB on.
+// `high` from 4 GiB on, both mappings of one memory file, `low` at its
+// start and `high` right after it, so that host programs can be handed
+// the pages of a guest buffer. `descriptor` is -1 for RAM that is no file.
 struct Ram {
     low Block
     high Block
     highStart u64
+    descriptor i32
 
     fn locate(self, address u64, length u64) Block {
         if address < self.low.size && length <= self.low.size - address return self.low
@@ -77,7 +80,21 @@ struct Ram {
             High = pointerAddress(self.high.base)
             HighSize = self.high.size
             HighStart = self.highStart
+            Descriptor = self.descriptor
         }
+    }
+
+    // Returns where `length` bytes from guest address `address` lie in the
+    // memory file, if they lie in RAM backed by one.
+    fn FileOffset(self, address u64, length u64) Option<u64> {
+        if self.descriptor < 0 return .None
+        if address < self.low.size && length <= self.low.size - address return .Some(address)
+        if address < self.highStart return .None
+        const above = address - self.highStart
+        if above < self.high.size && length <= self.high.size - above {
+            return .Some(self.low.size + above)
+        }
+        .None
     }
 
     fn WriteText(self, address u64, value String) void {
@@ -113,17 +130,23 @@ fn NewRam(size u64, holeStart u64) Result<Ram, String> {
     const fourGiB u64 = 4294967296
     const lowSize = size if size <= holeStart else holeStart
     const highSize = size - lowSize
-    const low = MapAnonymous(lowSize) else code {
+    const descriptor = linux.MemoryFile("sinty-virtualization-ram", size) else error {
+        return .Err("guest memory: " + linux.Describe(error))
+    }
+    const low = MapGuestMemory(descriptor, lowSize, 0) else code {
+        linux.CloseDescriptor(descriptor)
         return .Err("mmap guest memory: " + linux.ErrorText(code))
     }
     if highSize == 0 {
         const none = Block { base = addressPointer(0) size = 0 }
-        return .Ok(Ram { low = low high = none highStart = fourGiB })
+        return .Ok(Ram { low = low high = none highStart = fourGiB descriptor = descriptor })
     }
-    const high = MapAnonymous(highSize) else code {
+    const high = MapGuestMemory(descriptor, highSize, lowSize) else code {
+        Unmap(low)
+        linux.CloseDescriptor(descriptor)
         return .Err("mmap guest memory: " + linux.ErrorText(code))
     }
-    .Ok(Ram { low = low high = high highStart = fourGiB })
+    .Ok(Ram { low = low high = high highStart = fourGiB descriptor = descriptor })
 }
 
 // Opens a file to read, returning the descriptor and its size.
@@ -149,6 +172,7 @@ struct RamLayout {
     High u64
     HighSize u64
     HighStart u64
+    Descriptor i32
 }
 
 fn RamAt(layout RamLayout) Ram {
@@ -156,5 +180,6 @@ fn RamAt(layout RamLayout) Ram {
         low = Block { base = pointerAt(layout.Low) size = layout.LowSize }
         high = Block { base = pointerAt(layout.High) size = layout.HighSize }
         highStart = layout.HighStart
+        descriptor = layout.Descriptor
     }
 }

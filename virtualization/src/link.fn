@@ -1,0 +1,423 @@
+package virtualization
+
+import linux
+import std.bytes
+import std.collections
+import std.io
+import std.text
+
+// The kinds of record the machine sends through the link.
+fn linkOpen() u32 {
+    1
+}
+
+fn linkFrame() u32 {
+    2
+}
+
+fn linkClose() u32 {
+    3
+}
+
+fn linkTitle() u32 {
+    4
+}
+
+// The kinds of record the program sends back.
+fn linkPointer() u32 {
+    16
+}
+
+fn linkScroll() u32 {
+    17
+}
+
+fn linkKey() u32 {
+    18
+}
+
+fn linkCloseRequest() u32 {
+    19
+}
+
+// The size of a record: eight little-endian words, the kind, the head
+// and six that depend on the kind.
+fn linkRecord() u64 {
+    32
+}
+
+// The most bytes one read takes from the program.
+fn linkReadSize() u64 {
+    4096
+}
+
+// A head shown through the link: its two frames live one after the other
+// in a memory file the program maps.
+struct LinkHead {
+    used bool
+    descriptor i32
+    memory Block
+    width u32
+    height u32
+    title String
+    appId String
+    x u32
+    y u32
+    buttons u32
+}
+
+fn noLinkHead() LinkHead {
+    LinkHead {
+        used = false
+        descriptor = 0 - 1
+        memory = emptyBlock()
+        width = 0
+        height = 0
+        title = ""
+        appId = ""
+        x = 0
+        y = 0
+        buttons = 0
+    }
+}
+
+// A Unix socket through which one program of the host's session shows the
+// heads of the display in windows of its own and sends back their input.
+//
+// For every head the machine sends OPEN with the width, height and stride
+// and, as the record's descriptor, the memory file of its two frames;
+// TITLE with the length of the text that follows, padded to whole words,
+// the app id and the title split by a line feed; FRAME with the frame now
+// shown and its first and last changed rows; CLOSE when the head goes.
+// The program sends POINTER with a position in the head's pixels and the
+// buttons held, SCROLL with wheel steps, positive downwards, KEY with a
+// Linux key code and 1 for pressed, and CLOSE_REQUEST when its window is
+// closed. A program that connects is told about every open head; a new
+// one replaces it.
+struct Link {
+    path String
+    listening i32
+    client i32
+    heads [8]LinkHead
+    partial Block
+    held u64
+    sent u64
+    commands own collections.Queue<TaskMessage>
+
+    fn Active(self) bool {
+        self.listening >= 0
+    }
+
+    fn HasHead(self, head u32) bool {
+        if head == 0 || head >= displayHeads() return false
+        self.heads[usize.From(head)].used
+    }
+
+    // Makes the two frames of head `head` and tells the program to open
+    // a window for them; returns the memory the guest draws in.
+    fn OpenHead(&self, head u32, title String, appId String, width u32, height u32) Option<Block> {
+        if !self.Active() || head == 0 || head >= displayHeads() return .None
+        if width == 0 || height == 0 return .None
+        const frameSize = u64.From(width) * u64.From(height) * 4
+        const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
+            complain("memfd: " + linux.Describe(error))
+            return .None
+        }
+        const mapped = MapShared(descriptor, frameSize * 2) else code {
+            linux.CloseDescriptor(descriptor)
+            complain("mmap: " + linux.ErrorText(code))
+            return .None
+        }
+        const index = usize.From(head)
+        self.CloseHead(head)
+        self.heads[index] = LinkHead {
+            used = true
+            descriptor = descriptor
+            memory = mapped
+            width = width
+            height = height
+            title = text.Copy(title)
+            appId = text.Copy(appId)
+            x = 0
+            y = 0
+            buttons = 0
+        }
+        self.announce(head)
+        .Some(mapped)
+    }
+
+    // Tells the program that frame `buffer` of head `head` is shown,
+    // rows `first` to `last` changed.
+    fn ShowHead(&self, head u32, buffer u32, first u32, last u32) void {
+        if !self.HasHead(head) return
+        const bottom = self.heads[usize.From(head)].height - 1
+        const end = last if last < bottom else bottom
+        const start = first if first < end else end
+        self.send([linkFrame(), head, buffer % 2, start, end, 0, 0, 0], 0 - 1)
+        self.sent += 1
+    }
+
+    // Returns how many frames were passed to the program and whether one
+    // is connected.
+    fn Sent(self) u64 {
+        self.sent
+    }
+
+    fn Connected(self) bool {
+        self.client >= 0
+    }
+
+    // Lets the program close the window of head `head` and frees its
+    // frames.
+    fn CloseHead(&self, head u32) void {
+        if !self.HasHead(head) return
+        const index = usize.From(head)
+        self.send([linkClose(), head, 0, 0, 0, 0, 0, 0], 0 - 1)
+        Unmap(self.heads[index].memory)
+        linux.CloseDescriptor(self.heads[index].descriptor)
+        self.heads[index] = noLinkHead()
+    }
+
+    // Asks the guest's tasks to end the apps of head `head`.
+    fn AskCloseHead(&self, head u32) void {
+        self.commands.Enqueue(TaskMessage {
+            Kind = taskCloseHead()
+            Task = 0
+            X = signed32Of(head)
+            Y = 0
+            Width = 0
+            Height = 0
+            Flags = 0
+            Text = ""
+        })
+    }
+
+    fn TakeCommand(&self) Option<TaskMessage> {
+        self.commands.Dequeue()
+    }
+
+    // Takes a program that connects and everything the program sent,
+    // passing its input to the guest's devices.
+    fn Poll(&self, &devices Devices) void {
+        if !self.Active() return
+        self.accept()
+        while self.client >= 0 {
+            const data = linux.ReadSome(self.client, linkReadSize()) else error {
+                if !linux.NothingYet(error) {
+                    self.hangUp()
+                }
+                return
+            }
+            const size = data.Len() else {
+                return
+            }
+            if size == 0 {
+                self.hangUp()
+                return
+            }
+            self.take(data, size, &devices)
+        }
+    }
+
+    // Closes the program's connection and the socket, removing its path.
+    fn Close(&self) void {
+        if !self.Active() return
+        var head u32 = 1
+        while head < displayHeads() {
+            self.CloseHead(head)
+            head += 1
+        }
+        self.hangUp()
+        linux.CloseDescriptor(self.listening)
+        self.listening = 0 - 1
+        discard linux.RemovePath(self.path)
+        FreeBlock(self.partial)
+        self.partial = emptyBlock()
+    }
+
+    fn accept(&self) void {
+        const accepted = linux.Accept(self.listening) else error {
+            return
+        }
+        self.hangUp()
+        self.client = accepted.Descriptor
+        match linux.DoNotWait(self.client) {
+            Ok: {}
+            Err(error): {
+                self.hangUp()
+                return
+            }
+        }
+        var head u32 = 1
+        while head < displayHeads() {
+            if self.HasHead(head) {
+                self.announce(head)
+            }
+            head += 1
+        }
+    }
+
+    fn hangUp(&self) void {
+        if self.client < 0 return
+        linux.CloseDescriptor(self.client)
+        self.client = 0 - 1
+        self.held = 0
+    }
+
+    // Sends OPEN with the frames of head `head`, then its TITLE.
+    fn announce(&self, head u32) void {
+        const index = usize.From(head)
+        const width = self.heads[index].width
+        const height = self.heads[index].height
+        const descriptor = self.heads[index].descriptor
+        self.send([linkOpen(), head, width, height, width * 4, 0, 0, 0], descriptor)
+        const named = self.heads[index].appId + "\n" + self.heads[index].title
+        const length = u64.From(len(named))
+        const padded = (length + 3) / 4 * 4
+        const record = NewBlock(linkRecord() + padded)
+        record.Poke32(0, linkTitle())
+        record.Poke32(4, head)
+        record.Poke32(8, narrow32(length))
+        var at u64 = 0
+        while at < length {
+            record.Poke8(linkRecord() + at, textByte(named, at))
+            at += 1
+        }
+        self.write(record, 0 - 1)
+        FreeBlock(record)
+    }
+
+    fn send(&self, words [8]u32, descriptor i32) void {
+        const record = NewBlock(linkRecord())
+        var index usize = 0
+        while index < 8 {
+            record.Poke32(u64.From(index) * 4, words[index])
+            index += 1
+        }
+        self.write(record, descriptor)
+        FreeBlock(record)
+    }
+
+    // Writes a whole record, or drops the program: a record cut short
+    // would leave every later one out of step. A program too slow to
+    // take a frame misses it, as the next one replaces it.
+    fn write(&self, record Block, descriptor i32) void {
+        if self.client < 0 return
+        const data = bytes.CopyFromRaw(record.At(0, record.size), record.size) else error {
+            return
+        }
+        match self.put(data, descriptor) {
+            Ok(written): {
+                if written != record.size {
+                    self.hangUp()
+                }
+            }
+            Err(error): {
+                if linux.NothingYet(error) && record.Peek32(0) == linkFrame() return
+                self.hangUp()
+            }
+        }
+    }
+
+    fn put(self, data bytes.Bytes, descriptor i32) Result<u64, linux.Error> {
+        if descriptor < 0 return linux.WriteSome(self.client, data)
+        linux.WriteWithDescriptor(self.client, data, descriptor)
+    }
+
+    // Adds what the program sent to the bytes of a record still cut short
+    // and runs every whole record.
+    fn take(&self, data bytes.Bytes, size u64, &devices Devices) void {
+        match data.CopyToRaw(self.partial.At(self.held, size), size) {
+            Ok: {}
+            Err(error): {
+                self.hangUp()
+                return
+            }
+        }
+        const total = self.held + size
+        var at u64 = 0
+        while total - at >= linkRecord() {
+            self.run(at, &devices)
+            at += linkRecord()
+        }
+        var kept u64 = 0
+        while at + kept < total {
+            self.partial.Poke8(kept, self.partial.Peek8(at + kept))
+            kept += 1
+        }
+        self.held = kept
+    }
+
+    fn run(&self, at u64, &devices Devices) void {
+        const kind = self.partial.Peek32(at)
+        const head = self.partial.Peek32(at + 4)
+        if !self.HasHead(head) return
+        const index = usize.From(head)
+        if kind == linkPointer() {
+            const x = screenScaled(u64.From(self.partial.Peek32(at + 8)), self.heads[index].width)
+            const y = screenScaled(u64.From(self.partial.Peek32(at + 12)), self.heads[index].height)
+            const buttons = self.partial.Peek32(at + 16)
+            self.heads[index].x = x
+            self.heads[index].y = y
+            self.heads[index].buttons = buttons
+            devices.Pointer(head, x, y, 0, 0, buttons, 0)
+            return
+        }
+        if kind == linkScroll() {
+            const steps = signed32Of(self.partial.Peek32(at + 8))
+            const x = self.heads[index].x
+            const y = self.heads[index].y
+            devices.Pointer(head, x, y, 0, 0, self.heads[index].buttons, steps)
+            return
+        }
+        if kind == linkKey() {
+            devices.Key(self.partial.Peek32(at + 8), self.partial.Peek32(at + 12) == 1)
+            return
+        }
+        if kind == linkCloseRequest() {
+            self.AskCloseHead(head)
+        }
+    }
+}
+
+// A link that shows no head.
+fn NoLink() own Link {
+    own Link {
+        path = ""
+        listening = 0 - 1
+        client = 0 - 1
+        heads = [
+            noLinkHead(),
+            noLinkHead(),
+            noLinkHead(),
+            noLinkHead(),
+            noLinkHead(),
+            noLinkHead(),
+            noLinkHead(),
+            noLinkHead()
+        ]
+        partial = emptyBlock()
+        held = 0
+        sent = 0
+        commands = collections.NewQueue<TaskMessage>()
+    }
+}
+
+// Listens at `path` for the program that shows the heads, replacing a
+// socket left there by a machine that ended.
+fn OpenLink(path String) Result<own Link, String> {
+    discard linux.IgnoreBrokenPipes()
+    discard linux.RemovePath(path)
+    const listening = linux.ListenLocal(path) else error {
+        return .Err(path + ": " + linux.Describe(error))
+    }
+    var opened = NoLink()
+    opened.path = text.Copy(path)
+    opened.listening = listening
+    opened.partial = NewBlock(linkReadSize() + linkRecord())
+    .Ok(opened)
+}
+
+fn complain(message String) void {
+    discard io.WriteStderrText("sinty-virtualization: " + message + "\n")
+}
