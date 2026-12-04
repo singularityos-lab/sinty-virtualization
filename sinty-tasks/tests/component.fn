@@ -1,0 +1,51 @@
+package sinty.tasks
+
+import binder
+
+test "the component of a task info is the first pair of Java names in it" {
+    var parcel = binder.NewParcel()
+    parcel.Int32(1)
+    parcel.Int32(0)
+    parcel.Int32(8)
+    parcel.String16("android.intent.action.MAIN")
+    parcel.Int32(0)
+    parcel.String16("org.lineageos.setupwizard")
+    parcel.String16(".SetupWizardActivity")
+    parcel.String16("org.lineageos.setupwizard")
+    var reader = binder.ReaderOf(parcel)
+    discard reader.Int32()
+    expect(FindComponent(&reader) == "org.lineageos.setupwizard/.SetupWizardActivity")
+    expect(reader.Int32() == 0)
+}
+
+test "a task info without a component gives none and leaves the reader in place" {
+    var parcel = binder.NewParcel()
+    parcel.Int32(7)
+    parcel.String16("no dots here")
+    parcel.String16("Settings")
+    parcel.NullString16()
+    var reader = binder.ReaderOf(parcel)
+    expect(FindComponent(&reader) == "")
+    expect(reader.Int32() == 7)
+}
+
+test "a message keeps its text through the channel" {
+    const message = Message {
+        Kind = 4
+        Task = 0
+        X = 0
+        Y = 0
+        Width = 0
+        Height = 0
+        Flags = 0
+        Text = "com.android.settings"
+    }
+    match encode(message) {
+        Some(data): {
+            const back = decode(data)
+            expect(back.Kind == 4)
+            expect(back.Text == "com.android.settings")
+        }
+        None: expect(false)
+    }
+}

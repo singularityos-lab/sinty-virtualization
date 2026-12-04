@@ -113,7 +113,17 @@ struct Listener implements binder.Service {
             return true
         }
         if call.Code == taskMovedToFront() {
-            self.tell(front(), runningTask(&data), 0, "")
+            const id = runningTask(&data)
+            const component = FindComponent(&data)
+            if component != "" && component == homeComponent(&process, &self) {
+                Log("task " + format.I32(id) + " is the home screen")
+                return true
+            }
+            if text.StartsWith(component, systemInterface()) {
+                Log("task " + format.I32(id) + " belongs to the system interface")
+                return true
+            }
+            self.tell(front(), id, 0, component)
             return true
         }
         if call.Code == taskMovedToBack() {
@@ -276,6 +286,10 @@ fn obey(&process binder.Process, &listener Listener, manager u32, command Messag
         }
         return
     }
+    if command.Kind == launchApp() {
+        discard launch(&process, &listener, command.Text)
+        return
+    }
     if command.Kind == raiseTask() {
         const what = "setFocusedTask"
         if invoke(&process, &listener, manager, setFocusedTaskCall(), parcel, what) {
@@ -356,6 +370,7 @@ fn main(args [String]) i32 {
         return 2
     }
     Log("listening")
+    provision(&process, &listener)
     makeFreeform(&process, &listener)
     serve(&process, &listener, manager)
 }

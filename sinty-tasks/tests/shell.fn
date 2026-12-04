@@ -1,0 +1,15 @@
+package sinty.tasks
+
+test "the last line of a command's output skips the newlines that end it" {
+    const output = "priority=0 preferredOrder=0\ncom.android.launcher3/.Launcher\n\n"
+    expect(lastLine(output) == "com.android.launcher3/.Launcher")
+    expect(lastLine("") == "")
+    expect(lastLine("one") == "one")
+}
+
+test "a component shortened with a dot is written with its class in full" {
+    const short = fullComponent("com.android.launcher3/.uioverrides.QuickstepLauncher")
+    expect(short == "com.android.launcher3/com.android.launcher3.uioverrides.QuickstepLauncher")
+    expect(fullComponent("org.example/org.other.Main") == "org.example/org.other.Main")
+    expect(fullComponent("nothing") == "nothing")
+}

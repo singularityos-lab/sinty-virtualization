@@ -20,24 +20,24 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/adapt.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-extract() {
-    layout=$(sfdisk -d "$disk" | grep "name=\"$1\"")
-    echo "$layout" | sed 's/.*start= *\([0-9]*\).*/\1/' > "$work/$1.start"
-    size=$(echo "$layout" | sed 's/.*size= *\([0-9]*\).*/\1/')
-    dd if="$disk" of="$work/$1.img" bs=512 skip="$(cat "$work/$1.start")" count="$size" status=none
+partition() {
+    start=$(sfdisk -d "$disk" | grep "name=\"$1\"" | sed 's/.*start= *\([0-9]*\).*/\1/')
+    echo "$disk?offset=$((start * 512))"
 }
 
-store() {
-    e2fsck -fn "$work/$1.img" >/dev/null 2>&1
-    dd if="$work/$1.img" of="$disk" bs=512 seek="$(cat "$work/$1.start")" conv=notrunc status=none
+check() {
+    e2fsck -fn "$(partition "$1")" >/dev/null 2>&1 || {
+        echo "adapt.sh: the $1 file system is damaged" >&2
+        exit 1
+    }
 }
 
 dump() {
-    debugfs -R "dump $2 $3" "$work/$1.img" 2>/dev/null
+    debugfs -R "dump $2 $3" "$(partition "$1")" 2>/dev/null
 }
 
 replace() {
-    debugfs -w -f - "$work/$1.img" >/dev/null 2>&1 <<EOF
+    debugfs -w -f - "$(partition "$1")" >/dev/null 2>&1 <<EOF
 cd $2
 rm $3
 write $4 $3
@@ -48,11 +48,25 @@ ea_set $3 security.selinux $5\\000
 EOF
 }
 
+discard() {
+    debugfs -R "ls -p $2" "$(partition "$1")" 2>/dev/null | awk -F/ 'NF > 6 { print $3, $6 }' | while read -r mode name; do
+        case $name in
+            .|..|"") ;;
+            *)
+                case $mode in
+                    04*) discard "$1" "$2/$name" ;;
+                    *) debugfs -w -R "rm $2/$name" "$(partition "$1")" >/dev/null 2>&1 ;;
+                esac
+                ;;
+        esac
+    done
+    debugfs -w -R "rmdir $2" "$(partition "$1")" >/dev/null 2>&1
+}
+
 append() {
     grep -qxF "$2" "$1" || printf '%s\n' "$2" >> "$1"
 }
 
-extract vendor
 dump vendor /etc/selinux/vendor_file_contexts "$work/contexts"
 append "$work/contexts" "/dev/block/nvme0n1p[1-7]	u:object_r:system_block_device:s0"
 append "$work/contexts" "/dev/block/nvme0n2p1	u:object_r:metadata_block_device:s0"
@@ -100,18 +114,18 @@ EOF
 </manifest>
 EOF
     replace vendor /etc/vintf/manifest hwc3-sinty.xml "$work/composer.xml" u:object_r:vendor_configs_file:s0 0100644
-    debugfs -w -R "rm /apex/com.android.hardware.graphics.composer.drm_hwcomposer_upstream.apex" "$work/vendor.img" >/dev/null 2>&1
+    debugfs -w -R "rm /apex/com.android.hardware.graphics.composer.drm_hwcomposer_upstream.apex" "$(partition vendor)" >/dev/null 2>&1
 fi
 
 dump vendor /etc/selinux/plat_sepolicy_vers.txt "$work/version"
-store vendor
+check vendor
 
 if [ -n "$tasks" ]; then
-    extract system_ext
     dump system_ext /etc/selinux/system_ext_sepolicy.cil "$work/policy.cil"
     dump system_ext /etc/selinux/system_ext_file_contexts "$work/ext_contexts"
     dump system_ext "/etc/selinux/mapping/$(cat "$work/version").cil" "$work/mapping.cil"
-    grep -q '(type sinty_tasks)' "$work/policy.cil" || cat "$here/tasks/sinty-tasks.cil" >> "$work/policy.cil"
+    grep -v 'sinty_tasks' "$work/policy.cil" > "$work/policy.base"
+    cat "$work/policy.base" "$here/tasks/sinty-tasks.cil" > "$work/policy.cil"
     while read -r line; do
         append "$work/ext_contexts" "$line"
     done < "$here/tasks/file_contexts"
@@ -121,5 +135,6 @@ if [ -n "$tasks" ]; then
     replace system_ext /etc/selinux system_ext_sepolicy.cil "$work/policy.cil" u:object_r:system_file:s0 0100644
     replace system_ext /etc/selinux system_ext_file_contexts "$work/ext_contexts" u:object_r:file_contexts_file:s0 0100644
     replace system_ext /etc/selinux system_ext_sepolicy_and_mapping.sha256 "$work/hash" u:object_r:system_file:s0 0100644
-    store system_ext
+    discard system_ext /priv-app/LineageSetupWizard
+    check system_ext
 fi

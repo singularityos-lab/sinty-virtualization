@@ -1,0 +1,166 @@
+package sinty.tasks
+
+import binder
+import linux
+import std.text
+
+// The package of the guest's own interface: its status bar, its taskbar
+// and the backdrop of its desktop, never an app.
+fn systemInterface() String {
+    "com.android.systemui/"
+}
+
+fn outputLimit() u64 {
+    65536
+}
+
+// Runs `words` in the service called `name`, as `cmd` does, and returns
+// what the command wrote.
+fn command(
+    &process binder.Process,
+    &listener Listener,
+    name String,
+    words [String]
+) Option<String> {
+    const handle = find(&process, &listener, name) else error {
+        Log(error)
+        return .None
+    }
+    const output = run(&process, &listener, handle, words)
+    discard process.Forget(handle)
+    output
+}
+
+fn run(&process binder.Process, &listener Listener, handle u32, words [String]) Option<String> {
+    const sink = linux.OpenFile("/dev/null", linux.ReadWriteFlag(), 0) else error {
+        Log("cannot open /dev/null: " + linux.Describe(error))
+        return .None
+    }
+    const ends = linux.Pipe() else error {
+        linux.CloseDescriptor(sink)
+        Log("cannot make a pipe: " + linux.Describe(error))
+        return .None
+    }
+    const parcel = binder.ShellCommandParcel(sink, ends.Writer, ends.Writer, words)
+    const done = invoke(&process, &listener, handle, binder.ShellCommandCall(), parcel, words[0])
+    linux.CloseDescriptor(ends.Writer)
+    linux.CloseDescriptor(sink)
+    const output = drain(ends.Reader)
+    linux.CloseDescriptor(ends.Reader)
+    if !done return .None
+    .Some(output)
+}
+
+fn drain(descriptor i32) String {
+    var output = ""
+    while text.ByteLen(output) < outputLimit() {
+        const chunk = linux.ReadSome(descriptor, outputLimit()) else error {
+            return output
+        }
+        const size = chunk.Len() else error {
+            return output
+        }
+        if size == 0 return output
+        match chunk.Text() {
+            Ok(part): {
+                output = output + part
+            }
+            Err(error): {
+                return output
+            }
+        }
+    }
+    output
+}
+
+// Returns the last line of `output` that is not empty.
+fn lastLine(output String) String {
+    var end = text.ByteLen(output)
+    while end > 0 && byteOf(output, end - 1) == 10 {
+        end -= 1
+    }
+    var start = end
+    while start > 0 && byteOf(output, start - 1) != 10 {
+        start -= 1
+    }
+    match text.Slice(output, start, end) {
+        Ok(line): line
+        Err(error): ""
+    }
+}
+
+fn byteOf(value String, index u64) u64 {
+    match text.ByteAt(value, index) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+// Writes a component the way tasks report it: package/class, with the
+// class in full when `component` shortens it to start with a dot.
+fn fullComponent(component String) String {
+    match text.Find(component, "/") {
+        Some(slash): {
+            const owner = text.Slice(component, 0, slash) else {
+                return text.Copy(component)
+            }
+            const name = text.Slice(component, slash + 1, text.ByteLen(component)) else {
+                return text.Copy(component)
+            }
+            if text.StartsWith(name, ".") return owner + "/" + owner + name
+            text.Copy(component)
+        }
+        None: text.Copy(component)
+    }
+}
+
+// Returns the component of the activity `words` resolve to, in full.
+fn resolve(&process binder.Process, &listener Listener, words [String]) String {
+    match command(&process, &listener, "package", words) {
+        Some(output): {
+            const line = lastLine(output)
+            if !text.Contains(line, "/") return ""
+            fullComponent(line)
+        }
+        None: ""
+    }
+}
+
+// Returns the activity the guest shows as its home screen.
+fn homeComponent(&process binder.Process, &listener Listener) String {
+    const words = [
+        "resolve-activity",
+        "--brief",
+        "-a",
+        "android.intent.action.MAIN",
+        "-c",
+        "android.intent.category.HOME"
+    ]
+    resolve(&process, &listener, words)
+}
+
+// Starts the app `owner` in a window of its own.
+fn launch(&process binder.Process, &listener Listener, owner String) bool {
+    const words = [
+        "resolve-activity",
+        "--brief",
+        "-a",
+        "android.intent.action.MAIN",
+        "-c",
+        "android.intent.category.LAUNCHER",
+        text.Copy(owner)
+    ]
+    const component = resolve(&process, &listener, words)
+    if component == "" {
+        Log(owner + " has nothing to launch")
+        return false
+    }
+    const start = ["start-activity", "--windowingMode", "5", "-n", text.Copy(component)]
+    match command(&process, &listener, "activity", start) {
+        Some(output): {
+            Log("launched " + component)
+            true
+        }
+        None: false
+    }
+}

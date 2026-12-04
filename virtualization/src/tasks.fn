@@ -31,17 +31,23 @@ fn taskFront() u32 {
     3
 }
 
+fn taskLaunch() u32 {
+    4
+}
+
 // One message of the task channel of the Sinty display, between the
 // guest's task bridge and the windows that show its tasks.
 //
 // From the guest: 1 a task opened (Text holds package/activity), 2 a
 // task closed, 3 a task gained (Flags 1) or lost (Flags 0) the focus, 4 a
-// task came to the front, 5 a task went to the back, 6 a task has the
+// task came to the front (Text holds package/activity), 5 a task went to
+// the back, 6 a task has the
 // bounds X, Y, Width, Height on the guest screen, 7 a task has the title
 // Text.
 //
 // From the host: 1 place a task at X, Y, Width, Height, 2 close it, 3
-// bring it to the front and focus it, 4 send it to the back.
+// bring it to the front and focus it, 4 start the app whose package is
+// Text in a window of its own.
 struct TaskMessage {
     Kind u32
     Task u32

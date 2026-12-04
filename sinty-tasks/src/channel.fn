@@ -58,6 +58,10 @@ fn raiseTask() u32 {
     3
 }
 
+fn launchApp() u32 {
+    4
+}
+
 // One message of the task channel.
 struct Message {
     Kind u32
@@ -165,7 +169,33 @@ fn decode(data bytes.Bytes) Message {
         Width = signedAt(data, 16)
         Height = signedAt(data, 20)
         Flags = wordAt(data, 24)
-        Text = ""
+        Text = textAt(data, 32, u64.From(wordAt(data, 28)))
+    }
+}
+
+// Reads the text of a message: `length` bytes at `at`, at most taskText().
+fn textAt(data bytes.Bytes, at u64, length u64) String {
+    var size = length
+    if size > taskText() {
+        size = taskText()
+    }
+    const made = bytes.NewBuilder(size + 1) else {
+        return ""
+    }
+    var builder = made
+    var index u64 = 0
+    while index < size {
+        builder.WriteByte(byteAt(data, at + index)) else {
+            return ""
+        }
+        index += 1
+    }
+    const finished = builder.Finish() else {
+        return ""
+    }
+    match finished.Text() {
+        Ok(found): found
+        Err(error): ""
     }
 }
 

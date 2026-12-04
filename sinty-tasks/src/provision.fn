@@ -1,0 +1,56 @@
+package sinty.tasks
+
+import binder
+import linux
+
+fn serviceTries() u32 {
+    600
+}
+
+// Waits for the guest to publish the service called `name`, as the
+// system server publishes its services one after the other while it
+// starts.
+fn awaitService(&process binder.Process, &listener Listener, name String) Option<u32> {
+    var tries u32 = 0
+    while tries < serviceTries() {
+        match find(&process, &listener, name) {
+            Ok(handle): {
+                return .Some(handle)
+            }
+            Err(error): {}
+        }
+        linux.Pause(500)
+        tries += 1
+    }
+    Log("the " + name + " service never came")
+    .None
+}
+
+// Runs `words` in the service called `name` once the guest has it.
+fn whenReady(&process binder.Process, &listener Listener, name String, words [String]) bool {
+    match awaitService(&process, &listener, name) {
+        Some(handle): {
+            const output = run(&process, &listener, handle, words)
+            discard process.Forget(handle)
+            match output {
+                Some(text): true
+                None: false
+            }
+        }
+        None: false
+    }
+}
+
+// Marks the guest as set up and turns its own lock screen off: it has no
+// first-run setup and no lock of its own, the host does both.
+fn provision(&process binder.Process, &listener Listener) void {
+    const global = ["put", "global", "device_provisioned", "1"]
+    const secure = ["put", "secure", "user_setup_complete", "1"]
+    const provisioned = whenReady(&process, &listener, "settings", global)
+    const completed = whenReady(&process, &listener, "settings", secure)
+    const unlocked = whenReady(&process, &listener, "lock_settings", ["set-disabled", "true"])
+    const dismissed = whenReady(&process, &listener, "window", ["dismiss-keyguard"])
+    if provisioned && completed && unlocked && dismissed {
+        Log("the guest is set up")
+    }
+}
