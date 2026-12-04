@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // Input from the host for the Sinty input device: a contact on the
 // screen, with `X` and `Y` from 0 to 65535, or a key by its Linux code.

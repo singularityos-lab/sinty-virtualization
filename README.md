@@ -56,7 +56,11 @@ On arm64 only:
 
 ## Components
 
-- `sinty-virtualization/`: the monitor
+- `virtualization/`: the monitor as a library. `Run` takes a `Config` (kernel,
+  initial ramdisk, command line and files, memory, vCPUs, screen, disks,
+  devices) and runs the machine until the guest powers off
+- `sinty-virtualization/`: the command line tool, which turns its options into
+  a `Config`
 - `sinty-virtualization-probe/`: a Wayland client that takes screenshots and
   moves the pointer through wlroots protocols, for testing the window on a
   running compositor

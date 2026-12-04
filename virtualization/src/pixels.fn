@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // The byte order of the guest framebuffer. Xrgb keeps blue in the low byte;
 // Xbgr keeps red there, which is what Android draws.
@@ -7,7 +7,8 @@ enum PixelOrder {
     Xbgr
 }
 
-fn parsePixelOrder(value String) Option<PixelOrder> {
+// Reads a pixel order written as xrgb or xbgr.
+fn ParsePixelOrder(value String) Option<PixelOrder> {
     if value == "xrgb" return .Some(.Xrgb)
     if value == "xbgr" return .Some(.Xbgr)
     .None

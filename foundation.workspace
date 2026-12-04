@@ -1,3 +1,4 @@
 format foundation.workspace/v1
+member virtualization virtualization library
 member sinty-virtualization sinty-virtualization
 member sinty-virtualization-probe sinty-virtualization-probe

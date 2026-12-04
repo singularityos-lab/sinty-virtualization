@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // The legacy port space of a PC and the devices on it.
 struct Devices {

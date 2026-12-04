@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 fn fdtCapacity() u64 {
     65536

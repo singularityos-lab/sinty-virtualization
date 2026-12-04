@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // A host file the guest sees as an NVMe namespace of 512-byte blocks.
 struct Namespace {

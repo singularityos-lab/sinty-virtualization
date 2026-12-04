@@ -3,5 +3,4 @@ name sinty.virtualization
 version 0.1.0
 language 1
 source src
-dependency linux ^0.1.45 registry foundation
-dependency wayland ^0.1.2 registry foundation
+dependency virtualization 0.1.0 path ../virtualization

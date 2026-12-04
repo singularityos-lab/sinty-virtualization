@@ -1,7 +1,6 @@
-package sinty.virtualization
+package virtualization
 
 import linux
-import std.collections
 import std.text
 import wayland
 

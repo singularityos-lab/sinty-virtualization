@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // A 16550A UART. What the guest sends is collected for the host's
 // standard output; what the host types is queued for the guest.

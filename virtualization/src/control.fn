@@ -1,7 +1,8 @@
-package sinty.virtualization
+package virtualization
 
 import linux
 import std.io
+import std.parse
 import std.text
 
 // A directory through which other programs drive the machine. A file
@@ -35,7 +36,8 @@ struct Control {
             Ok(found): {
                 discard linux.RemovePath(request)
                 const path = self.directory + "/latest.png"
-                match WritePng(path, framebuffer, self.width, self.height, self.width * 4, self.order) {
+                const stride = self.width * 4
+                match WritePng(path, framebuffer, self.width, self.height, stride, self.order) {
                     Ok: {}
                     Err(reason): {
                         discard io.WriteStderrText("sinty-virtualization: " + reason + "\n")
@@ -90,8 +92,8 @@ struct Control {
         }
         self.at = end + 1
         const first = fieldOf(line, 0)
-        const x = parseNumber(fieldOf(line, 1))
-        const y = parseNumber(fieldOf(line, 2))
+        const x = numberOf(fieldOf(line, 1))
+        const y = numberOf(fieldOf(line, 2))
         if first == "key" {
             devices.Key(narrow32(x), true)
             devices.Key(narrow32(x), false)
@@ -135,4 +137,11 @@ fn fieldOf(line String, index u64) String {
         at = end
     }
     ""
+}
+
+fn numberOf(value String) u64 {
+    const found = parse.U64(value) else {
+        return 0
+    }
+    found
 }

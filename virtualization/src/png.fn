@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 import linux
 
@@ -41,7 +41,14 @@ fn bigEndian32(out Block, at u64, value u32) void {
 }
 
 // Writes an XRGB8888 picture as an uncompressed PNG file.
-fn WritePng(path String, pixels Block, width u32, height u32, stride u32, order PixelOrder) Result<void, String> {
+fn WritePng(
+    path String,
+    pixels Block,
+    width u32,
+    height u32,
+    stride u32,
+    order PixelOrder
+) Result<void, String> {
     const rowBytes = u64.From(width) * 3 + 1
     const raw = rowBytes * u64.From(height)
     const blocks = (raw + 65534) / 65535
@@ -82,7 +89,15 @@ fn rowByte(pixels Block, row u64, column u64, stride u32, order PixelOrder) u8 {
     narrow8(u64.From(pixel >> blueShift(order)))
 }
 
-fn storedRows(out Block, start u64, pixels Block, width u32, height u32, stride u32, order PixelOrder) u64 {
+fn storedRows(
+    out Block,
+    start u64,
+    pixels Block,
+    width u32,
+    height u32,
+    stride u32,
+    order PixelOrder
+) u64 {
     const rowBytes = u64.From(width) * 3 + 1
     var at = start
     out.Poke8(at, 120)

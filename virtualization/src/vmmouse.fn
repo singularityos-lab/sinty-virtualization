@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // The absolute pointer of the VMware backdoor, which the guest's
 // `vmmouse` driver reads after every PS/2 mouse packet. Positions run

@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // A scan code of set 1; `Extended` codes follow the 0xE0 prefix.
 struct ScanCode {

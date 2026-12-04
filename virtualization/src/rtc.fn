@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // The CMOS real-time clock, reading the host's clock in UTC, with BCD
 // values and a 24-hour day.

@@ -1,4 +1,4 @@
-package sinty.virtualization
+package virtualization
 
 // An i8042 keyboard controller with a PS/2 keyboard and an IntelliMouse
 // behind it. The keyboard speaks scan code set 1, what the controller

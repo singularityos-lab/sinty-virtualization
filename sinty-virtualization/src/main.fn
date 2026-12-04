@@ -1,22 +1,19 @@
 package sinty.virtualization
 
-import foundation.worker
-import linux
-import std.bytes
 import std.collections
-import std.format
 import std.io
 import std.text
+import virtualization
 
 struct options {
-    boot LinuxBoot
+    boot virtualization.LinuxBoot
     memory u64
     processors u32
     window bool
     sintyInput bool
     width u32
     height u32
-    order PixelOrder
+    order virtualization.PixelOrder
     control String
     disk String
     data String
@@ -46,11 +43,11 @@ fn parseNumber(value String) u64 {
 
 fn parseOptions(args [String]) own options {
     var parsed = own options {
-        boot = LinuxBoot {
+        boot = virtualization.LinuxBoot {
             Kernel = ""
             Initrd = ""
             CommandLine = "console=ttyS0"
-            Files = collections.NewQueue<GuestFile>()
+            Files = collections.NewQueue<virtualization.GuestFile>()
         }
         memory = 4096
         processors = 0
@@ -131,7 +128,7 @@ fn applyOption(&parsed options, name String, value String) String {
     }
     if name == "--size" return applySize(&parsed, value)
     if name == "--pixel-order" {
-        match parsePixelOrder(value) {
+        match virtualization.ParsePixelOrder(value) {
             Some(order): {
                 parsed.order = order
             }
@@ -182,7 +179,7 @@ fn applyFile(&parsed options, value String) String {
     const host = text.Slice(value, at + 1, u64.From(len(value))) else {
         return "bad file " + value
     }
-    parsed.boot.Files.Enqueue(GuestFile { Path = guest Host = host })
+    parsed.boot.Files.Enqueue(virtualization.GuestFile { Path = guest Host = host })
     ""
 }
 
@@ -204,535 +201,49 @@ fn main(args [String]) i32 {
         discard io.WriteStderrText(usage())
         return fail(parsed.failure)
     }
-    const opened = OpenMachine() else reason {
-        return fail(reason)
-    }
-    const machine = opened
-    if machine.arm {
-        parsed.sintyInput = true
-    }
-    archPrepare(machine) else reason {
-        return fail(reason)
-    }
-    const ram = addRam(machine, parsed.memory) else reason {
-        return fail(reason)
-    }
-    var screen Option<FramebufferMode> = .None
-    var framebuffer = emptyBlock()
-    if parsed.window || parsed.control != "" {
-        const mapped = addFramebuffer(machine, parsed.width, parsed.height) else reason {
-            return fail(reason)
-        }
-        framebuffer = mapped
-        screen = .Some(FramebufferMode {
-            Address = archFramebufferAddress()
-            Width = parsed.width
-            Height = parsed.height
-            Stride = parsed.width * 4
-            Order = parsed.order
-        })
-    }
-    const processors = processorCount(parsed.processors)
-    const entry = archLoadLinux(machine, ram, &parsed.boot, screen, processors) else reason {
-        return fail(reason)
-    }
-    var window = NoWindow()
-    if parsed.window {
-        const made = OpenWindow("Sinty Virtualization", parsed.width, parsed.height, parsed.order) else reason {
-            return fail(reason)
-        }
-        window = made
-    }
-    const control = Control {
-        directory = text.Copy(parsed.control)
-        width = parsed.width
-        height = parsed.height
-        order = parsed.order
-        checked = 0
-        script = ""
-        at = 0
-    }
-    const Channel {
-        sender as exitSender
-        receiver as exitReceiver
-    } = channel<Exit>(64)
-    const Channel {
-        sender as wakeSender
-        receiver as wakeReceiver
-    } = channel<void>(1)
-    const Channel {
-        sender as resumeSender
-        receiver as resumeReceiver
-    } = channel<bool>(1)
-    const first = openNamespace(parsed.disk, false) else reason {
-        return fail(reason)
-    }
-    const second = openNamespace(parsed.data, true) else reason {
-        return fail(reason)
-    }
-    const Channel {
-        sender as busSender
-        receiver as busReceiver
-    } = channel<Exit>(64)
-    const Channel {
-        sender as inputSender
-        receiver as inputReceiver
-    } = channel<InputReport>(256)
-    const Channel {
-        sender as tickSender
-        receiver as tickReceiver
-    } = channel<void>(1)
-    const Channel {
-        sender as playedSender
-        receiver as playedReceiver
-    } = channel<own bytes.Bytes>(64)
-    var recording = ""
-    if parsed.control != "" {
-        recording = parsed.control + "/playback.raw"
-    }
-    const pool = worker.NewPool(u64.From(processors) + 4)
-    pool.Start(spawn tickAudio($tickSender))
-    pool.Start(spawn playAudio($recording, $playedReceiver))
-    pool.Start(spawn runPci(
-            machine,
-            ram.Layout(),
-            first,
-            second,
-            parsed.sintyInput,
-            $busReceiver,
-            $inputReceiver,
-            $tickReceiver,
-            $playedSender
-        ))
-    var vcpus = collections.NewQueue<Vcpu>()
-    var index u32 = 0
-    while index < processors {
-        const vcpu = prepareVcpu(machine, index, ram, entry) else reason {
-            return fail(reason)
-        }
-        vcpus.Enqueue($vcpu)
-        index += 1
-    }
-    archFinish(machine) else reason {
-        return fail(reason)
-    }
-    while vcpus.Len() > 0 {
-        match vcpus.Dequeue() {
-            Some(vcpu): pool.Start(spawn runVcpu(vcpu, exitSender.clone(), busSender.clone()))
-            None: {}
-        }
-    }
-    pool.Start(spawn watch(window.Descriptor(), $wakeSender, $resumeReceiver))
-    say("started " + format.U32(processors) + " vCPUs")
-    const driving = spawn drive(
-        machine,
-        $window,
-        framebuffer,
-        $control,
-        NewDevices(parsed.sintyInput),
-        $inputSender,
-        $exitReceiver,
-        $wakeReceiver,
-        $resumeSender
-    )
-    const code = $driving.wait()
-    leave(code)
+    const options {
+        boot as boot
+        memory as memory
+        processors as processors
+        window as window
+        sintyInput as input
+        width as width
+        height as height
+        order as order
+        control as control
+        disk as disk
+        data as data
+        failure as failure
+    } = parsed
+    discard failure
+    virtualization.Run(own virtualization.Config {
+        Boot = boot
+        Memory = memory
+        Processors = processors
+        Window = window
+        Input = input
+        Width = width
+        Height = height
+        Order = order
+        Control = control
+        Disk = disk
+        Data = data
+    })
 }
 
-fn addRam(machine Machine, mebibytes u64) Result<Ram, String> {
-    const ram = NewRam(mebibytes * 1048576, archHoleStart()) else reason {
-        return .Err(reason)
+fn narrow32(value u64) u32 {
+    const small = u32.From(value) else {
+        return 4294967295
     }
-    machine.AddMemory(0, 0, ram.low, 0) else reason {
-        return .Err(reason)
-    }
-    if ram.high.size > 0 {
-        machine.AddMemory(1, ram.highStart, ram.high, 0) else reason {
-            return .Err(reason)
-        }
-    }
-    .Ok(ram)
+    small
 }
 
-fn addFramebuffer(machine Machine, width u32, height u32) Result<Block, String> {
-    const size = alignUp(u64.From(width) * 4 * u64.From(height), 2097152)
-    const mapped = MapAnonymous(size) else code {
-        return .Err("framebuffer: " + format.I32(code))
+fn textByte(value String, at u64) u8 {
+    const found = text.ByteAt(value, at) else {
+        return 0
     }
-    machine.AddMemory(2, archFramebufferAddress(), mapped, 1) else reason {
-        return .Err(reason)
+    match u8.From(found) {
+        Ok(byte): byte
+        Err(error): 0
     }
-    .Ok(mapped)
-}
-
-fn processorCount(asked u32) u32 {
-    if asked > 64 return 64
-    if asked > 0 return asked
-    const host = HostProcessors()
-    if host > 64 return 64
-    host
-}
-
-fn prepareVcpu(machine Machine, index u32, ram Ram, entry u64) Result<Vcpu, String> {
-    const vcpu = CreateVcpu(machine, index) else reason {
-        return .Err(reason)
-    }
-    archPrepareVcpu(machine, vcpu) else reason {
-        return .Err(reason)
-    }
-    if index == 0 {
-        archStart(machine, vcpu, ram, entry) else reason {
-            return .Err(reason)
-        }
-    }
-    .Ok(vcpu)
-}
-
-// Ends the process without joining the vCPU threads, which may be
-// waiting inside the kernel for the guest.
-fn leave(code i32) i32 {
-    // SAFETY: exit_group takes an integer and does not return.
-    unsafe {
-        discard syscall("exit_group", code)
-    }
-    code
-}
-
-// Waits on the compositor connection and standard input from a thread of
-// its own, waking the machine task when either has something to read.
-task watch(descriptor i32, $wakes Sender<void>, $resumes Receiver<bool>) void {
-    const slots = NewBlock(16)
-    var input = true
-    while true {
-        slots.Poke32(0, descriptorWord(descriptor))
-        slots.Poke16(4, 1)
-        slots.Poke16(6, 0)
-        slots.Poke32(8, descriptorWord(0 if input else -1))
-        slots.Poke16(12, 1)
-        slots.Poke16(14, 0)
-        var ready isize = 0
-        // SAFETY: the block holds two struct pollfd.
-        unsafe {
-            ready = syscall("ppoll", slots.base, 2, 0, 0, 8)
-        }
-        if ready < 0 && ready != -4 {
-            FreeBlock(slots)
-            return
-        }
-        if ready <= 0 {
-            continue
-        }
-        const woken = wakes.send()
-        match woken {
-            Ok: {}
-            Err(error): {
-                discard error
-                FreeBlock(slots)
-                return
-            }
-        }
-        const resumed = resumes.receive()
-        match resumed {
-            Ok(open): {
-                input = open
-            }
-            Err(error): {
-                discard error
-                FreeBlock(slots)
-                return
-            }
-        }
-    }
-}
-
-fn descriptorWord(descriptor i32) u32 {
-    match u32.From(descriptor) {
-        Ok(found): found
-        Err(error): 4294967295
-    }
-}
-
-struct frameDamage {
-    first u32
-    last u32
-    any bool
-}
-
-// Reads which framebuffer pages the guest wrote since the last look and
-// turns them into the rows that changed.
-fn damagedRows(machine Machine, bitmap Block, stride u32, height u32) frameDamage {
-    var damage = frameDamage { first = 0 last = 0 any = false }
-    if !machine.DirtyPages(2, bitmap) return damage
-    var word u64 = 0
-    while word < bitmap.size / 8 {
-        const bits = bitmap.Peek64(word * 8)
-        var bit u64 = 0
-        while bits != 0 && bit < 64 {
-            if (bits / pow2(bit)) % 2 == 1 {
-                damage = withPage(damage, word * 64 + bit, u64.From(stride), height)
-            }
-            bit += 1
-        }
-        word += 1
-    }
-    damage
-}
-
-fn withPage(damage frameDamage, page u64, rowBytes u64, height u32) frameDamage {
-    const first = narrow32(page * 4096 / rowBytes)
-    if first >= height return damage
-    var last = narrow32(((page + 1) * 4096 - 1) / rowBytes)
-    if last >= height {
-        last = height - 1
-    }
-    if !damage.any return frameDamage { first = first last = last any = true }
-    frameDamage {
-        first = first if first < damage.first else damage.first
-        last = last if last > damage.last else damage.last
-        any = true
-    }
-}
-
-fn pow2(exponent u64) u64 {
-    var value u64 = 1
-    var at u64 = 0
-    while at < exponent {
-        value = value * 2
-        at += 1
-    }
-    value
-}
-
-// Owns the devices, the window and the control directory, answering the
-// vCPUs' port accesses and presenting the screen as the guest changes it.
-task drive(
-    machine Machine,
-    $window own Window,
-    framebuffer Block,
-    $control Control,
-    $prepared Devices,
-    $inputs Sender<InputReport>,
-    $exits Receiver<Exit>,
-    $wakes Receiver<void>,
-    $resumes Sender<bool>
-) i32 {
-    var shown = window
-    var driver = control
-    var devices = prepared
-    var stdinOpen = true
-    var lastReport u64 = 0
-    var bitmap = emptyBlock()
-    if framebuffer.size > 0 {
-        bitmap = NewBlock((framebuffer.size / 4096 + 63) / 64 * 8)
-    }
-    const scratch = NewBlock(4096)
-    while true {
-        select {
-            const exit = exits.receive(): {
-                const Exit {
-                    Stopped
-                    Reason
-                    Write
-                    Port
-                    Size
-                    Value
-                    Mmio
-                    Address
-                    Backdoor
-                    Rax
-                    Rbx
-                    Rcx
-                    Rdx
-                    Answer as reply
-                } = exit
-                if Stopped {
-                    devices.serial.Flush()
-                    say(Reason)
-                    return stopCode(Reason)
-                }
-                var answer = backdoorAnswer(&devices, Rax, Rbx, Rcx, Rdx)
-                if !Backdoor {
-                    answer = portAnswer(&devices, Write, u64.From(Port), u64.From(Size), Value)
-                }
-                const answered = reply.send(answer)
-                discard answered
-                if devices.ps2.resetAsked {
-                    devices.serial.Flush()
-                    say("guest asked for a reset")
-                    return 0
-                }
-            }
-            wakes.receive(): {
-                if stdinOpen {
-                    stdinOpen = pumpInput(&devices, scratch)
-                }
-                shown.Dispatch(&devices)
-                const resumed = resumes.send(stdinOpen)
-                discard resumed
-            }
-            timeout 16.milliseconds: {}
-            else error: {
-                discard error
-                say("vCPU channel closed")
-                return 1
-            }
-        }
-        devices.serial.Flush()
-        if shown.Closed() {
-            say("window closed " + shown.failure)
-            return 0
-        }
-        const now = monotonicMicroseconds()
-        present(machine, &shown, framebuffer, bitmap)
-        if now - lastReport >= 10000000 && parsedWindow(shown) {
-            lastReport = now
-            report(shown)
-        }
-        driver.Poll(now, framebuffer, &devices)
-        var sending = true
-        while sending {
-            match devices.TakeReport() {
-                Some(report): {
-                    const sent = inputs.send(report)
-                    discard sent
-                }
-                None: {
-                    sending = false
-                }
-            }
-        }
-        devices.Signal(machine)
-    }
-    0
-}
-
-
-// Opens a file as a disk namespace. A writable one that does not exist
-// yet is created empty: the host gives it blocks only as the guest
-// writes them.
-fn openNamespace(path String, writable bool) Result<Namespace, String> {
-    if path == "" return .Ok(NoNamespace())
-    var flags = linux.ReadOnlyFlag()
-    if writable {
-        flags = linux.ReadWriteFlag() | linux.CreateFlag()
-    }
-    const descriptor = linux.OpenFile(path, flags, 384) else error {
-        return .Err(path + ": " + linux.Describe(error))
-    }
-    const found = linux.DescriptorSize(descriptor) else error {
-        linux.CloseDescriptor(descriptor)
-        return .Err(path + ": " + linux.Describe(error))
-    }
-    var size = found
-    if writable && size < dataSize() {
-        size = dataSize()
-        growFile(descriptor, size) else reason {
-            linux.CloseDescriptor(descriptor)
-            return .Err(path + ": " + reason)
-        }
-    }
-    .Ok(Namespace { Descriptor = descriptor Blocks = size / 512 Writable = writable })
-}
-
-fn dataSize() u64 {
-    68719476736
-}
-
-fn growFile(descriptor i32, size u64) Result<void, String> {
-    var result isize = 0
-    // SAFETY: ftruncate takes only integers.
-    unsafe {
-        result = syscall("ftruncate", descriptor, size)
-    }
-    if result < 0 return .Err(linux.ErrorText(errnoOf(result)))
-    .Ok
-}
-
-fn stopCode(reason String) i32 {
-    if text.StartsWith(reason, "guest stopped") return 0
-    1
-}
-
-fn backdoorAnswer(&devices Devices, rax u64, rbx u64, rcx u64, rdx u64) Answer {
-    const registers = NewBlock(144)
-    registers.Poke64(0, rax)
-    registers.Poke64(8, rbx)
-    registers.Poke64(16, rcx)
-    registers.Poke64(24, rdx)
-    const value = devices.pointer.Call(registers)
-    const answer = Answer {
-        Value = u64.From(value)
-        Rbx = registers.Peek64(8)
-        Rcx = registers.Peek64(16)
-        Rdx = registers.Peek64(24)
-    }
-    FreeBlock(registers)
-    answer
-}
-
-fn portAnswer(&devices Devices, write bool, port u64, size u64, value u64) Answer {
-    var answer = Answer { Value = 0 Rbx = 0 Rcx = 0 Rdx = 0 }
-    if write {
-        devices.Out(port, size, narrow32(value & 4294967295))
-        return answer
-    }
-    answer.Value = u64.From(devices.In(port, size))
-    answer
-}
-
-fn present(machine Machine, &window Window, framebuffer Block, bitmap Block) void {
-    if framebuffer.size == 0 || !window.Ready() return
-    const damage = damagedRows(machine, bitmap, window.Stride(), window.Height())
-    if damage.any {
-        window.Present(framebuffer, damage.first, damage.last)
-    }
-}
-
-fn report(window Window) void {
-    const count = format.U64(window.Shown())
-    const released = format.U64(window.Released())
-    say("display showed " + count + " frames, " + released + " buffers returned")
-}
-
-fn pumpInput(&devices Devices, scratch Block) bool {
-    if !readable(0) return true
-    var got isize = 0
-    // SAFETY: the scratch block holds 4096 bytes.
-    unsafe {
-        got = syscall("read", 0, scratch.base, 4096)
-    }
-    if got == -4 || got == -11 return true
-    if got <= 0 return false
-    var at u64 = 0
-    while at < wordOf(got) {
-        devices.serial.Receive(scratch.Peek8(at))
-        at += 1
-    }
-    true
-}
-
-fn storeSized(area Block, at u64, size u64, value u32) void {
-    if size == 1 {
-        area.Poke8(at, narrow8(u64.From(value)))
-        return
-    }
-    if size == 2 {
-        area.Poke16(at, narrow16(u64.From(value)))
-        return
-    }
-    area.Poke32(at, value)
-}
-
-fn loadSized(area Block, at u64, size u64) u32 {
-    if size == 1 return u32.From(area.Peek8(at))
-    if size == 2 return u32.From(area.Peek16(at))
-    area.Peek32(at)
-}
-
-fn parsedWindow(window Window) bool {
-    window.active
-}
-
-fn say(message String) void {
-    discard io.WriteStderrText("sinty-virtualization: " + message + "\n")
 }

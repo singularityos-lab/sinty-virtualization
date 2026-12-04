@@ -1,8 +1,6 @@
-package sinty.virtualization
+package virtualization
 
 import linux
-import std.collections
-import std.text
 
 fn x86ZeroPage() u64 {
     28672
