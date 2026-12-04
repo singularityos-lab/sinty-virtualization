@@ -1,0 +1,391 @@
+package sinty.composer
+
+import binder
+import linux
+import std.format
+
+fn composerDescriptor() String {
+    "android.hardware.graphics.composer3.IComposer"
+}
+
+fn clientDescriptor() String {
+    "android.hardware.graphics.composer3.IComposerClient"
+}
+
+fn callbackDescriptor() String {
+    "android.hardware.graphics.composer3.IComposerCallback"
+}
+
+fn instance() String {
+    composerDescriptor() + "/default"
+}
+
+fn interfaceHash() String {
+    "aba56b3f763c2762a7929fe39b8c6b386b0ccb94"
+}
+
+fn composerCookie() u64 {
+    4096
+}
+
+fn clientCookie() u64 {
+    8192
+}
+
+fn unsupported() i32 {
+    8
+}
+
+fn badDisplay() i32 {
+    2
+}
+
+// The composer HAL: the IComposer service and the one client
+// SurfaceFlinger makes, showing its client target on the screen.
+struct Composer implements binder.Service {
+    display own Display
+    callback u32
+    vsync bool
+
+    fn Transact(
+        &self,
+        call binder.Incoming,
+        &data binder.Reader,
+        &reply binder.Parcel,
+        &process binder.Process
+    ) bool {
+        const client = call.Cookie == clientCookie()
+        var descriptor = composerDescriptor()
+        if client {
+            descriptor = clientDescriptor()
+        }
+        if call.Code == binder.InterfaceCall() {
+            reply.String16(descriptor)
+            return true
+        }
+        if !data.InterfaceToken(descriptor) return false
+        if call.Code == binder.VersionCall() {
+            reply.Success()
+            reply.Int32(4)
+            return true
+        }
+        if call.Code == binder.HashCall() {
+            reply.Success()
+            reply.String16(interfaceHash())
+            return true
+        }
+        if client && call.Code == 27 return self.registerCallback(&data, &reply, &process)
+        if client return self.clientCall(call.Code, &data, &reply)
+        self.composerCall(call.Code, &reply)
+    }
+
+    fn composerCall(&self, code u32, &reply binder.Parcel) bool {
+        if code == 1 {
+            reply.Success()
+            reply.Local(clientCookie())
+            return true
+        }
+        if code == 2 {
+            reply.Success()
+            reply.Int32(0)
+            return true
+        }
+        false
+    }
+
+    fn clientCall(
+        &self,
+        code u32,
+        &data binder.Reader,
+        &reply binder.Parcel
+    ) bool {
+        if code == 5 {
+            self.display.Execute(&data, &reply)
+            return true
+        }
+        if code == 1 return self.createLayer(&data, &reply)
+        if code == 3 {
+            discard data.Word64()
+            self.display.DestroyLayer(layerId(data.Word64()))
+            reply.Success()
+            return true
+        }
+        if code == 40 {
+            discard data.Word64()
+            self.vsync = data.Bool()
+            reply.Success()
+            return true
+        }
+        self.queryCall(code, &data, &reply)
+    }
+
+    // Keeps the callback and reports the display through it before the
+    // reply, as SurfaceFlinger expects the hotplug during this call.
+    fn registerCallback(
+        &self,
+        &data binder.Reader,
+        &reply binder.Parcel,
+        &process binder.Process
+    ) bool {
+        const callback = data.Object()
+        if !data.Keep(callback.Handle) {
+            reply.ServiceError(noResources())
+            return true
+        }
+        if self.callback != 0 {
+            discard process.Forget(self.callback)
+        }
+        self.callback = callback.Handle
+        var parcel = binder.NewParcel()
+        parcel.InterfaceToken(callbackDescriptor())
+        parcel.Word64(0)
+        parcel.Bool(true)
+        match process.Call(callback.Handle, 1, parcel, &self) {
+            Ok(answer): {
+                process.Done(answer)
+                Log("display connected")
+            }
+            Err(error): {
+                Log("hotplug failed: " + format.I32(error))
+            }
+        }
+        reply.Success()
+        true
+    }
+
+    fn createLayer(&self, &data binder.Reader, &reply binder.Parcel) bool {
+        if data.Word64() != 0 {
+            reply.ServiceError(badDisplay())
+            return true
+        }
+        const layer = self.display.CreateLayer()
+        if layer == 0 {
+            reply.ServiceError(noResources())
+            return true
+        }
+        reply.Success()
+        reply.Word64(u64.From(layer))
+        true
+    }
+
+    // Answers the calls that read or set a property of the display.
+    fn queryCall(
+        &self,
+        code u32,
+        &data binder.Reader,
+        &reply binder.Parcel
+    ) bool {
+        if takesDisplay(code) && data.Word64() != 0 {
+            reply.ServiceError(badDisplay())
+            return true
+        }
+        if code == 46 {
+            self.writeConfigurations(&reply)
+            return true
+        }
+        if code == 9 {
+            discard data.Int32()
+            reply.Success()
+            reply.Int32(self.attributeOf(data.Int32()))
+            return true
+        }
+        if code == 11 || code == 7 || code == 24 {
+            reply.Success()
+            reply.Int32(1)
+            reply.Int32(0)
+            return true
+        }
+        if answersZero(code) {
+            reply.Success()
+            reply.Int32(0)
+            return true
+        }
+        if code == 14 {
+            reply.Success()
+            reply.String16("Sinty")
+            return true
+        }
+        if code == 15 {
+            reply.Success()
+            reply.Int32(signedOf(self.display.screen.Period()))
+            return true
+        }
+        if code == 19 {
+            reply.Success()
+            const capabilities = reply.Parcelable()
+            reply.Int32(0)
+            reply.Float(0.0)
+            reply.Float(0.0)
+            reply.Float(0.0)
+            reply.EndStructure(capabilities)
+            return true
+        }
+        if code == 26 {
+            reply.Success()
+            reply.Word32(0)
+            return true
+        }
+        if code == 29 {
+            reply.Success()
+            const timeline = reply.Parcelable()
+            reply.Word64(linux.MonotonicMicroseconds() * 1000)
+            reply.Bool(false)
+            reply.Word64(0)
+            reply.EndStructure(timeline)
+            return true
+        }
+        if isSetter(code) {
+            reply.Success()
+            return true
+        }
+        Log("unsupported call " + format.U32(code))
+        reply.ServiceError(unsupported())
+        true
+    }
+
+    fn attributeOf(self, kind i32) i32 {
+        if kind == 1 return signedOf(self.display.screen.Width())
+        if kind == 2 return signedOf(self.display.screen.Height())
+        if kind == 3 return signedOf(self.display.screen.Period())
+        if kind == 4 || kind == 5 return 160000
+        0
+    }
+
+    fn writeConfigurations(self, &reply binder.Parcel) void {
+        reply.Success()
+        reply.Int32(1)
+        const configuration = reply.Parcelable()
+        reply.Int32(0)
+        reply.Int32(signedOf(self.display.screen.Width()))
+        reply.Int32(signedOf(self.display.screen.Height()))
+        const dpi = reply.Parcelable()
+        reply.Float(160.0)
+        reply.Float(160.0)
+        reply.EndStructure(dpi)
+        reply.Int32(0)
+        reply.Int32(signedOf(self.display.screen.Period()))
+        reply.Word32(0)
+        reply.Int32(1)
+        reply.EndStructure(configuration)
+    }
+}
+
+// Reports whether a client call starts with a display id.
+fn takesDisplay(code u32) bool {
+    code != 2 && code != 8 && code != 20 && code != 42 && code != 43 && code != 44
+}
+
+fn answersZero(code u32) bool {
+    code == 6 || code == 10 || code == 12 || code == 18 || code == 20 ||
+        code == 25 || code == 48
+}
+
+fn isSetter(code u32) bool {
+    code == 4 || code == 28 || code == 30 || code == 31 || code == 33 ||
+        code == 34 || code == 35 || code == 36 || code == 37 || code == 38 ||
+        code == 41 || code == 45 || code == 47 || code == 49
+}
+
+fn signedOf(value u32) i32 {
+    match i32.From(value) {
+        Ok(signed): signed
+        Err(error): 0
+    }
+}
+
+fn register(&process binder.Process, &composer Composer) bool {
+    var parcel = binder.NewParcel()
+    parcel.InterfaceToken("android.os.IServiceManager")
+    parcel.String16(instance())
+    parcel.Local(composerCookie())
+    parcel.Bool(false)
+    parcel.Int32(8)
+    const reply = process.Call(0, 5, parcel, &composer) else error {
+        Log("addService failed: " + format.I32(error))
+        return false
+    }
+    var data = reply.Data
+    const exception = data.Int32()
+    process.Done(reply)
+    if reply.Status != 0 || exception != 0 {
+        Log("addService refused: " + format.I32(exception))
+        return false
+    }
+    true
+}
+
+fn vsync(&process binder.Process, &composer Composer, now u64) void {
+    var parcel = binder.NewParcel()
+    parcel.InterfaceToken(callbackDescriptor())
+    parcel.Word64(0)
+    parcel.Word64(now * 1000)
+    parcel.Int32(signedOf(composer.display.screen.Period()))
+    discard process.Send(composer.callback, 4, parcel)
+}
+
+fn main(args [String]) i32 {
+    Log("starting")
+    const screen = OpenScreen("/dev/dri/card0") else error {
+        Log(error)
+        return 1
+    }
+    const layers = NewLayers() else error {
+        Log(error)
+        return 1
+    }
+    const opened = binder.OpenProcess(0) else error {
+        Log("cannot open /dev/binder: " + format.I32(error))
+        return 1
+    }
+    var process = opened
+    var composer = Composer {
+        display = own Display {
+            screen = screen
+            layers = layers
+            clientSlot = 0
+            hasClient = false
+            clientFence = -1
+        }
+        callback = 0
+        vsync = false
+    }
+    const width = composer.display.screen.Width()
+    const height = composer.display.screen.Height()
+    Log("screen " + format.U32(width) + "x" + format.U32(height))
+    if !register(&process, &composer) return 2
+    Log("registered " + instance())
+    const period = u64.From(composer.display.screen.Period()) / 1000
+    var next = linux.MonotonicMicroseconds() + period
+    while true {
+        const now = linux.MonotonicMicroseconds()
+        var wait u64 = 0
+        if next > now {
+            wait = next - now
+        }
+        const milliseconds = signedOf(narrowMilliseconds(wait / 1000 + 1))
+        const served = process.ServeFor(&composer, milliseconds) else error {
+            Log("binder failed: " + format.I32(error))
+            return 3
+        }
+        discard served
+        const after = linux.MonotonicMicroseconds()
+        if after >= next {
+            if composer.vsync && composer.callback != 0 {
+                vsync(&process, &composer, next)
+            }
+            next += period
+            if next < after {
+                next = after + period
+            }
+        }
+    }
+    0
+}
+
+fn narrowMilliseconds(value u64) u32 {
+    if value > 1000 return 1000
+    match u32.From(value) {
+        Ok(milliseconds): milliseconds
+        Err(error): 1000
+    }
+}

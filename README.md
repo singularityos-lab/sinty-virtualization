@@ -28,8 +28,10 @@ Both architectures share one memory map: RAM from 0 up to 3 GiB and from
   `--sinty-input` on x86_64
 - the Sinty audio device in PCI slot 3: a playback and a capture stream of
   16-bit stereo samples at 48 kHz. The guest kernel needs
-  `CONFIG_SND_SINTY_AUDIO`. With `--control DIR`, what the guest plays is
-  kept in `DIR/playback.raw`; the capture stream records silence for now
+  `CONFIG_SND_SINTY_AUDIO`. What the guest plays goes to the session's
+  sound server (PulseAudio or pipewire-pulse, sink from `PULSE_SINK`),
+  unless `--no-sound` is given; with `--control DIR` it is also kept in
+  `DIR/playback.raw`. The capture stream records silence for now
 - linear framebuffer, shown in a Wayland window; only the rows the guest wrote
   since the last frame are copied
 - PCI host bridge, reached through ports 0xcf8 and 0xcfc on x86_64 and as
@@ -108,8 +110,14 @@ the guest kernel has no modules, and withdraws the Bluetooth features the
 microVM does not provide. Run it once. DATA is the second disk, holding
 metadata and userdata.
 
+`sinty-composer` is the guest's display composer, an
+`android.hardware.graphics.composer3` service. It puts each layer that fits
+on a plane of the Sinty display device, which the monitor blends, and leaves
+the rest to SurfaceFlinger. Given its binary, linked statically since the
+guest has no glibc, `adapt.sh` installs it in place of the vendor composer.
+
 ```sh
-guest/lineage/adapt.sh IMAGES
+guest/lineage/adapt.sh IMAGES [COMPOSER]
 guest/lineage/run.sh build/sinty-virtualization IMAGES DATA
 ```
 

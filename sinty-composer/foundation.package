@@ -1,0 +1,9 @@
+format foundation.package/v1
+name sinty.composer
+version 0.1.0
+language 1
+source src
+target linux
+dependency binder ^0.1.1 registry foundation
+dependency drm ^0.1.0 registry foundation
+dependency linux ^0.2.2 registry foundation

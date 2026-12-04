@@ -1,0 +1,783 @@
+package sinty.composer
+
+import binder
+import linux
+import std.format
+
+fn clientComposition() u32 {
+    1
+}
+
+fn deviceComposition() u32 {
+    2
+}
+
+fn cursorComposition() u32 {
+    4
+}
+
+fn layerRoom() u64 {
+    256
+}
+
+fn layerWords() u64 {
+    18
+}
+
+fn noResources() i32 {
+    6
+}
+
+fn wholeOne() u32 {
+    1065353216
+}
+
+fn usizeOf(value i32) usize {
+    match usize.From(value) {
+        Ok(size): size
+        Err(error): 0
+    }
+}
+
+// Reads the whole number a float holds, as AIDL sends crops; a fraction
+// or a negative number is an error.
+fn wholeOf(bits u32) Result<u32, i32> {
+    if (bits & 2147483647) == 0 return .Ok(0)
+    if (bits >> 31) == 1 return .Err(33)
+    const exponent = (bits >> 23) & 255
+    const mantissa = (bits & 8388607) | 8388608
+    if exponent < 127 return .Err(33)
+    const shift = exponent - 127
+    if shift > 30 return .Err(33)
+    if shift >= 23 return .Ok(mantissa << (shift - 23))
+    const low u32 = 23 - shift
+    const fraction u32 = (1 << low) - 1
+    if (mantissa & fraction) != 0 return .Err(33)
+    .Ok(mantissa >> low)
+}
+
+fn wordId() u64 {
+    0
+}
+
+fn wordAsked() u64 {
+    1
+}
+
+fn wordDecided() u64 {
+    2
+}
+
+fn wordZ() u64 {
+    3
+}
+
+fn wordFrame() u64 {
+    4
+}
+
+fn wordCrop() u64 {
+    8
+}
+
+fn wordAlpha() u64 {
+    12
+}
+
+fn wordBlend() u64 {
+    13
+}
+
+fn wordTransform() u64 {
+    14
+}
+
+fn wordSlot() u64 {
+    15
+}
+
+fn wordFence() u64 {
+    16
+}
+
+fn wordBuffered() u64 {
+    17
+}
+
+// The layers SurfaceFlinger made, with the state its commands set on each
+// one and the composition this display decided for it.
+struct Layers {
+    table own linux.Scratch
+    order own linux.Scratch
+    next u32
+
+    fn word(self, index u64, word u64) u32 {
+        self.table.Word32((index * layerWords() + word) * 4)
+    }
+
+    fn set(&self, index u64, word u64, value u32) void {
+        self.table.SetWord32((index * layerWords() + word) * 4, value)
+    }
+
+    fn find(self, layer u32) Result<u64, i32> {
+        var index u64 = 0
+        while index < layerRoom() {
+            if self.word(index, wordId()) == layer return .Ok(index)
+            index += 1
+        }
+        .Err(2)
+    }
+
+    // Makes a layer and returns its id, or 0 when there is no room.
+    fn Create(&self) u32 {
+        const free = self.find(0) else error {
+            return 0
+        }
+        self.next += 1
+        var word u64 = 0
+        while word < layerWords() {
+            self.set(free, word, 0)
+            word += 1
+        }
+        self.set(free, wordId(), self.next)
+        self.set(free, wordAsked(), clientComposition())
+        self.set(free, wordDecided(), clientComposition())
+        self.set(free, wordAlpha(), wholeOne())
+        self.set(free, wordBlend(), 2)
+        self.set(free, wordFence(), wordOf(-1))
+        self.next
+    }
+
+    // Forgets a layer and closes the fence it still held.
+    fn Destroy(&self, layer u32) void {
+        if layer == 0 return
+        match self.find(layer) {
+            Ok(index): {
+                self.setFence(index, -1)
+                self.set(index, wordId(), 0)
+            }
+            Err(error): {}
+        }
+    }
+
+    fn setFence(&self, index u64, fence i32) void {
+        const held = signedOfWord(self.word(index, wordFence()))
+        if held >= 0 {
+            linux.CloseDescriptor(held)
+        }
+        self.set(index, wordFence(), wordOf(fence))
+    }
+
+    fn zOf(self, position u64) i32 {
+        signedOfWord(self.word(self.sorted(position), wordZ()))
+    }
+
+    // Lists the live layers from the bottom up in the order table and
+    // returns how many there are.
+    fn Sort(&self) u64 {
+        var count u64 = 0
+        var index u64 = 0
+        while index < layerRoom() {
+            if self.word(index, wordId()) == 0 {
+                index += 1
+                continue
+            }
+            const z = signedOfWord(self.word(index, wordZ()))
+            var at = count
+            while at > 0 && self.zOf(at - 1) > z {
+                self.order.SetWord32(at * 4, self.order.Word32((at - 1) * 4))
+                at -= 1
+            }
+            self.order.SetWord32(at * 4, narrowIndex(index))
+            count += 1
+            index += 1
+        }
+        count
+    }
+
+    fn sorted(self, position u64) u64 {
+        u64.From(self.order.Word32(position * 4))
+    }
+}
+
+fn narrowIndex(index u64) u32 {
+    match u32.From(index) {
+        Ok(value): value
+        Err(error): 0
+    }
+}
+
+fn NewLayers() Result<own Layers, String> {
+    const table = linux.NewScratch(layerRoom() * layerWords() * 4) else error {
+        return .Err("out of memory")
+    }
+    const order = linux.NewScratch(layerRoom() * 4) else error {
+        return .Err("out of memory")
+    }
+    .Ok(own Layers { table = table order = order next = 0 })
+}
+
+fn layerId(value u64) u32 {
+    match u32.From(value & 4294967295) {
+        Ok(id): id
+        Err(error): 0
+    }
+}
+
+fn closeAll(descriptors [5]i32, count usize) void {
+    var index usize = 0
+    while index < count && index < 5 {
+        linux.CloseDescriptor(descriptors[index])
+        index += 1
+    }
+}
+
+// Reads an AIDL NativeHandle carrying a minigbm buffer. The caller closes
+// the descriptor of the buffer it returns.
+fn readGralloc(&data binder.Reader) Result<Gralloc, i32> {
+    const end = data.Parcelable() else error {
+        return .Err(error)
+    }
+    const count = usizeOf(data.Int32())
+    var descriptors [5]i32 = [-1, -1, -1, -1, -1]
+    var index usize = 0
+    while index < count && !data.Failed {
+        const descriptor = data.ParcelFileDescriptor()
+        if index < 5 {
+            descriptors[index] = descriptor
+        }
+        if index >= 5 {
+            linux.CloseDescriptor(descriptor)
+        }
+        index += 1
+    }
+    const words = usizeOf(data.Int32())
+    var ints [48]u32 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    index = 0
+    while index < words && !data.Failed {
+        const word = data.Word32()
+        if index < 48 {
+            ints[index] = word
+        }
+        index += 1
+    }
+    data.Seek(end)
+    if count < 1 || count > 5 || data.Failed {
+        closeAll(descriptors, count)
+        return .Err(22)
+    }
+    const base usize = 5 - count
+    if base + 15 >= words || base + 15 >= 48 {
+        closeAll(descriptors, count)
+        return .Err(22)
+    }
+    var extra usize = 1
+    while extra < count {
+        linux.CloseDescriptor(descriptors[extra])
+        extra += 1
+    }
+    .Ok(Gralloc {
+        descriptor = descriptors[0]
+        stride = ints[base]
+        offset = ints[base + 4]
+        width = ints[base + 13]
+        height = ints[base + 14]
+        format = ints[base + 15]
+    })
+}
+
+// A Buffer as a command sends it: the slot it fills and the fence to wait
+// on before showing it.
+struct sent {
+    slot u32
+    fence i32
+}
+
+// What one DisplayCommand asked for.
+struct frame {
+    display u64
+    validate bool
+    present bool
+    presentOrValidate bool
+}
+
+// The display SurfaceFlinger draws to: the screen, its layers, and the
+// client target it composes the layers this display cannot show.
+struct Display {
+    screen own Screen
+    layers own Layers
+    clientSlot u32
+    hasClient bool
+    clientFence i32
+
+    fn CreateLayer(&self) u32 {
+        self.layers.Create()
+    }
+
+    fn DestroyLayer(&self, layer u32) void {
+        self.layers.Destroy(layer)
+        self.screen.ForgetOwner(layer)
+    }
+
+    // Reads a Buffer for `owner`, importing the buffer when it is new.
+    fn readBuffer(&self, &data binder.Reader, owner u32, slot u32) Result<sent, i32> {
+        const end = data.Parcelable() else error {
+            return .Err(error)
+        }
+        var filled = slot
+        const asked = data.Int32()
+        if asked >= 0 {
+            filled = wordOf(asked)
+        }
+        match readGralloc(&data) {
+            Ok(buffer): {
+                discard self.screen.Import(owner, filled, buffer)
+                linux.CloseDescriptor(buffer.descriptor)
+            }
+            Err(error): {}
+        }
+        const fence = data.ParcelFileDescriptor()
+        data.Seek(end)
+        .Ok(sent { slot = filled fence = fence })
+    }
+
+    fn readInt(&self, &data binder.Reader, index u64, word u64) void {
+        match data.Parcelable() {
+            Ok(end): {
+                self.layers.set(index, word, data.Word32())
+                data.Seek(end)
+            }
+            Err(error): {}
+        }
+    }
+
+    fn readFour(&self, &data binder.Reader, index u64, word u64) void {
+        match data.Parcelable() {
+            Ok(end): {
+                var at u64 = 0
+                while at < 4 {
+                    self.layers.set(index, word + at, data.Word32())
+                    at += 1
+                }
+                data.Seek(end)
+            }
+            Err(error): {}
+        }
+    }
+
+    fn clearSlots(&self, &data binder.Reader, layer u32) void {
+        const count = data.Int32()
+        var index = 0
+        while index < count && !data.Failed {
+            const slot = data.Int32()
+            if slot >= 0 {
+                self.screen.Forget(layer, wordOf(slot))
+            }
+            index += 1
+        }
+    }
+
+    // Reads one LayerCommand and keeps the state it sets.
+    fn readLayer(&self, &data binder.Reader) void {
+        const end = data.Parcelable() else error {
+            return
+        }
+        const layer = layerId(data.Word64())
+        const index = self.layers.find(layer) else error {
+            data.Seek(end)
+            return
+        }
+        data.SkipParcelable()
+        match self.readBuffer(&data, layer, self.layers.word(index, wordSlot())) {
+            Ok(buffer): {
+                self.layers.set(index, wordSlot(), buffer.slot)
+                self.layers.set(index, wordBuffered(), 1)
+                self.layers.setFence(index, buffer.fence)
+            }
+            Err(error): {}
+        }
+        data.SkipParcelables()
+        self.readInt(&data, index, wordBlend())
+        data.SkipParcelable()
+        self.readInt(&data, index, wordAsked())
+        data.SkipParcelable()
+        self.readFour(&data, index, wordFrame())
+        self.readInt(&data, index, wordAlpha())
+        data.SkipParcelable()
+        self.readFour(&data, index, wordCrop())
+        self.readInt(&data, index, wordTransform())
+        data.SkipParcelables()
+        self.readInt(&data, index, wordZ())
+        data.SkipWords()
+        data.SkipParcelable()
+        data.SkipParcelables()
+        data.SkipParcelables()
+        data.SkipParcelables()
+        self.clearSlots(&data, layer)
+        data.Seek(end)
+    }
+
+    // Reads a ClientTarget and keeps the slot that now holds it.
+    fn readClientTarget(&self, &data binder.Reader) void {
+        const end = data.Parcelable() else error {
+            return
+        }
+        match self.readBuffer(&data, 0, self.clientSlot) {
+            Ok(buffer): {
+                self.clientSlot = buffer.slot
+                self.hasClient = true
+                if self.clientFence >= 0 {
+                    linux.CloseDescriptor(self.clientFence)
+                }
+                self.clientFence = buffer.fence
+            }
+            Err(error): {}
+        }
+        data.Seek(end)
+    }
+
+    fn readFrame(&self, &data binder.Reader) Result<frame, i32> {
+        const end = data.Parcelable() else error {
+            return .Err(error)
+        }
+        const display = data.Word64()
+        const count = data.Int32()
+        var index = 0
+        while index < count && !data.Failed {
+            self.readLayer(&data)
+            index += 1
+        }
+        data.SkipWords()
+        data.SkipParcelable()
+        self.readClientTarget(&data)
+        data.SkipParcelable()
+        data.SkipParcelable()
+        const validate = data.Bool()
+        discard data.Bool()
+        const present = data.Bool()
+        const presentOrValidate = data.Bool()
+        data.Seek(end)
+        if data.Failed return .Err(22)
+        .Ok(frame {
+            display = display
+            validate = validate
+            present = present
+            presentOrValidate = presentOrValidate
+        })
+    }
+
+    fn crop(self, index u64) Result< [4]u32, i32> {
+        var whole [4]u32 = [0, 0, 0, 0]
+        var at usize = 0
+        while at < 4 {
+            const value = wholeOf(self.layers.word(index, wordCrop() + u64.From(at))) else error {
+                return .Err(error)
+            }
+            whole[at] = value
+            at += 1
+        }
+        if whole[2] <= whole[0] || whole[3] <= whole[1] return .Err(33)
+        .Ok(whole)
+    }
+
+    // Reports whether this display can show a layer on a plane of its own:
+    // a buffer it imported, at its own size, without a transform or a plane
+    // alpha, in a format the screen takes.
+    fn showable(self, index u64) bool {
+        const asked = self.layers.word(index, wordAsked())
+        if asked != deviceComposition() && asked != cursorComposition() return false
+        if self.layers.word(index, wordBuffered()) == 0 return false
+        if self.layers.word(index, wordTransform()) != 0 return false
+        if self.layers.word(index, wordAlpha()) != wholeOne() return false
+        if self.layers.word(index, wordBlend()) == 3 return false
+        const layer = self.layers.word(index, wordId())
+        const buffer = self.screen.Lookup(layer, self.layers.word(index, wordSlot())) else error {
+            return false
+        }
+        if !Supported(buffer.Format) return false
+        const whole = self.crop(index) else error {
+            return false
+        }
+        if whole[2] > buffer.Width || whole[3] > buffer.Height return false
+        const frameLeft = signedOfWord(self.layers.word(index, wordFrame()))
+        const frameTop = signedOfWord(self.layers.word(index, wordFrame() + 1))
+        const frameRight = signedOfWord(self.layers.word(index, wordFrame() + 2))
+        const frameBottom = signedOfWord(self.layers.word(index, wordFrame() + 3))
+        frameRight - frameLeft == signedOfWord(whole[2] - whole[0]) &&
+            frameBottom - frameTop == signedOfWord(whole[3] - whole[1])
+    }
+
+    // Decides which layers get a plane of their own and which ones
+    // SurfaceFlinger composes into the client target.
+    fn decide(&self, count u64) void {
+        var position u64 = 0
+        while position < count {
+            const index = self.layers.sorted(position)
+            var decided = clientComposition()
+            if self.showable(index) {
+                decided = self.layers.word(index, wordAsked())
+            }
+            self.layers.set(index, wordDecided(), decided)
+            position += 1
+        }
+        while !self.settle(count) {}
+    }
+
+    fn client(self, position u64) bool {
+        self.layers.word(self.layers.sorted(position), wordDecided()) == clientComposition()
+    }
+
+    // Moves one layer to the client target when the decision cannot be
+    // shown: the client layers must be contiguous, so a layer between two
+    // of them joins them, and when planes run out the lowest shown layer
+    // joins them. Returns true once nothing had to move.
+    fn settle(&self, count u64) bool {
+        var first = count
+        var last u64 = 0
+        var position u64 = 0
+        while position < count {
+            if self.client(position) {
+                if first == count {
+                    first = position
+                }
+                last = position
+            }
+            position += 1
+        }
+        var planes u64 = 0
+        if first < count {
+            planes = 1
+        }
+        var lowest = count
+        position = 0
+        while position < count {
+            if !self.client(position) {
+                if first < count && position > first && position < last {
+                    const layer = self.layers.sorted(position)
+                    self.layers.set(layer, wordDecided(), clientComposition())
+                    return false
+                }
+                if lowest == count {
+                    lowest = position
+                }
+                planes += 1
+            }
+            position += 1
+        }
+        if planes <= self.screen.Planes() || lowest == count return true
+        self.layers.set(self.layers.sorted(lowest), wordDecided(), clientComposition())
+        false
+    }
+
+    // Writes every layer whose composition differs from the one asked, as
+    // one ChangedCompositionTypes result.
+    fn writeChanges(self, &out binder.Parcel, display u64, count u64) void {
+        out.Word32(1)
+        out.Int32(1)
+        const changes = out.Parcelable()
+        out.Word64(display)
+        var changed i32 = 0
+        var position u64 = 0
+        while position < count {
+            const index = self.layers.sorted(position)
+            if self.layers.word(index, wordDecided()) != self.layers.word(index, wordAsked()) {
+                changed += 1
+            }
+            position += 1
+        }
+        out.Int32(changed)
+        position = 0
+        while position < count {
+            const index = self.layers.sorted(position)
+            const decided = self.layers.word(index, wordDecided())
+            if decided != self.layers.word(index, wordAsked()) {
+                const entry = out.Parcelable()
+                out.Word64(u64.From(self.layers.word(index, wordId())))
+                out.Word32(decided)
+                out.EndStructure(entry)
+            }
+            position += 1
+        }
+        out.EndStructure(changes)
+    }
+
+    fn stageClient(&self) void {
+        if !self.hasClient return
+        const target = self.screen.Lookup(0, self.clientSlot) else error {
+            return
+        }
+        const placed = self.screen.Stage(Placement {
+            Framebuffer = target.Framebuffer
+            SourceX = 0
+            SourceY = 0
+            Width = smallest(target.Width, self.screen.Width())
+            Height = smallest(target.Height, self.screen.Height())
+            X = 0
+            Y = 0
+            Fence = self.clientFence
+        })
+        if placed {
+            self.clientFence = -1
+        }
+    }
+
+    fn stageLayer(&self, index u64) void {
+        const layer = self.layers.word(index, wordId())
+        const buffer = self.screen.Lookup(layer, self.layers.word(index, wordSlot())) else error {
+            return
+        }
+        const whole = self.crop(index) else error {
+            return
+        }
+        const placed = self.screen.Stage(Placement {
+            Framebuffer = buffer.Framebuffer
+            SourceX = whole[0]
+            SourceY = whole[1]
+            Width = whole[2] - whole[0]
+            Height = whole[3] - whole[1]
+            X = signedOfWord(self.layers.word(index, wordFrame()))
+            Y = signedOfWord(self.layers.word(index, wordFrame() + 1))
+            Fence = signedOfWord(self.layers.word(index, wordFence()))
+        })
+        if placed {
+            self.layers.set(index, wordFence(), wordOf(-1))
+        }
+    }
+
+    // Stages the frame from the bottom up: the client target where the
+    // client layers are, and every other layer on its own plane.
+    fn stage(&self, count u64) void {
+        var clientPlaced = false
+        var position u64 = 0
+        while position < count {
+            const index = self.layers.sorted(position)
+            position += 1
+            if self.layers.word(index, wordDecided()) != clientComposition() {
+                self.stageLayer(index)
+                continue
+            }
+            if !clientPlaced {
+                clientPlaced = true
+                self.stageClient()
+            }
+        }
+        if count == 0 {
+            self.stageClient()
+        }
+    }
+
+    // Runs the commands of one executeCommands call and writes its reply.
+    fn Execute(&self, &data binder.Reader, &reply binder.Parcel) void {
+        var out = binder.NewParcel()
+        var results i32 = 0
+        const count = data.Int32()
+        var index = 0
+        while index < count && !data.Failed {
+            match self.readFrame(&data) {
+                Ok(command): {
+                    results += self.run(command, index, &out)
+                }
+                Err(error): {
+                    Log("unreadable display command " + format.I32(index))
+                }
+            }
+            index += 1
+        }
+        reply.Success()
+        reply.Int32(results)
+        reply.Append(out)
+    }
+
+    fn run(&self, command frame, index i32, &out binder.Parcel) i32 {
+        const count = self.layers.Sort()
+        if command.validate || command.presentOrValidate {
+            self.decide(count)
+            self.writeChanges(&out, command.display, count)
+            if !command.presentOrValidate return 1
+            writeValidated(&out, command.display)
+            return 2
+        }
+        if !command.present return 0
+        self.stage(count)
+        const fence = self.screen.Present()
+        if fence < 0 {
+            writeError(&out, index, noResources())
+            return 1
+        }
+        writePresentFence(&out, command.display, fence)
+        self.writeReleaseFences(&out, command.display, fence, count)
+        2
+    }
+
+    // Writes the present fence as the release fence of every layer shown
+    // on a plane: the buffers they replaced are free once it signals.
+    fn writeReleaseFences(
+        self,
+        &out binder.Parcel,
+        display u64,
+        fence i32,
+        count u64
+    ) void {
+        out.Word32(1)
+        out.Int32(4)
+        const result = out.Parcelable()
+        out.Word64(display)
+        var shown i32 = 0
+        var position u64 = 0
+        while position < count {
+            if !self.client(position) {
+                shown += 1
+            }
+            position += 1
+        }
+        out.Int32(shown)
+        position = 0
+        while position < count {
+            if !self.client(position) {
+                const entry = out.Parcelable()
+                out.Word64(u64.From(self.layers.word(self.layers.sorted(position), wordId())))
+                out.ParcelFileDescriptor(fence)
+                out.EndStructure(entry)
+            }
+            position += 1
+        }
+        out.EndStructure(result)
+    }
+}
+
+fn smallest(first u32, second u32) u32 {
+    if first < second return first
+    second
+}
+
+fn writeValidated(&out binder.Parcel, display u64) void {
+    out.Word32(1)
+    out.Int32(5)
+    const result = out.Parcelable()
+    out.Word64(display)
+    out.Int32(0)
+    out.EndStructure(result)
+}
+
+fn writeError(&out binder.Parcel, index i32, code i32) void {
+    out.Word32(1)
+    out.Int32(0)
+    const failure = out.Parcelable()
+    out.Int32(index)
+    out.Int32(code)
+    out.EndStructure(failure)
+}
+
+fn writePresentFence(&out binder.Parcel, display u64, fence i32) void {
+    out.Word32(1)
+    out.Int32(3)
+    const result = out.Parcelable()
+    out.Word64(display)
+    out.ParcelFileDescriptor(fence)
+    out.Int32(-1)
+    out.EndStructure(result)
+}

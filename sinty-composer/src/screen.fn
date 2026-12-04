@@ -1,0 +1,624 @@
+package sinty.composer
+
+import drm
+import linux
+import std.format
+
+fn bufferRoom() u64 {
+    512
+}
+
+fn bufferWords() u64 {
+    8
+}
+
+fn planeWords() u64 {
+    13
+}
+
+fn planeRoom() u64 {
+    16
+}
+
+fn placementWords() u64 {
+    8
+}
+
+fn planePropertyNames() [13]String {
+    [
+        "", "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X",
+        "CRTC_Y", "CRTC_W", "CRTC_H", "IN_FENCE_FD", "zpos"
+    ]
+}
+
+// A buffer of minigbm as it travels in an AIDL NativeHandle.
+struct Gralloc {
+    descriptor i32
+    stride u32
+    offset u32
+    width u32
+    height u32
+    format u32
+}
+
+// A framebuffer made for a buffer slot of a layer or of the client target.
+struct Imported {
+    Framebuffer u32
+    Width u32
+    Height u32
+    Format u32
+}
+
+// Where one framebuffer goes on the screen in the next present.
+struct Placement {
+    Framebuffer u32
+    SourceX u32
+    SourceY u32
+    Width u32
+    Height u32
+    X i32
+    Y i32
+    Fence i32
+}
+
+fn wordOf(value i32) u32 {
+    if value >= 0 {
+        match u32.From(value) {
+            Ok(word): {
+                return word
+            }
+            Err(error): {}
+        }
+    }
+    const magnitude = u32.From(-(value + 1)) else error {
+        return 0
+    }
+    4294967295 - magnitude
+}
+
+fn signedOfWord(word u32) i32 {
+    if word < 2147483648 {
+        match i32.From(word) {
+            Ok(value): {
+                return value
+            }
+            Err(error): {}
+        }
+    }
+    const complement u32 = 4294967295 - word
+    const magnitude = i32.From(complement) else error {
+        return 0
+    }
+    - magnitude - 1
+}
+
+fn propertyValue(value i32) u64 {
+    if value >= 0 {
+        match u64.From(value) {
+            Ok(word): {
+                return word
+            }
+            Err(error): {}
+        }
+    }
+    const magnitude = u64.From(-(value + 1)) else error {
+        return 0
+    }
+    18446744073709551615 - magnitude
+}
+
+// Whether the display can show buffers of `format` without converting
+// them.
+fn Supported(fourcc u32) bool {
+    fourcc == 875709016 || fourcc == 875708993 || fourcc == 875713112 ||
+        fourcc == 875713089
+}
+
+// The display of the microVM: one connector, its CRTC and every plane it
+// can show, with the framebuffers made for the buffer slots SurfaceFlinger
+// fills.
+struct Screen {
+    file own linux.File
+    card i32
+    connector u32
+    crtcId u32
+    mode drm.ModeInfo
+    blob u32
+    active u32
+    modeProperty u32
+    fenceProperty u32
+    connectorCrtc u32
+    planes own linux.Scratch
+    planeCount u64
+    buffers own linux.Scratch
+    staged own linux.Scratch
+    stagedCount u64
+    shown u64
+    configured bool
+    lastFence i32
+
+    fn Width(self) u32 {
+        u32.From(self.mode.Width)
+    }
+
+    fn Height(self) u32 {
+        u32.From(self.mode.Height)
+    }
+
+    // Returns the vertical blank period in nanoseconds.
+    fn Period(self) u32 {
+        if self.mode.Refresh == 0 return 16666666
+        1000000000 / self.mode.Refresh
+    }
+
+    // Returns how many planes a present can fill.
+    fn Planes(self) u64 {
+        self.planeCount
+    }
+
+    fn planeWord(self, plane u64, word u64) u32 {
+        self.planes.Word32((plane * planeWords() + word) * 4)
+    }
+
+    fn bufferWord(self, entry u64, word u64) u32 {
+        self.buffers.Word32((entry * bufferWords() + word) * 4)
+    }
+
+    fn setBufferWord(&self, entry u64, word u64, value u32) void {
+        self.buffers.SetWord32((entry * bufferWords() + word) * 4, value)
+    }
+
+    fn find(self, owner u32, slot u32) Result<u64, i32> {
+        var entry u64 = 0
+        while entry < bufferRoom() {
+            if self.bufferWord(entry, 7) == 1 && self.bufferWord(entry, 0) == owner &&
+                self.bufferWord(entry, 1) == slot {
+                return .Ok(entry)
+            }
+            entry += 1
+        }
+        .Err(2)
+    }
+
+    fn free(self) Result<u64, i32> {
+        var entry u64 = 0
+        while entry < bufferRoom() {
+            if self.bufferWord(entry, 7) == 0 return .Ok(entry)
+            entry += 1
+        }
+        .Err(28)
+    }
+
+    fn release(&self, entry u64) void {
+        drm.RemoveFramebuffer(self.card, self.bufferWord(entry, 2))
+        drm.CloseHandle(self.card, self.bufferWord(entry, 3))
+        self.setBufferWord(entry, 7, 0)
+    }
+
+    // Lets go of the framebuffer of one slot of `owner`.
+    fn Forget(&self, owner u32, slot u32) void {
+        match self.find(owner, slot) {
+            Ok(entry): self.release(entry)
+            Err(error): {}
+        }
+    }
+
+    // Lets go of every framebuffer of `owner`.
+    fn ForgetOwner(&self, owner u32) void {
+        var entry u64 = 0
+        while entry < bufferRoom() {
+            if self.bufferWord(entry, 7) == 1 && self.bufferWord(entry, 0) == owner {
+                self.release(entry)
+            }
+            entry += 1
+        }
+    }
+
+    // Returns the framebuffer made for one slot of `owner`.
+    fn Lookup(self, owner u32, slot u32) Result<Imported, i32> {
+        const entry = self.find(owner, slot) else error {
+            return .Err(error)
+        }
+        .Ok(Imported {
+            Framebuffer = self.bufferWord(entry, 2)
+            Width = self.bufferWord(entry, 4)
+            Height = self.bufferWord(entry, 5)
+            Format = self.bufferWord(entry, 6)
+        })
+    }
+
+    // Makes the framebuffer of a gralloc buffer for one slot of `owner`,
+    // replacing the one it had. The caller closes the descriptor.
+    fn Import(&self, owner u32, slot u32, buffer Gralloc) bool {
+        if buffer.descriptor < 0 return false
+        self.Forget(owner, slot)
+        const entry = self.free() else error {
+            Log("no room for another buffer")
+            return false
+        }
+        const handle = drm.ImportBuffer(self.card, buffer.descriptor) else error {
+            Log("cannot import a buffer: " + format.I32(error))
+            return false
+        }
+        const plane = drm.FramebufferPlane {
+            Handle = handle
+            Pitch = buffer.stride
+            Offset = buffer.offset
+        }
+        const made = drm.AddFramebuffer(
+            self.card,
+            buffer.width,
+            buffer.height,
+            buffer.format,
+            [plane]
+        )
+        match made {
+            Ok(framebuffer): {
+                self.setBufferWord(entry, 0, owner)
+                self.setBufferWord(entry, 1, slot)
+                self.setBufferWord(entry, 2, framebuffer)
+                self.setBufferWord(entry, 3, handle)
+                self.setBufferWord(entry, 4, buffer.width)
+                self.setBufferWord(entry, 5, buffer.height)
+                self.setBufferWord(entry, 6, buffer.format)
+                self.setBufferWord(entry, 7, 1)
+                return true
+            }
+            Err(error): {
+                Log("cannot make a framebuffer: " + format.I32(error))
+                drm.CloseHandle(self.card, handle)
+                return false
+            }
+        }
+    }
+
+    // Puts a framebuffer above the ones staged before it for the next
+    // present. Returns false when every plane is taken.
+    fn Stage(&self, placement Placement) bool {
+        if self.stagedCount >= self.planeCount return false
+        const base = self.stagedCount * placementWords() * 4
+        self.staged.SetWord32(base, placement.Framebuffer)
+        self.staged.SetWord32(base + 4, placement.SourceX)
+        self.staged.SetWord32(base + 8, placement.SourceY)
+        self.staged.SetWord32(base + 12, placement.Width)
+        self.staged.SetWord32(base + 16, placement.Height)
+        self.staged.SetWord32(base + 20, wordOf(placement.X))
+        self.staged.SetWord32(base + 24, wordOf(placement.Y))
+        self.staged.SetWord32(base + 28, wordOf(placement.Fence))
+        self.stagedCount += 1
+        true
+    }
+
+    // Drops the staged placements and closes their fences.
+    fn Unstage(&self) void {
+        var index u64 = 0
+        while index < self.stagedCount {
+            const fence = signedOfWord(self.staged.Word32((index * placementWords() + 7) * 4))
+            if fence >= 0 {
+                linux.CloseDescriptor(fence)
+            }
+            index += 1
+        }
+        self.stagedCount = 0
+    }
+
+    fn stagedWord(self, index u64, word u64) u32 {
+        self.staged.Word32((index * placementWords() + word) * 4)
+    }
+
+    fn place(self, &atomic drm.Atomic, plane u64) void {
+        const id = self.planeWord(plane, 0)
+        const width = u64.From(self.stagedWord(plane, 3))
+        const height = u64.From(self.stagedWord(plane, 4))
+        const x = signedOfWord(self.stagedWord(plane, 5))
+        const y = signedOfWord(self.stagedWord(plane, 6))
+        atomic.Set(id, self.planeWord(plane, 1), u64.From(self.stagedWord(plane, 0)))
+        atomic.Set(id, self.planeWord(plane, 2), u64.From(self.crtcId))
+        atomic.Set(id, self.planeWord(plane, 3), u64.From(self.stagedWord(plane, 1)) << 16)
+        atomic.Set(id, self.planeWord(plane, 4), u64.From(self.stagedWord(plane, 2)) << 16)
+        atomic.Set(id, self.planeWord(plane, 5), width << 16)
+        atomic.Set(id, self.planeWord(plane, 6), height << 16)
+        atomic.Set(id, self.planeWord(plane, 7), propertyValue(x))
+        atomic.Set(id, self.planeWord(plane, 8), propertyValue(y))
+        atomic.Set(id, self.planeWord(plane, 9), width)
+        atomic.Set(id, self.planeWord(plane, 10), height)
+        const fence = signedOfWord(self.stagedWord(plane, 7))
+        if fence >= 0 && self.planeWord(plane, 11) != 0 {
+            atomic.Set(id, self.planeWord(plane, 11), propertyValue(fence))
+        }
+        if self.planeWord(plane, 12) != 0 {
+            atomic.Set(id, self.planeWord(plane, 12), plane)
+        }
+    }
+
+    fn crtcActive(self) bool {
+        const properties = drm.ReadProperties(self.card, self.crtcId, drm.CrtcObject()) else error {
+            return true
+        }
+        var index u32 = 0
+        while index < properties.Count() {
+            if properties.Id(index) == self.active {
+                return properties.Value(index) != 0
+            }
+            index += 1
+        }
+        true
+    }
+
+    fn clear(self, &atomic drm.Atomic, plane u64) void {
+        const id = self.planeWord(plane, 0)
+        atomic.Set(id, self.planeWord(plane, 1), 0)
+        atomic.Set(id, self.planeWord(plane, 2), 0)
+    }
+
+    // Shows the staged placements, bottom first, and returns the fence
+    // that signals once they are on screen, or -1 when it failed. The
+    // kernel waits on the fences of the placements; they are closed here.
+    fn Present(&self) i32 {
+        if self.stagedCount == 0 return -1
+        discard drm.WaitFence(self.lastFence, 100)
+        var atomic = drm.NewAtomic()
+        var flags = drm.Nonblocking()
+        if !self.configured {
+            atomic.Set(self.crtcId, self.active, 1)
+            atomic.Set(self.crtcId, self.modeProperty, u64.From(self.blob))
+            atomic.Set(self.connector, self.connectorCrtc, u64.From(self.crtcId))
+            flags = drm.AllowModeset()
+        }
+        var plane u64 = 0
+        while plane < self.stagedCount {
+            self.place(&atomic, plane)
+            plane += 1
+        }
+        while plane < self.shown {
+            self.clear(&atomic, plane)
+            plane += 1
+        }
+        const count = self.stagedCount
+        var shown = atomic.CommitWithFence(self.card, flags, self.crtcId, self.fenceProperty)
+        match shown {
+            Ok(fence): {}
+            Err(error): {
+                if error == 16 {
+                    const waiting = flags & ~drm.Nonblocking()
+                    shown = atomic.CommitWithFence(
+                        self.card, waiting, self.crtcId, self.fenceProperty)
+                }
+            }
+        }
+        match shown {
+            Ok(fence): {}
+            Err(error): {
+                if self.configured && !self.crtcActive() {
+                    Log("display switched off by another client, switching it back on")
+                    atomic.Set(self.crtcId, self.active, 1)
+                    atomic.Set(self.crtcId, self.modeProperty, u64.From(self.blob))
+                    atomic.Set(self.connector, self.connectorCrtc, u64.From(self.crtcId))
+                    shown = atomic.CommitWithFence(
+                        self.card, drm.AllowModeset(), self.crtcId, self.fenceProperty)
+                }
+            }
+        }
+        self.Unstage()
+        match shown {
+            Ok(fence): {
+                self.configured = true
+                if count != self.shown {
+                    Log("planes in use: " + format.U64(count))
+                }
+                self.shown = count
+                if self.lastFence >= 0 {
+                    linux.CloseDescriptor(self.lastFence)
+                }
+                self.lastFence = fence
+                return fence
+            }
+            Err(error): {
+                Log("commit refused: " + format.I32(error))
+                return -1
+            }
+        }
+    }
+}
+
+fn propertyOf(card i32, object u32, kind u32, name String) Result<u32, String> {
+    const id = drm.FindProperty(card, object, kind, name)
+    if id == 0 return .Err("no property " + name)
+    .Ok(id)
+}
+
+fn planeType(card i32, plane u32) u64 {
+    const listed = drm.ReadProperties(card, plane, drm.PlaneObject()) else error {
+        return 0
+    }
+    var index u32 = 0
+    while index < listed.Count() {
+        match drm.PropertyName(card, listed.Id(index)) {
+            Ok(name): {
+                if name == "type" return listed.Value(index)
+            }
+            Err(error): {}
+        }
+        index += 1
+    }
+    0
+}
+
+struct found {
+    connector u32
+    crtc u32
+    crtcIndex u32
+    mode drm.ModeInfo
+}
+
+fn crtcOf(card i32, resources drm.Resources, encoder u32) u32 {
+    match drm.EncoderCrtc(card, encoder) {
+        Ok(current): {
+            if current != 0 return current
+        }
+        Err(error): {}
+    }
+    resources.Crtc(0)
+}
+
+fn findOutput(card i32) Result<found, String> {
+    const resources = drm.ReadResources(card) else error {
+        return .Err("cannot read the card: " + format.I32(error))
+    }
+    var index u32 = 0
+    while index < resources.ConnectorCount() {
+        const id = resources.Connector(index)
+        index += 1
+        const connector = drm.ReadConnector(card, id) else error {
+            continue
+        }
+        if !connector.Connected() continue
+        const crtc = crtcOf(card, resources, connector.Encoder())
+        var position u32 = 0
+        while position < resources.CrtcCount() {
+            if resources.Crtc(position) != crtc {
+                position += 1
+                continue
+            }
+            match connector.PreferredMode() {
+                Some(mode): {
+                    return .Ok(found {
+                        connector = id
+                        crtc = crtc
+                        crtcIndex = position
+                        mode = mode
+                    })
+                }
+                None: {}
+            }
+            position += 1
+        }
+    }
+    .Err("no connected screen")
+}
+
+// Writes a plane and the properties a commit sets on it into row `row`
+// of the plane table.
+fn recordPlane(card i32, id u32, row u64, &table linux.Scratch) Result<void, String> {
+    const names = planePropertyNames()
+    table.SetWord32(row * planeWords() * 4, id)
+    var word usize = 1
+    while word < 13 {
+        const property = drm.FindProperty(card, id, drm.PlaneObject(), names[word])
+        if property == 0 && word < 11 {
+            return .Err("no property " + names[word])
+        }
+        table.SetWord32((row * planeWords() + u64.From(word)) * 4, property)
+        word += 1
+    }
+    .Ok
+}
+
+// Reports whether plane `id` can show on the CRTC at `crtcIndex` and is a
+// primary plane exactly when `primary` asks for one.
+fn planeFits(card i32, id u32, crtcIndex u32, primary bool) bool {
+    const plane = drm.ReadPlane(card, id) else error {
+        return false
+    }
+    if (plane.PossibleCrtcs & (1 << crtcIndex)) == 0 return false
+    (planeType(card, id) == 1) == primary
+}
+
+// Fills the plane table with every plane of the CRTC, primary first, and
+// returns how many there are.
+fn readPlanes(card i32, crtcIndex u32, &table linux.Scratch) Result<u64, String> {
+    const planes = drm.ReadPlanes(card) else error {
+        return .Err("cannot read the planes: " + format.I32(error))
+    }
+    var count u64 = 0
+    for primary in [true, false] {
+        var index u32 = 0
+        while index < planes.Count() && count < planeRoom() {
+            const id = planes.At(index)
+            index += 1
+            if !planeFits(card, id, crtcIndex, primary) continue
+            recordPlane(card, id, count, &table) else error {
+                return .Err(error)
+            }
+            count += 1
+        }
+    }
+    if count == 0 return .Err("no planes")
+    .Ok(count)
+}
+
+// Opens the card, takes it as DRM master with atomic commits, and finds
+// the screen and its planes.
+fn OpenScreen(path String) Result<own Screen, String> {
+    const file = linux.Open(path, .ReadWrite) else error {
+        return .Err("cannot open " + path)
+    }
+    const card = file.Descriptor()
+    match drm.SetMaster(card) {
+        Ok: {}
+        Err(error): Log("display master refused: " + format.I32(error))
+    }
+    drm.SetClientCapability(card, drm.UniversalPlanes(), 1) else error {
+        return .Err("no universal planes")
+    }
+    drm.SetClientCapability(card, drm.AtomicCapability(), 1) else error {
+        return .Err("no atomic commits")
+    }
+    const output = findOutput(card) else error {
+        return .Err(error)
+    }
+    const crtc = drm.CrtcObject()
+    const active = propertyOf(card, output.crtc, crtc, "ACTIVE") else error {
+        return .Err(error)
+    }
+    const modeProperty = propertyOf(card, output.crtc, crtc, "MODE_ID") else error {
+        return .Err(error)
+    }
+    const fenceProperty = propertyOf(card, output.crtc, crtc, "OUT_FENCE_PTR") else error {
+        return .Err(error)
+    }
+    const connectorCrtc = propertyOf(
+        card,
+        output.connector,
+        drm.ConnectorObject(),
+        "CRTC_ID"
+    ) else error {
+        return .Err(error)
+    }
+    const planesMade = linux.NewScratch(planeRoom() * planeWords() * 4) else error {
+        return .Err("out of memory")
+    }
+    var planes = planesMade
+    const planeCount = readPlanes(card, output.crtcIndex, &planes) else error {
+        return .Err(error)
+    }
+    const blob = drm.ModeBlob(card, output.mode) else error {
+        return .Err("cannot store the mode: " + format.I32(error))
+    }
+    const buffers = linux.NewScratch(bufferRoom() * bufferWords() * 4) else error {
+        return .Err("out of memory")
+    }
+    const staged = linux.NewScratch(planeRoom() * placementWords() * 4) else error {
+        return .Err("out of memory")
+    }
+    .Ok(own Screen {
+        file = file
+        card = card
+        connector = output.connector
+        crtcId = output.crtc
+        mode = output.mode
+        blob = blob
+        active = active
+        modeProperty = modeProperty
+        fenceProperty = fenceProperty
+        connectorCrtc = connectorCrtc
+        planes = planes
+        planeCount = planeCount
+        buffers = buffers
+        staged = staged
+        stagedCount = 0
+        shown = 0
+        configured = false
+        lastFence = -1
+    })
+}
