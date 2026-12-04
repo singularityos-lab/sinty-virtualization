@@ -1,9 +1,11 @@
 package virtualization
 
 // Input from the host for the Sinty input device: a contact on the
-// screen, with `X` and `Y` from 0 to 65535, or a key by its Linux code.
+// screen or on head `Head`, with `X` and `Y` from 0 to 65535, or a key by
+// its Linux code.
 struct InputReport {
     Touch bool
+    Head u32
     X u32
     Y u32
     Down bool
@@ -18,19 +20,29 @@ fn inputDeviceKeyboard() u64 {
     1
 }
 
+// The device a contact on head `head` comes from.
+fn touchDeviceOf(head u32) u64 {
+    if head == 0 return inputDeviceTouch()
+    inputDeviceKeyboard() + u64.From(head)
+}
+
 fn inputBacklogLimit() u64 {
     1024
 }
 
 // The Sinty input device, the same on every architecture: a direct
-// multi-touch screen and a keyboard. The driver gives it a ring of 8-byte
-// entries in guest memory; each entry holds the device, the Linux event
-// type, code and value, so the driver hands it to its input layer as is.
+// multi-touch screen, a keyboard and a direct multi-touch screen for
+// every head of the display but the first. The driver gives it a ring of
+// 8-byte entries in guest memory; each entry holds the device, the Linux
+// event type, code and value, so the driver hands it to its input layer
+// as is. Device 0 is the screen's touchscreen, 1 the keyboard, 1 + n the
+// touchscreen of head n.
 //
 // Registers, 32 bits each: 0 version, 4 features (bit 0 touchscreen,
-// bit 1 keyboard), 8 and 12 ring address, 16 ring entries, 20 control
-// (bit 0 enabled), 24 producer, 28 consumer, 32 status (bit 0 events
-// written, cleared by reading), 36 touch slots.
+// bit 1 keyboard, bit 2 touchscreens for the heads), 8 and 12 ring
+// address, 16 ring entries, 20 control (bit 0 enabled), 24 producer, 28
+// consumer, 32 status (bit 0 events written, cleared by reading), 36
+// touch slots, 40 heads with a touchscreen, the screen included.
 struct SintyInput {
     ram Ram
     machine Machine
@@ -42,7 +54,7 @@ struct SintyInput {
     consumer u32
     status u32
     asserted bool
-    touching bool
+    touching [8]bool
     contact u32
     backlog Block
     first u64
@@ -51,7 +63,7 @@ struct SintyInput {
     fn Read(&self, offset u64, size u64) u64 {
         discard size
         if offset == 0 return 1
-        if offset == 4 return 3
+        if offset == 4 return 7
         if offset == 8 return u64.From(lowHalf(self.ring))
         if offset == 12 return u64.From(highHalf(self.ring))
         if offset == 16 return u64.From(self.entries)
@@ -59,6 +71,7 @@ struct SintyInput {
         if offset == 24 return u64.From(self.producer)
         if offset == 28 return u64.From(self.consumer)
         if offset == 36 return 10
+        if offset == 40 return u64.From(displayHeads())
         if offset != 32 return 0
         const value = u64.From(self.status)
         self.status = 0
@@ -109,9 +122,11 @@ struct SintyInput {
             self.Flush()
             return
         }
-        if !self.touching && !report.Down return
-        const touch = inputDeviceTouch()
-        if report.Down && !self.touching {
+        if report.Head >= displayHeads() return
+        const head = usize.From(report.Head)
+        if !self.touching[head] && !report.Down return
+        const touch = touchDeviceOf(report.Head)
+        if report.Down && !self.touching[head] {
             self.contact = (self.contact + 1) % 65536
             self.push(touch, 3, 47, 0)
             self.push(touch, 3, 57, self.contact)
@@ -129,7 +144,7 @@ struct SintyInput {
             self.push(touch, 1, 330, 0)
         }
         self.push(touch, 0, 0, 0)
-        self.touching = report.Down
+        self.touching[head] = report.Down
         self.Flush()
     }
 
@@ -191,7 +206,7 @@ fn NewSintyInput(machine Machine, ram Ram, line u32) SintyInput {
         consumer = 0
         status = 0
         asserted = false
-        touching = false
+        touching = [false, false, false, false, false, false, false, false]
         contact = 0
         backlog = NewBlock(inputBacklogLimit() * 8)
         first = 0

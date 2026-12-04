@@ -3,6 +3,7 @@ name sinty.composer
 version 0.1.0
 language 1
 source src
+test_source tests
 target linux
 dependency androidlog ^0.1.0 registry foundation
 dependency binder ^0.1.1 registry foundation

@@ -143,6 +143,10 @@ fn Run($config own Config) i32 {
         sender as hostTaskSender
         receiver as hostTaskReceiver
     } = channel<TaskMessage>(64)
+    const Channel {
+        sender as headSender
+        receiver as headReceiver
+    } = channel<HeadRequest>(16)
     var recording = ""
     if parsed.Control != "" {
         recording = parsed.Control + "/playback.raw"
@@ -169,7 +173,8 @@ fn Run($config own Config) i32 {
     },
             $frameSender,
             $guestTaskSender,
-            $hostTaskReceiver
+            $hostTaskReceiver,
+            $headReceiver
         ))
     var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0
@@ -203,7 +208,8 @@ fn Run($config own Config) i32 {
         $resumeSender,
         $frameReceiver,
         $guestTaskReceiver,
-        $hostTaskSender
+        $hostTaskSender,
+        $headSender
     )
     const code = $driving.wait()
     leave(code)
@@ -397,7 +403,8 @@ task drive(
     $resumes Sender<bool>,
     $frames Receiver<DisplayFrame>,
     $guestTasks Receiver<TaskMessage>,
-    $hostTasks Sender<TaskMessage>
+    $hostTasks Sender<TaskMessage>,
+    $heads Sender<HeadRequest>
 ) i32 {
     var shown = window
     var driver = control
@@ -410,7 +417,6 @@ task drive(
     }
     const scratch = NewBlock(4096)
     var composed = frameDamage { first = 0 last = 0 any = false }
-    var desk = NewDesk(shown.Width(), shown.Height())
     while true {
         select {
             const exit = exits.receive(): {
@@ -455,17 +461,11 @@ task drive(
                 discard resumed
             }
             const frame = frames.receive(): {
-                composed = withRows(composed, frame.First, frame.Last)
+                composed = takeFrame(&shown, composed, frame)
             }
             const message = guestTasks.receive(): {
                 driver.Record(message)
-                match arrange(&desk, &shown, message) {
-                    Some(command): {
-                        const sent = hostTasks.send(command)
-                        discard sent
-                    }
-                    None: {}
-                }
+                headLeft(&shown, message)
             }
             timeout 16.milliseconds: {}
             else error: {
@@ -486,9 +486,17 @@ task drive(
         var commanding = true
         while commanding {
             match nextCommand(&driver, &shown) {
-                Some(command): {
-                    const sent = hostTasks.send(command)
-                    discard sent
+                Some(asked): {
+                    var command = asked
+                    const request = headFor(&shown, &command)
+                    if request.Head != 0 {
+                        const plugging = heads.send(request)
+                        discard plugging
+                        if request.Width != 0 {
+                            const sent = hostTasks.send(command)
+                            discard sent
+                        }
+                    }
                 }
                 None: {
                     commanding = false
@@ -512,88 +520,87 @@ task drive(
     0
 }
 
-// Opens a window for a task the first time the guest shows it, in a cell
-// of the desk, and returns the command that places the task there;
-// closes the window of a task the guest closed. Tasks that never come to
-// the front, as those the system keeps in the background, get none.
-fn arrange(&desk Desk, &shown Window, message TaskMessage) Option<TaskMessage> {
-    if message.Kind == taskClosed() {
-        desk.Release(message.Task)
-        if shown.HasTask(message.Task) {
-            say("task " + format.U32(message.Task) + " closed its window")
-        }
-        shown.CloseTask(message.Task)
-        return .None
+// Asks for the head the guest left without tasks to be closed, as if its
+// window had been.
+fn headLeft(&shown Window, message TaskMessage) void {
+    if message.Kind == taskShownOn() {
+        say("task " + format.U32(message.Task) + " shows on head " + format.I32(message.X))
+        return
     }
-    if message.Kind == taskBounds() {
-        if shown.MoveTask(message.Task, message.X, message.Y, message.Width, message.Height) {
-            const area = format.I32(message.Width) + "x" + format.I32(message.Height)
-            say("task " + format.U32(message.Task) + " shows " + area)
-        }
-        return .None
+    if message.Kind != taskHeadEmptied() return
+    const head = u32.From(message.X) else error {
+        return
     }
-    if message.Kind != taskShown() || !shown.active || shown.HasTask(message.Task) return .None
-    const free = desk.Take(message.Task)
-    var placed = Placement {
-        Id = message.Task
-        Title = taskTitle(message.Text)
-        AppId = "sinty-virtualization." + packageOf(message.Text)
-        X = 0
-        Y = 0
-        Width = 0
-        Height = 0
-    }
-    match free {
-        Some(cell): {
-            placed.X = cell.X
-            placed.Y = cell.Y
-            placed.Width = cell.Width
-            placed.Height = cell.Height
-        }
-        None: {
-            return .None
-        }
-    }
-    if !shown.OpenTask(placed) {
-        desk.Release(message.Task)
-        return .None
-    }
-    say("task " + format.U32(message.Task) + " has a window showing " + areaOf(placed))
-    .Some(TaskMessage {
-        Kind = taskPlace()
-        Task = message.Task
-        X = signed32Of(placed.X)
-        Y = signed32Of(placed.Y)
-        Width = signed32Of(placed.Width)
-        Height = signed32Of(placed.Height)
-        Flags = 0
-        Text = ""
-    })
-}
-
-fn areaOf(placed Placement) String {
-    const size = format.U32(placed.Width) + "x" + format.U32(placed.Height)
-    size + " at " + format.U32(placed.X) + "," + format.U32(placed.Y)
-}
-
-fn taskTitle(component String) String {
-    if component == "" return "Android"
-    text.Copy(component)
-}
-
-// Returns the package of a component written package/activity.
-fn packageOf(component String) String {
-    match text.Find(component, "/") {
-        Some(at): match text.Slice(component, 0, at) {
-            Ok(found): found
-            Err(error): "android"
-        }
-        None: "android"
-    }
+    if !shown.HasHead(head) return
+    say("head " + format.U32(head) + " has no app left")
+    shown.AskCloseHead(head)
 }
 
 // Returns the next command for the guest's tasks: one of the control
 // directory's first, then one of the windows.
+// Shows a frame of a head in its window, or adds the rows a frame of the
+// screen changed to those still to show.
+fn takeFrame(&shown Window, composed frameDamage, frame DisplayFrame) frameDamage {
+    if frame.Head == 0 return withRows(composed, frame.First, frame.Last)
+    shown.ShowHead(frame.Head, frame.Buffer)
+    composed
+}
+
+// The size a new app window opens at.
+fn headWidth() u32 {
+    960
+}
+
+fn headHeight() u32 {
+    640
+}
+
+// Gives a launch a head of its own: opens a window for a free head,
+// names the head in the command and returns the request that plugs it
+// in; returns the request that unplugs the head of a closed window. A
+// request for head 0, which is never plugged, means nothing to do.
+fn headFor(&shown Window, &command TaskMessage) HeadRequest {
+    const none = HeadRequest { Head = 0 Width = 0 Height = 0 Pixels = 0 Size = 0 }
+    if command.Kind == taskCloseHead() {
+        const head = u32.From(command.X) else error {
+            return none
+        }
+        if head == 0 || head >= displayHeads() return none
+        shown.CloseHead(head)
+        return HeadRequest { Head = head Width = 0 Height = 0 Pixels = 0 Size = 0 }
+    }
+    if command.Kind != taskLaunch() || !shown.active return none
+    var head u32 = 1
+    while head < displayHeads() {
+        if !shown.HasHead(head) {
+            const title = text.Copy(command.Text)
+            const app = "sinty-virtualization." + command.Text
+            var memory = emptyBlock()
+            match shown.OpenHead(head, title, app, headWidth(), headHeight()) {
+                Some(opened): {
+                    memory = opened
+                }
+                None: {
+                    say("no window is free for " + command.Text)
+                    return none
+                }
+            }
+            command.X = signed32Of(head)
+            say(command.Text + " goes on head " + format.U32(head))
+            return HeadRequest {
+                Head = head
+                Width = headWidth()
+                Height = headHeight()
+                Pixels = pointerAddress(memory.base)
+                Size = memory.size
+            }
+        }
+        head += 1
+    }
+    say("no head is free for " + command.Text)
+    none
+}
+
 fn nextCommand(&driver Control, &shown Window) Option<TaskMessage> {
     match driver.TakeCommand() {
         Some(command): .Some(command)

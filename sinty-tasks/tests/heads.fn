@@ -1,0 +1,33 @@
+package sinty.tasks
+
+test "the display of a head is found by its name" {
+    const output = "Display id 0: DisplayInfo{\"Built-in Screen\", displayId 0}\n" +
+        "Display id 4: DisplayInfo{\"Sinty 2\", displayId 4, real 960 x 640}\n" +
+        "Display id 12: DisplayInfo{\"Sinty 1\", displayId 12, address {port=0}}\n" +
+        "Display id 13: DisplayInfo{\"Sinty 11\", displayId 13}\n"
+    expect(displayOfHead(output, 2) == 4)
+    expect(displayOfHead(output, 1) == 12)
+    expect(displayOfHead(output, 3) == -1)
+    expect(displayOfHead("", 1) == -1)
+}
+
+test "a head is empty once the last task on it is gone" {
+    var heads = NewHeads()
+    heads.SetDisplay(1, 5)
+    heads.SetDisplay(2, 6)
+    expect(heads.HeadOf(6) == 2)
+    expect(heads.HeadOf(0) == 0)
+    expect(heads.HeadOf(9) == 0)
+    heads.Track(30, 1)
+    heads.Track(31, 1)
+    heads.Track(32, 2)
+    expect(heads.Forget(30) == 1)
+    expect(heads.Holds(1))
+    expect(heads.Forget(31) == 1)
+    expect(!heads.Holds(1))
+    expect(heads.Holds(2))
+    expect(heads.Forget(99) == 0)
+    heads.Track(32, 1)
+    expect(!heads.Holds(2))
+    expect(heads.Holds(1))
+}

@@ -30,32 +30,18 @@ fn removeTaskCall() u32 {
     21
 }
 
-fn setFocusedTaskCall() u32 {
-    19
-}
-
 fn registerListenerCall() u32 {
     45
 }
 
-fn taskBoundsCall() u32 {
-    31
+fn setRemoveContentModeCall() u32 {
+    103
 }
 
-fn resizeTaskCall() u32 {
-    48
-}
-
-fn setWindowingModeCall() u32 {
-    101
-}
-
-fn freeform() i32 {
-    5
-}
-
-fn taskCreated() u32 {
-    9
+// The mode that makes Android end the tasks of a display that goes away
+// instead of moving them to the screen.
+fn destroyContent() i32 {
+    2
 }
 
 fn taskRemoved() u32 {
@@ -66,12 +52,12 @@ fn taskMovedToFront() u32 {
     11
 }
 
-fn taskFocusChanged() u32 {
-    21
+fn backPressedOnTaskRoot() u32 {
+    16
 }
 
-fn taskMovedToBack() u32 {
-    23
+fn taskDisplayChanged() u32 {
+    17
 }
 
 fn binderToken() u64 {
@@ -82,10 +68,12 @@ fn cardToken() u64 {
     2
 }
 
-// Hears the task changes of ActivityTaskManager and tells the monitor.
+// Hears the task changes of ActivityTaskManager, follows the tasks of
+// the apps on the heads and tells the monitor when a head has none left.
 struct Listener implements binder.Service {
     card i32
     manager u32
+    heads Heads
 
     fn Transact(
         &self,
@@ -95,106 +83,93 @@ struct Listener implements binder.Service {
         &process binder.Process
     ) bool {
         if !data.InterfaceToken(listenerDescriptor()) return false
-        if call.Code == taskCreated() {
+        if call.Code == taskMovedToFront() {
+            const running = runningTask(&data)
+            const head = self.heads.HeadOf(running.Display)
+            if head == 0 return true
+            self.moved(running.Id, head)
+            self.tell(shownOn(), running.Id, head, FindComponent(&data))
+            return true
+        }
+        if call.Code == taskDisplayChanged() {
             const id = data.Int32()
-            var component = ""
-            if data.Int32() != 0 {
-                component = data.String16() + "/" + data.String16()
-            }
-            self.tell(opened(), id, 0, component)
+            self.moved(id, self.heads.HeadOf(data.Int32()))
             return true
         }
         if call.Code == taskRemoved() {
-            self.tell(closed(), data.Int32(), 0, "")
+            self.moved(data.Int32(), 0)
             return true
         }
-        if call.Code == taskFocusChanged() {
-            const id = data.Int32()
-            var flags u32 = 0
-            if data.Bool() {
-                flags = 1
+        if call.Code == backPressedOnTaskRoot() {
+            const running = runningTask(&data)
+            if self.heads.HeadOf(running.Display) != 0 {
+                self.remove(&process, running.Id)
             }
-            self.tell(focused(), id, flags, "")
-            if flags == 1 {
-                self.report(&process, id)
-            }
-            return true
-        }
-        if call.Code == taskMovedToFront() {
-            const id = runningTask(&data)
-            const component = FindComponent(&data)
-            if component != "" && component == homeComponent(&process, &self) {
-                Log("task " + format.I32(id) + " is the home screen")
-                return true
-            }
-            if text.StartsWith(component, systemInterface()) {
-                Log("task " + format.I32(id) + " belongs to the system interface")
-                return true
-            }
-            self.tell(front(), id, 0, component)
-            self.report(&process, id)
-            return true
-        }
-        if call.Code == taskMovedToBack() {
-            self.tell(back(), runningTask(&data), 0, "")
         }
         true
     }
 
-    // Tells the monitor where task `id` is on the guest screen, as the
-    // guest may move a task after it was placed.
-    fn report(&self, &process binder.Process, id i32) void {
-        if self.manager == 0 return
+    // Notes that task `id` is now on head `head`, 0 for none, and tells
+    // the monitor when the head it left has no task anymore.
+    fn moved(&self, id i32, head u32) void {
+        const left = self.heads.Forget(id)
+        if head != 0 {
+            self.heads.Track(id, head)
+        }
+        if left == 0 || left == head || self.heads.Holds(left) return
+        self.tell(headEmptied(), 0, left, "")
+    }
+
+    // Ends task `id`: an app whose first screen is left with back is
+    // closed, as the head would show nothing behind it.
+    fn remove(&self, &process binder.Process, id i32) void {
         var parcel = binder.NewParcel()
         parcel.InterfaceToken(managerDescriptor())
         parcel.Int32(id)
-        const reply = process.Call(self.manager, taskBoundsCall(), parcel, &self) else error {
-            return
+        const manager = self.manager
+        if invoke(&process, &self, manager, removeTaskCall(), parcel, "removeTask") {
+            Log("task " + format.I32(id) + " removed")
         }
-        var data = reply.Data
-        const exception = data.Int32()
-        const present = data.Int32()
-        const left = data.Int32()
-        const top = data.Int32()
-        const right = data.Int32()
-        const bottom = data.Int32()
-        process.Done(reply)
-        if reply.Status != 0 || exception != 0 || present == 0 || right <= left return
-        Send(self.card, Message {
-            Kind = bounds()
-            Task = id
-            X = left
-            Y = top
-            Width = right - left
-            Height = bottom - top
-            Flags = 0
-            Text = ""
-        })
     }
 
-    fn tell(self, kind u32, id i32, flags u32, detail String) void {
-        Log("task " + format.I32(id) + " event " + format.U32(kind) + " " + detail)
+    fn tell(self, kind u32, id i32, head u32, detail String) void {
+        Log("task " + format.I32(id) + " event " + format.U32(kind) + " head " + format.U32(head))
         Send(self.card, Message {
             Kind = kind
             Task = id
-            X = 0
+            X = signedHead(head)
             Y = 0
             Width = 0
             Height = 0
-            Flags = flags
+            Flags = 0
             Text = text.Copy(detail)
         })
     }
 }
 
-// Reads the task id of the RunningTaskInfo at the reader's position: it
-// is written after a null mark, the id the class still carries and the
-// user id.
-fn runningTask(&data binder.Reader) i32 {
-    if data.Int32() == 0 return -1
+fn signedHead(head u32) i32 {
+    match i32.From(head) {
+        Ok(value): value
+        Err(error): 0
+    }
+}
+
+// The task and the display a RunningTaskInfo names.
+struct taskPlace {
+    Id i32
+    Display i32
+}
+
+// Reads the task id and display of the RunningTaskInfo at the reader's
+// position: a null mark, the id the class still carries, the user id,
+// the task id, the effective uid and the display id.
+fn runningTask(&data binder.Reader) taskPlace {
+    if data.Int32() == 0 return taskPlace { Id = -1 Display = -1 }
     discard data.Int32()
     discard data.Int32()
-    data.Int32()
+    const id = data.Int32()
+    discard data.Int32()
+    taskPlace { Id = id Display = data.Int32() }
 }
 
 // Finds the service called `name` and keeps a handle to it.
@@ -283,68 +258,16 @@ fn connect(&process binder.Process, &listener Listener) Result<u32, String> {
     .Err("ActivityTaskManager did not take the listener")
 }
 
-// Lets every task of the default display be a free window, waiting for
-// the window manager while the system server starts it.
-fn makeFreeform(&process binder.Process, &listener Listener) void {
-    var tries = 0
-    while tries < 600 {
-        match find(&process, &listener, "window") {
-            Ok(window): {
-                var parcel = binder.NewParcel()
-                parcel.InterfaceToken(windowDescriptor())
-                parcel.Int32(0)
-                parcel.Int32(freeform())
-                const what = "setWindowingMode"
-                if invoke(&process, &listener, window, setWindowingModeCall(), parcel, what) {
-                    Log("display 0 is freeform")
-                }
-                return
-            }
-            Err(error): {}
-        }
-        linux.Pause(500)
-        tries += 1
+// Carries out a command of the monitor.
+fn obey(&process binder.Process, &listener Listener, command Message) void {
+    if command.Kind != launchApp() return
+    const head = u32.From(command.X) else error {
+        return
     }
-    Log("the window manager did not appear")
+    discard launch(&process, &listener, command.Text, head)
 }
 
-// Carries out a command of the monitor about a task.
-fn obey(&process binder.Process, &listener Listener, manager u32, command Message) void {
-    var parcel = binder.NewParcel()
-    parcel.InterfaceToken(managerDescriptor())
-    parcel.Int32(command.Task)
-    if command.Kind == placeTask() {
-        parcel.Int32(1)
-        parcel.Int32(command.X)
-        parcel.Int32(command.Y)
-        parcel.Int32(command.X + command.Width)
-        parcel.Int32(command.Y + command.Height)
-        parcel.Int32(0)
-        if invoke(&process, &listener, manager, resizeTaskCall(), parcel, "resizeTask") {
-            Log("task " + format.I32(command.Task) + " placed")
-            listener.report(&process, command.Task)
-        }
-        return
-    }
-    if command.Kind == closeTask() {
-        if invoke(&process, &listener, manager, removeTaskCall(), parcel, "removeTask") {
-            Log("task " + format.I32(command.Task) + " removed")
-        }
-        return
-    }
-    if command.Kind == launchApp() {
-        discard launch(&process, &listener, command.Text)
-        return
-    }
-    if command.Kind == raiseTask() {
-        const what = "setFocusedTask"
-        if invoke(&process, &listener, manager, setFocusedTaskCall(), parcel, what) {
-            Log("task " + format.I32(command.Task) + " focused")
-        }
-    }
-}
-
-fn readCommands(&process binder.Process, &listener Listener, manager u32) bool {
+fn readCommands(&process binder.Process, &listener Listener) bool {
     const events = drm.ReadEvents(listener.card) else error {
         Log("cannot read the card: " + format.I32(error))
         return false
@@ -354,7 +277,7 @@ fn readCommands(&process binder.Process, &listener Listener, manager u32) bool {
         match queue.Dequeue() {
             Some(event): {
                 if event.Kind == taskEvent() {
-                    obey(&process, &listener, manager, decode(event.Body))
+                    obey(&process, &listener, decode(event.Body))
                 }
             }
             None: {
@@ -365,7 +288,7 @@ fn readCommands(&process binder.Process, &listener Listener, manager u32) bool {
     true
 }
 
-fn serve(&process binder.Process, &listener Listener, manager u32) i32 {
+fn serve(&process binder.Process, &listener Listener) i32 {
     const poller = linux.NewPoller() else error {
         Log("cannot watch: " + linux.Describe(error))
         return 4
@@ -390,7 +313,7 @@ fn serve(&process binder.Process, &listener Listener, manager u32) i32 {
             }
             discard served
         }
-        if ready.Token == cardToken() && !readCommands(&process, &listener, manager) return 6
+        if ready.Token == cardToken() && !readCommands(&process, &listener) return 6
     }
     0
 }
@@ -410,7 +333,7 @@ fn main(args [String]) i32 {
         return 1
     }
     var process = opened
-    var listener = Listener { card = card manager = 0 }
+    var listener = Listener { card = card manager = 0 heads = NewHeads() }
     const manager = connect(&process, &listener) else error {
         Log(error)
         return 2
@@ -418,6 +341,5 @@ fn main(args [String]) i32 {
     listener.manager = manager
     Log("listening")
     provision(&process, &listener)
-    makeFreeform(&process, &listener)
-    serve(&process, &listener, manager)
+    serve(&process, &listener)
 }

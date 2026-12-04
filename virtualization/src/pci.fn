@@ -228,7 +228,8 @@ task runPci(
     screen ScreenShape,
     $frames Sender<DisplayFrame>,
     $guestTasks Sender<TaskMessage>,
-    $hostTasks Receiver<TaskMessage>
+    $hostTasks Receiver<TaskMessage>,
+    $heads Receiver<HeadRequest>
 ) void {
     var bus = NewPci(3758096384, 3758112768, inputPresent, 3758129152, 3758145536)
     var display = NewSintyDisplay(machine, RamAt(layout), 19, screen.Order)
@@ -312,6 +313,7 @@ task runPci(
             const command = hostTasks.receive(): {
                 discard display.SendTask(command)
             }
+            const asked = heads.receive(): plugHead(&display, asked)
             const report = inputs.receive(): {
                 if bus.InputMaster() {
                     input.Report(report)
@@ -480,4 +482,13 @@ fn deviceAccess(
     }
     value = u64.From(bus.In(access.Port, access.Size))
     displayAnswer { Value = value Frame = .None }
+}
+
+fn plugHead(&display SintyDisplay, asked HeadRequest) void {
+    if asked.Width == 0 {
+        display.DetachHead(asked.Head)
+        return
+    }
+    const memory = Block { base = pointerAt(asked.Pixels) size = asked.Size }
+    display.AttachHead(asked.Head, asked.Width, asked.Height, memory)
 }

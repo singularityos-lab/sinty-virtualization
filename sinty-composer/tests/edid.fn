@@ -1,0 +1,23 @@
+package sinty.composer
+
+test "every head has an EDID that checksums, with its own name" {
+    var head u32 = 0
+    while head < 8 {
+        var sum u32 = 0
+        var index u64 = 0
+        while index < edidSize() {
+            sum = (sum + edidByte(head, index)) % 256
+            index += 1
+        }
+        expect(sum == 0)
+        expect(edidByte(head, 0) == 0 && edidByte(head, 1) == 255 && edidByte(head, 7) == 0)
+        expect(edidByte(head, 10) == head)
+        expect(edidByte(head, 12) == 0 && edidByte(head, 13) == 0)
+        expect(edidByte(head, 14) == 0 && edidByte(head, 15) == 0)
+        expect(edidByte(head, 57) == 252)
+        expect(edidByte(head, 59) == 83)
+        head += 1
+    }
+    expect(edidByte(0, 64) == 10)
+    expect(edidByte(3, 65) == 51)
+}

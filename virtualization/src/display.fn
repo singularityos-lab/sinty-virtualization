@@ -2,9 +2,15 @@ package virtualization
 
 import std.collections
 
+// The most heads of the Sinty display: head 0 is the screen, the others
+// show one guest display each in a window of its own.
+fn displayHeads() u32 {
+    8
+}
+
 // The most planes the Sinty display composes.
 fn displayPlanes() u64 {
-    16
+    32
 }
 
 // Bytes of one command in the ring, and of one plane in the table.
@@ -19,10 +25,30 @@ fn displayBlankPeriod() u64 {
 
 // The rows of the screen one commit changed.
 struct DisplayFrame {
+    // Holds the head the commit was for.
+    Head u32
+    // Holds which of the head's two buffers now shows the frame; the
+    // screen of head 0 has one buffer.
+    Buffer u32
     // Holds the first changed row.
     First u32
     // Holds the last changed row.
     Last u32
+}
+
+// One head besides the screen: a display the guest sees plugged in,
+// drawn by the host into two buffers in turn so the window shows one
+// while the next frame is put together in the other.
+struct Head {
+    width u32
+    height u32
+    connected bool
+    pixels Block
+    front u32
+}
+
+fn noHead() Head {
+    Head { width = 0 height = 0 connected = false pixels = emptyBlock() front = 1 }
 }
 
 // The Sinty display: planes the guest draws into its own memory, put
@@ -46,11 +72,17 @@ struct DisplayFrame {
 // tail (the guest writes the index after the last message it read).
 // Status bit 3 says the host queued messages.
 //
+// Feature bit 2 is the heads: 112 how many, 116 the head the next reads
+// are about (the guest writes it), 120 its width, 124 its height, 128 its
+// state (bit 0 plugged in), 132 the heads whose commit was shown since
+// the last read (cleared by reading). Status bit 4 says a head was
+// plugged in, unplugged or resized.
+//
 // A command is 64 bytes: 0 kind (1 set a plane, 2 clear it, 3 commit),
 // 4 plane, 8 DRM format, 12 stride, 16 width, 20 height, 24 x, 28 y (both
 // signed), 32 z, 36 page count, 40 address of the list of the buffer's
 // guest pages (64 bits each), 48 offset of the first pixel in the buffer,
-// 52 commit sequence.
+// 52 commit sequence, 56 head of the plane or of the commit.
 struct SintyDisplay {
     ram Ram
     machine Machine
@@ -79,10 +111,19 @@ struct SintyDisplay {
     inHead u32
     inTail u32
     received own collections.Queue<TaskMessage>
+    heads [8]Head
+    planeHeads [32]u32
+    selected u32
+    shownHeads u32
 
     fn Read(&self, offset u64) u32 {
         if offset == 0 return 1
-        if offset == 4 return 3
+        if offset == 4 return 7
+        if offset == 132 {
+            const value = self.shownHeads
+            self.shownHeads = 0
+            return value
+        }
         if offset == 8 {
             const value = self.status
             self.status = 0
@@ -123,6 +164,22 @@ struct SintyDisplay {
         if offset == 100 return self.inEntries
         if offset == 104 return self.inHead
         if offset == 108 return self.inTail
+        self.headRegister(offset)
+    }
+
+    fn headRegister(self, offset u64) u32 {
+        if offset == 112 return displayHeads()
+        if offset == 116 return self.selected
+        const chosen = usize.From(self.selected)
+        if self.selected == 0 {
+            if offset == 120 return self.width
+            if offset == 124 return self.height
+            if offset == 128 return 1
+            return 0
+        }
+        if offset == 120 return self.heads[chosen].width
+        if offset == 124 return self.heads[chosen].height
+        if offset == 128 && self.heads[chosen].connected return 1
         0
     }
 
@@ -149,6 +206,10 @@ struct SintyDisplay {
             return .None
         }
         if offset == 44 return self.run(value)
+        if offset == 116 {
+            self.selected = value % displayHeads()
+            return .None
+        }
         self.taskWrite(offset, value)
         .None
     }
@@ -263,9 +324,25 @@ struct SintyDisplay {
     fn command(&self, command Block) Option<DisplayFrame> {
         const kind = command.Peek32(0)
         const plane = u64.From(command.Peek32(4))
+        const head = command.Peek32(56) % displayHeads()
         if kind == 3 {
             self.sequence = command.Peek32(52)
-            const frame = self.compose()
+            var frame = DisplayFrame { Head = 0 Buffer = 0 First = 0 Last = 0 }
+            if head == 0 {
+                frame = self.compose()
+            }
+            if head != 0 {
+                match self.composeHead(head) {
+                    Some(drawn): {
+                        frame = drawn
+                    }
+                    None: {
+                        return .None
+                    }
+                }
+            }
+            const bit u32 = 1
+            self.shownHeads = self.shownHeads | (bit << head)
             self.status = self.status | 1
             self.Signal()
             return .Some(frame)
@@ -273,6 +350,7 @@ struct SintyDisplay {
         if plane >= displayPlanes() return .None
         const slot = plane * displayEntry()
         if kind == 1 {
+            self.planeHeads[usize.From(plane)] = head
             self.planes.CopyFrom(slot, command, 0, displayEntry())
             self.planes.Poke32(slot + 56, 1)
             return .None
@@ -301,14 +379,14 @@ struct SintyDisplay {
             plane += 1
         }
         if top > bottom || self.height == 0 {
-            return DisplayFrame { First = 0 Last = 0 }
+            return DisplayFrame { Head = 0 Buffer = 0 First = 0 Last = 0 }
         }
         self.clearRows(top, bottom)
         var drawn u64 = 0
         while drawn < displayPlanes() {
-            match self.lowest() {
+            match self.lowest(0) {
                 Some(next): {
-                    self.draw(next)
+                    self.draw(next, self.back, self.width, self.height)
                     self.planes.Poke32(next * displayEntry() + 60, 1)
                 }
                 None: {
@@ -323,12 +401,70 @@ struct SintyDisplay {
         const start = u64.From(top) * stride
         const length = (u64.From(bottom) - u64.From(top) + 1) * stride
         self.screen.CopyFrom(start, self.back, start, length)
-        DisplayFrame { First = top Last = bottom }
+        DisplayFrame { Head = 0 Buffer = 0 First = top Last = bottom }
+    }
+
+    // Draws every plane of `head` into the buffer the window does not
+    // show, bottom to top, and makes it the one shown. Returns none when
+    // the head is not plugged in.
+    fn composeHead(&self, head u32) Option<DisplayFrame> {
+        const chosen = usize.From(head)
+        const shown = self.heads[chosen]
+        if !shown.connected || shown.width == 0 || shown.height == 0 return .None
+        const frameSize = u64.From(shown.width) * u64.From(shown.height) * 4
+        if shown.pixels.size < frameSize * 2 return .None
+        var next u32 = 0
+        if shown.front == 0 {
+            next = 1
+        }
+        const start = u64.From(next) * frameSize
+        const canvas = Block { base = shown.pixels.At(start, frameSize) size = frameSize }
+        clearBlock(canvas)
+        var drawn u64 = 0
+        while drawn < displayPlanes() {
+            match self.lowest(head) {
+                Some(plane): {
+                    self.draw(plane, canvas, shown.width, shown.height)
+                    self.planes.Poke32(plane * displayEntry() + 60, 1)
+                }
+                None: {
+                    drawn = displayPlanes()
+                }
+            }
+            drawn += 1
+        }
+        self.unmark()
+        self.heads[chosen].front = next
+        .Some(DisplayFrame { Head = head Buffer = next First = 0 Last = shown.height - 1 })
+    }
+
+    // Plugs head `head` in at `width` by `height`, drawn into `pixels`,
+    // which holds two frames; the guest learns of it from status bit 4.
+    fn AttachHead(&self, head u32, width u32, height u32, pixels Block) void {
+        if head == 0 || head >= displayHeads() return
+        self.heads[usize.From(head)] = Head {
+            width = width
+            height = height
+            connected = true
+            pixels = pixels
+            front = 1
+        }
+        self.status = self.status | 16
+        self.Signal()
+    }
+
+    // Unplugs head `head`; its planes are shown nowhere until the guest
+    // moves them.
+    fn DetachHead(&self, head u32) void {
+        if head == 0 || head >= displayHeads() return
+        self.heads[usize.From(head)] = noHead()
+        self.status = self.status | 16
+        self.Signal()
     }
 
     // Finds the active plane not drawn yet with the lowest z, ties going
     // to the lower plane number.
-    fn lowest(self) Option<u64> {
+    fn lowest(self, head u32) Option<u64> {
         var found = Option<u64>.None
         var best u32 = 4294967295
         var plane u64 = 0
@@ -337,7 +473,8 @@ struct SintyDisplay {
             const active = self.planes.Peek32(slot + 56) == 1
             const done = self.planes.Peek32(slot + 60) == 1
             const z = self.planes.Peek32(slot + 32)
-            if active && !done && z < best {
+            const mine = self.planeHeads[usize.From(plane)] == head
+            if active && !done && mine && z < best {
                 best = z
                 found = .Some(plane)
             }
@@ -356,14 +493,14 @@ struct SintyDisplay {
 
     fn rowsOf(self, table Block, plane u64) DisplayFrame {
         const slot = plane * displayEntry()
-        const none = DisplayFrame { First = self.height Last = 0 }
-        if table.Peek32(slot + 56) != 1 return none
+        const none = DisplayFrame { Head = 0 Buffer = 0 First = self.height Last = 0 }
+        if table.Peek32(slot + 56) != 1 || self.planeHeads[usize.From(plane)] != 0 return none
         const y = signed32(table.Peek32(slot + 28))
         const high = i64.From(table.Peek32(slot + 20))
         const first = clampRow(y, self.height)
         const last = clampRow(y + high - 1, self.height)
         if y + high <= 0 || y >= i64.From(self.height) return none
-        DisplayFrame { First = first Last = last }
+        DisplayFrame { Head = 0 Buffer = 0 First = first Last = last }
     }
 
     fn clearRows(self, first u32, last u32) void {
@@ -376,7 +513,7 @@ struct SintyDisplay {
 
     // Copies one plane onto the screen, clipped to it, blending planes
     // with alpha over what is below.
-    fn draw(self, plane u64) void {
+    fn draw(self, plane u64, canvas Block, width u32, height u32) void {
         const slot = plane * displayEntry()
         const format = self.planes.Peek32(slot + 8)
         const stride = u64.From(self.planes.Peek32(slot + 12))
@@ -388,24 +525,33 @@ struct SintyDisplay {
         const list = self.planes.Peek64(slot + 40)
         const offset = u64.From(self.planes.Peek32(slot + 48))
         const kind = pixelKind(format, self.order)
-        if self.back.size == 0 return
+        if canvas.size == 0 return
         if kind == 0 || stride < unsigned(wide) * 4 return
         const left = larger64(x, 0)
-        const right = smaller64(x + wide, i64.From(self.width))
+        const right = smaller64(x + wide, i64.From(width))
         if left >= right return
         var row = larger64(y, 0)
-        const end = smaller64(y + high, i64.From(self.height))
+        const end = smaller64(y + high, i64.From(height))
         while row < end {
             const source = offset + unsigned(row - y) * stride + unsigned(left - x) * 4
-            const target = unsigned(row) * u64.From(self.width) * 4 + unsigned(left) * 4
-            self.copyRow(list, pages, source, target, unsigned(right - left) * 4, kind)
+            const target = unsigned(row) * u64.From(width) * 4 + unsigned(left) * 4
+            self.copyRow(list, pages, source, canvas, target, unsigned(right - left) * 4, kind)
             row += 1
         }
     }
 
     // Copies `length` bytes of a buffer spread over guest pages to the
     // screen a page at a time.
-    fn copyRow(self, list u64, pages u64, source u64, target u64, length u64, kind u32) void {
+    fn copyRow(
+        self,
+        list u64,
+        pages u64,
+        source u64,
+        canvas Block,
+        target u64,
+        length u64,
+        kind u32
+    ) void {
         var done u64 = 0
         while done < length {
             const at = source + done
@@ -416,7 +562,7 @@ struct SintyDisplay {
             const address = self.ram.Read64(list + page * 8)
             match self.ram.Span(address + inside, piece) {
                 Some(span): {
-                    putPixels(self.back, target + done, span, piece, kind)
+                    putPixels(canvas, target + done, span, piece, kind)
                 }
                 None: {
                     return
@@ -613,5 +759,12 @@ fn NewSintyDisplay(machine Machine, ram Ram, line u32, order PixelOrder) SintyDi
         inHead = 0
         inTail = 0
         received = collections.NewQueue<TaskMessage>()
+        heads = [noHead(), noHead(), noHead(), noHead(), noHead(), noHead(), noHead(), noHead()]
+        planeHeads = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+        selected = 0
+        shownHeads = 0
     }
 }

@@ -26,44 +26,16 @@ fn taskEvent() u32 {
     2147483648
 }
 
-fn opened() u32 {
+fn shownOn() u32 {
     1
 }
 
-fn closed() u32 {
+fn headEmptied() u32 {
     2
-}
-
-fn focused() u32 {
-    3
-}
-
-fn front() u32 {
-    4
-}
-
-fn back() u32 {
-    5
-}
-
-fn bounds() u32 {
-    6
-}
-
-fn placeTask() u32 {
-    1
-}
-
-fn closeTask() u32 {
-    2
-}
-
-fn raiseTask() u32 {
-    3
 }
 
 fn launchApp() u32 {
-    4
+    1
 }
 
 // One message of the task channel.

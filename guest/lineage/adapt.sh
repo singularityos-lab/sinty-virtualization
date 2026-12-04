@@ -79,17 +79,23 @@ if [ -s "$work/dlkm.rc" ]; then
     replace vendor /etc/init dlkm_loader_mainline.rc "$work/dlkm.rc" u:object_r:vendor_configs_file:s0 0100644
 fi
 
-freeform=
-[ -n "$tasks" ] && freeform='    <feature name="android.software.freeform_window_management" />'
 cat > "$work/features.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
     <unavailable-feature name="android.hardware.bluetooth" />
     <unavailable-feature name="android.hardware.bluetooth_le" />
-$freeform
 </permissions>
 EOF
 replace vendor /etc/permissions sinty-microvm.xml "$work/features.xml" u:object_r:vendor_configs_file:s0 0100644
+
+{
+    echo '<ports>'
+    for head in 0 1 2 3 4 5 6 7; do
+        echo "    <port display=\"$head\" input=\"sinty-input/head$head\" />"
+    done
+    echo '</ports>'
+} > "$work/ports.xml"
+replace vendor /etc input-port-associations.xml "$work/ports.xml" u:object_r:vendor_configs_file:s0 0100644
 
 if [ -n "$composer" ]; then
     service=android.hardware.composer.hwc3-service.sinty
@@ -114,6 +120,11 @@ EOF
 </manifest>
 EOF
     replace vendor /etc/vintf/manifest hwc3-sinty.xml "$work/composer.xml" u:object_r:vendor_configs_file:s0 0100644
+    rule='(allow hal_graphics_composer_default self (netlink_kobject_uevent_socket (setopt)))'
+    dump vendor /etc/selinux/vendor_sepolicy.cil "$work/vendor.cil"
+    grep -vxF "$rule" "$work/vendor.cil" > "$work/vendor.base"
+    { cat "$work/vendor.base"; echo "$rule"; } > "$work/vendor.cil"
+    replace vendor /etc/selinux vendor_sepolicy.cil "$work/vendor.cil" u:object_r:vendor_configs_file:s0 0100644
     debugfs -w -R "rm /apex/com.android.hardware.graphics.composer.drm_hwcomposer_upstream.apex" "$(partition vendor)" >/dev/null 2>&1
 fi
 
@@ -129,13 +140,8 @@ if [ -n "$tasks" ]; then
     while read -r line; do
         append "$work/ext_contexts" "$line"
     done < "$here/tasks/file_contexts"
-    dump system_ext /etc/build.prop "$work/build.prop"
-    while read -r line; do
-        append "$work/build.prop" "$line"
-    done < "$here/tasks/desktop.prop"
     cat "$work/policy.cil" "$work/mapping.cil" | sha256sum | cut -d' ' -f1 > "$work/hash"
     replace system_ext /bin sinty-tasks "$tasks" u:object_r:sinty_tasks_exec:s0 0100755 2000
-    replace system_ext /etc build.prop "$work/build.prop" u:object_r:system_file:s0 0100644
     replace system_ext /etc/init sinty-tasks.rc "$here/tasks/sinty-tasks.rc" u:object_r:system_file:s0 0100644
     replace system_ext /etc/selinux system_ext_sepolicy.cil "$work/policy.cil" u:object_r:system_file:s0 0100644
     replace system_ext /etc/selinux system_ext_file_contexts "$work/ext_contexts" u:object_r:file_contexts_file:s0 0100644

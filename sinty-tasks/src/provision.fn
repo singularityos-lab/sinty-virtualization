@@ -98,8 +98,7 @@ fn provision(&process binder.Process, &listener Listener) void {
     const completed = whenReady(&process, &listener, "settings", secure)
     const unlocked = disableLockScreen(&process, &listener)
     const dismissed = dismissKeyguard(&process, &listener)
-    const bare = bareWindows(&process, &listener)
-    if provisioned && completed && unlocked && dismissed && bare {
+    if provisioned && completed && unlocked && dismissed {
         Log("the guest is set up")
     }
 }

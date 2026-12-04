@@ -2,6 +2,7 @@ package sinty.tasks
 
 import binder
 import linux
+import std.format
 import std.text
 
 // The package of the guest's own interface: its status bar, its taskbar
@@ -139,8 +140,80 @@ fn homeComponent(&process binder.Process, &listener Listener) String {
     resolve(&process, &listener, words)
 }
 
-// Starts the app `owner` in a window of its own.
-fn launch(&process binder.Process, &listener Listener, owner String) bool {
+// The times the bridge looks for the display of a head that was just
+// plugged in, a tenth of a second apart.
+fn displayTries() i32 {
+    50
+}
+
+// Returns the Android display that shows head `head`, waiting for it to
+// appear after the head was plugged in.
+fn displayOf(&process binder.Process, &listener Listener, head u32) i32 {
+    var tries = 0
+    var seen = ""
+    while tries < displayTries() {
+        match command(&process, &listener, "display", ["get-displays"]) {
+            Some(output): {
+                const display = displayOfHead(output, head)
+                if display > 0 return display
+                seen = output
+            }
+            None: {}
+        }
+        linux.Pause(100)
+        tries += 1
+    }
+    logDisplays(seen)
+    - 1
+}
+
+// Logs the displays Android listed last, so a head it never showed can be
+// told from one it showed on another port.
+fn logDisplays(output String) void {
+    var start u64 = 0
+    const size = text.ByteLen(output)
+    while start < size {
+        var end = start
+        while end < size && byteOf(output, end) != 10 {
+            end += 1
+        }
+        match text.Slice(output, start, end) {
+            Ok(line): {
+                if text.Contains(line, "Display id ") {
+                    Log(line)
+                }
+            }
+            Err(error): {}
+        }
+        start = end + 1
+    }
+}
+
+// Has Android end the tasks of display `display` when it goes away, as
+// it does when the window of its head is closed.
+fn endWithDisplay(&process binder.Process, &listener Listener, display i32) bool {
+    const window = find(&process, &listener, "window") else error {
+        Log(error)
+        return false
+    }
+    var parcel = binder.NewParcel()
+    parcel.InterfaceToken(windowDescriptor())
+    parcel.Int32(display)
+    parcel.Int32(destroyContent())
+    const done = invoke(
+        &process,
+        &listener,
+        window,
+        setRemoveContentModeCall(),
+        parcel,
+        "setRemoveContentMode"
+    )
+    discard process.Forget(window)
+    done
+}
+
+// Starts the app `owner` on the display of head `head`, filling it.
+fn launch(&process binder.Process, &listener Listener, owner String, head u32) bool {
     const words = [
         "resolve-activity",
         "--brief",
@@ -155,10 +228,25 @@ fn launch(&process binder.Process, &listener Listener, owner String) bool {
         Log(owner + " has nothing to launch")
         return false
     }
-    const start = ["start-activity", "--windowingMode", "5", "-n", text.Copy(component)]
+    const display = displayOf(&process, &listener, head)
+    if display < 0 {
+        Log("head " + format.U32(head) + " has no display")
+        return false
+    }
+    listener.heads.SetDisplay(head, display)
+    discard endWithDisplay(&process, &listener, display)
+    const start = [
+        "start-activity",
+        "--display",
+        format.I32(display),
+        "--windowingMode",
+        "1",
+        "-n",
+        text.Copy(component)
+    ]
     match command(&process, &listener, "activity", start) {
         Some(output): {
-            Log("launched " + component)
+            Log("launched " + component + " on display " + format.I32(display))
             true
         }
         None: false

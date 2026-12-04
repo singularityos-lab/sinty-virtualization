@@ -11,11 +11,10 @@ fn windowViews() usize {
     8
 }
 
-// One window of the host's session: the whole guest screen, or the part
-// of it a guest task was placed in.
+// One window of the host's session: the whole guest screen, or a head of
+// the display that shows one app.
 struct View {
     used bool
-    id u32
     surface u32
     xdgSurface u32
     toplevel u32
@@ -34,6 +33,9 @@ struct View {
     y u32
     width u32
     height u32
+    head u32
+    pending u32
+    hasPending bool
 
     // Tells whether the compositor is ready for a new frame and a buffer
     // is free.
@@ -97,7 +99,6 @@ struct View {
 fn noView() View {
     View {
         used = false
-        id = 0
         surface = 0
         xdgSurface = 0
         toplevel = 0
@@ -116,12 +117,14 @@ fn noView() View {
         y = 0
         width = 0
         height = 0
+        head = 0
+        pending = 0
+        hasPending = false
     }
 }
 
 // Where a view sits on the guest screen, and what the host calls it.
 struct Placement {
-    Id u32
     Title String
     AppId String
     X u32
@@ -130,8 +133,8 @@ struct Placement {
     Height u32
 }
 
-// The windows of the host's Wayland session showing the guest screen,
-// whole and task by task, passing the keyboard and pointer over them to
+// The windows of the host's Wayland session showing the guest screen and
+// the heads of the apps, passing the keyboard and pointer over them to
 // the guest.
 struct Window {
     active bool
@@ -191,23 +194,10 @@ struct Window {
         self.active && (self.views[0].closed || self.failure != "")
     }
 
-    // Returns the next message for the guest's tasks: a window was
-    // focused or closed.
+    // Returns the next message for the guest's tasks: the window of a
+    // head was closed.
     fn TakeCommand(&self) Option<TaskMessage> {
         self.commands.Dequeue()
-    }
-
-    fn command(&self, kind u32, id u32) void {
-        self.commands.Enqueue(TaskMessage {
-            Kind = kind
-            Task = id
-            X = 0
-            Y = 0
-            Width = 0
-            Height = 0
-            Flags = 0
-            Text = ""
-        })
     }
 
     // Handles everything the compositor sent, passing input to the
@@ -290,6 +280,9 @@ struct Window {
         if object == self.views[slot].frameWait && object != 0 {
             self.views[slot].frameWait = 0
             self.shown += 1
+            if self.views[slot].head != 0 && self.views[slot].hasPending {
+                self.showBuffer(slot, self.views[slot].pending)
+            }
             return true
         }
         var index usize = 0
@@ -309,7 +302,23 @@ struct Window {
             self.views[0].closed = true
             return
         }
-        self.command(taskClose(), self.views[slot].id)
+        if self.views[slot].head == 0 return
+        self.AskCloseHead(self.views[slot].head)
+    }
+
+    // Queues the closing of head `head`'s window and the unplugging of
+    // the head.
+    fn AskCloseHead(&self, head u32) void {
+        self.commands.Enqueue(TaskMessage {
+            Kind = taskCloseHead()
+            Task = 0
+            X = signed32Of(head)
+            Y = 0
+            Width = 0
+            Height = 0
+            Flags = 0
+            Text = ""
+        })
     }
 
     fn seatEvent(&self, event wayland.Event) void {
@@ -444,26 +453,23 @@ struct Window {
         self.report(dx, dy, 0, &devices)
     }
 
-    // Tells the guest where the pointer is on its whole screen.
+    // Tells the guest where the pointer is: on the whole screen, or on
+    // the head whose window it is over.
     fn report(&self, dx i32, dy i32, wheel i32, &devices Devices) void {
         const opened = self.views[self.pointed]
-        const left = f64.From(opened.x) + self.lastX
-        const top = f64.From(opened.y) + self.lastY
-        const x = scaledPosition(left, self.screenWidth)
-        const y = scaledPosition(top, self.screenHeight)
-        devices.Pointer(x, y, dx, dy, self.buttons, wheel)
+        var width = self.screenWidth
+        var height = self.screenHeight
+        if opened.head != 0 {
+            width = opened.width
+            height = opened.height
+        }
+        const x = scaledPosition(f64.From(opened.x) + self.lastX, width)
+        const y = scaledPosition(f64.From(opened.y) + self.lastY, height)
+        devices.Pointer(opened.head, x, y, dx, dy, self.buttons, wheel)
     }
 
     fn keyboardEvent(&self, event wayland.Event, &devices Devices) void {
         var args = wayland.ArgsOf(event)
-        if event.Opcode == 1 {
-            discard args.U32()
-            const slot = self.viewOf(args.U32())
-            if slot != 0 {
-                self.command(taskFront(), self.views[slot].id)
-            }
-            return
-        }
         if event.Opcode != 3 return
         discard args.U32()
         discard args.U32()
@@ -502,11 +508,13 @@ struct Window {
         const stride = u64.From(self.screenWidth) * 4
         var slot usize = 0
         while slot < windowViews() {
-            if changed {
-                self.views[slot].Changed(changedFirst, changedLast)
-            }
-            if self.views[slot].Ready() {
-                self.present(slot, framebuffer, stride)
+            if self.views[slot].head == 0 {
+                if changed {
+                    self.views[slot].Changed(changedFirst, changedLast)
+                }
+                if self.views[slot].Ready() {
+                    self.present(slot, framebuffer, stride)
+                }
             }
             slot += 1
         }
@@ -546,51 +554,100 @@ struct Window {
         self.empty(surface, 6)
     }
 
-    // Opens a window showing the part of the guest screen a task was
-    // placed in. Returns false when every view is taken or the part lies
-    // outside the screen.
-    fn OpenTask(&self, placed Placement) bool {
-        if !self.active || placed.Width == 0 || placed.Height == 0 return false
-        if placed.X + placed.Width > self.screenWidth return false
-        if placed.Y + placed.Height > self.screenHeight return false
+    // Opens a window for head `head` of the display, `width` by `height`,
+    // and returns the memory it shows: two frames, one after the other,
+    // that the display draws into. Returns none when every view is taken.
+    fn OpenHead(&self, head u32, title String, appId String, width u32, height u32) Option<Block> {
+        if !self.active || head == 0 || width == 0 || height == 0 return .None
         var slot usize = 1
         while slot < windowViews() {
             if !self.views[slot].used {
+                const placed = Placement {
+                    Title = text.Copy(title)
+                    AppId = text.Copy(appId)
+                    X = 0
+                    Y = 0
+                    Width = width
+                    Height = height
+                }
                 const opened = self.openView(slot, placed) else reason {
                     self.failure = reason
-                    return false
+                    return .None
                 }
-                return opened
+                discard opened
+                self.views[slot].head = head
+                self.views[slot].stale = [false, false]
+                return .Some(self.views[slot].memory)
             }
             slot += 1
         }
-        false
+        .None
     }
 
-    // Tells whether task `id` has a window.
-    fn HasTask(self, id u32) bool {
+    // Shows frame `buffer` of head `head` once the compositor is ready for
+    // a frame; a newer frame replaces one still waiting.
+    fn ShowHead(&self, head u32, buffer u32) void {
         var slot usize = 1
         while slot < windowViews() {
-            if self.views[slot].used && self.views[slot].id == id return true
+            if self.views[slot].used && self.views[slot].head == head {
+                if !self.views[slot].configured || self.views[slot].frameWait != 0 {
+                    self.views[slot].pending = buffer
+                    self.views[slot].hasPending = true
+                    return
+                }
+                self.showBuffer(slot, buffer)
+                return
+            }
+            slot += 1
+        }
+    }
+
+    // Tells whether head `head` has a window.
+    fn HasHead(self, head u32) bool {
+        var slot usize = 1
+        while slot < windowViews() {
+            if self.views[slot].used && self.views[slot].head == head return true
             slot += 1
         }
         false
     }
 
-    // Closes the window of task `id`, if it has one.
-    fn CloseTask(&self, id u32) void {
+    // Closes the window of head `head`, if it has one.
+    fn CloseHead(&self, head u32) void {
         var slot usize = 1
         while slot < windowViews() {
-            if self.views[slot].used && self.views[slot].id == id {
+            if self.views[slot].used && self.views[slot].head == head {
                 self.closeView(slot)
             }
             slot += 1
         }
     }
 
+    fn showBuffer(&self, slot usize, buffer u32) void {
+        self.views[slot].hasPending = false
+        const index = usize.From(buffer % 2)
+        const surface = self.views[slot].surface
+        var attach = wayland.NewRequest(surface, 1)
+        attach.U32(self.views[slot].buffers[index])
+        attach.I32(0)
+        attach.I32(0)
+        self.send(&attach)
+        var damage = wayland.NewRequest(surface, 9)
+        damage.I32(0)
+        damage.I32(0)
+        damage.I32(wholeRow(self.views[slot].width))
+        damage.I32(wholeRow(self.views[slot].height))
+        self.send(&damage)
+        const frameWait = self.connection.NewId()
+        self.views[slot].frameWait = frameWait
+        var frame = wayland.NewRequest(surface, 3)
+        frame.U32(frameWait)
+        self.send(&frame)
+        self.empty(surface, 6)
+    }
+
     fn openView(&self, slot usize, placed Placement) Result<bool, String> {
         var opened = noView()
-        opened.id = placed.Id
         opened.x = placed.X
         opened.y = placed.Y
         opened.width = placed.Width
@@ -680,56 +737,6 @@ struct Window {
         .Ok
     }
 
-    // Shows task `id` from the part of the guest screen the guest reports
-    // it at, clipped to the screen; resizes its window when the size
-    // changed. Returns false when the task has no window or no part of it
-    // is on the screen.
-    fn MoveTask(&self, id u32, x i32, y i32, width i32, height i32) bool {
-        const left = clipped(x, 0, self.screenWidth)
-        const top = clipped(y, 0, self.screenHeight)
-        const right = clipped(x + width, 0, self.screenWidth)
-        const bottom = clipped(y + height, 0, self.screenHeight)
-        if right <= left || bottom <= top return false
-        var slot usize = 1
-        while slot < windowViews() {
-            if self.views[slot].used && self.views[slot].id == id {
-                return self.moveView(slot, left, top, right - left, bottom - top)
-            }
-            slot += 1
-        }
-        false
-    }
-
-    fn moveView(&self, slot usize, x u32, y u32, width u32, height u32) bool {
-        var opened = self.views[slot]
-        opened.x = x
-        opened.y = y
-        if opened.width != width || opened.height != height {
-            self.empty(opened.buffers[0], 0)
-            self.empty(opened.buffers[1], 0)
-            self.empty(opened.pool, 1)
-            Unmap(opened.memory)
-            self.makeBuffers(&opened, width, height) else reason {
-                self.failure = reason
-                self.views[slot] = opened
-                self.closeView(slot)
-                return false
-            }
-            var least = wayland.NewRequest(opened.toplevel, 8)
-            least.I32(sizeI32(u64.From(width)))
-            least.I32(sizeI32(u64.From(height)))
-            self.send(&least)
-            var most = wayland.NewRequest(opened.toplevel, 7)
-            most.I32(sizeI32(u64.From(width)))
-            most.I32(sizeI32(u64.From(height)))
-            self.send(&most)
-        }
-        opened.mark(0, 0, height - 1)
-        opened.mark(1, 0, height - 1)
-        self.views[slot] = opened
-        true
-    }
-
     fn closeView(&self, slot usize) void {
         const opened = self.views[slot]
         if opened.decoration != 0 {
@@ -748,15 +755,6 @@ struct Window {
         }
         self.views[slot] = noView()
     }
-}
-
-fn clipped(value i32, least u32, most u32) u32 {
-    if value <= 0 return least
-    const wide = u32.From(value) else error {
-        return least
-    }
-    if wide > most return most
-    wide
 }
 
 fn wholeRow(value u32) i32 {
@@ -892,7 +890,6 @@ fn OpenWindow(title String, width u32, height u32, order PixelOrder) Result<own 
         return .Err("the compositor cannot open a window")
     }
     const whole = Placement {
-        Id = 0
         Title = text.Copy(title)
         AppId = "sinty-virtualization"
         X = 0

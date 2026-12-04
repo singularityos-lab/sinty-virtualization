@@ -160,6 +160,18 @@ struct Layers {
         }
     }
 
+    // Forgets every layer, closing the fences they held.
+    fn Clear(&self) void {
+        var index u64 = 0
+        while index < layerRoom() {
+            if self.word(index, wordId()) != 0 {
+                self.setFence(index, -1)
+                self.set(index, wordId(), 0)
+            }
+            index += 1
+        }
+    }
+
     fn setFence(&self, index u64, fence i32) void {
         const held = signedOfWord(self.word(index, wordFence()))
         if held >= 0 {
@@ -313,6 +325,8 @@ struct Display {
     clientSlot u32
     hasClient bool
     clientFence i32
+    active bool
+    vsync bool
 
     fn CreateLayer(&self) u32 {
         self.layers.Create()
@@ -440,11 +454,9 @@ struct Display {
         data.Seek(end)
     }
 
-    fn readFrame(&self, &data binder.Reader) Result<frame, i32> {
-        const end = data.Parcelable() else error {
-            return .Err(error)
-        }
-        const display = data.Word64()
+    // Reads the rest of a DisplayCommand for this display: SurfaceFlinger
+    // names the display first, and the caller read it to find this one.
+    fn readFrame(&self, &data binder.Reader, end u64, display u64) Result<frame, i32> {
         const count = data.Int32()
         var index = 0
         while index < count && !data.Failed {
@@ -670,26 +682,35 @@ struct Display {
         }
     }
 
-    // Runs the commands of one executeCommands call and writes its reply.
-    fn Execute(&self, &data binder.Reader, &reply binder.Parcel) void {
-        var out = binder.NewParcel()
-        var results i32 = 0
-        const count = data.Int32()
-        var index = 0
-        while index < count && !data.Failed {
-            match self.readFrame(&data) {
-                Ok(command): {
-                    results += self.run(command, index, &out)
-                }
-                Err(error): {
-                    Log("unreadable display command " + format.I32(index))
-                }
+    // Runs one DisplayCommand whose display id was already read, writing
+    // its results; returns how many results it wrote.
+    fn RunFrame(
+        &self,
+        &data binder.Reader,
+        end u64,
+        display u64,
+        index i32,
+        &out binder.Parcel
+    ) i32 {
+        match self.readFrame(&data, end, display) {
+            Ok(command): self.run(command, index, &out)
+            Err(error): {
+                Log("unreadable display command " + format.I32(index))
+                0
             }
-            index += 1
         }
-        reply.Success()
-        reply.Int32(results)
-        reply.Append(out)
+    }
+
+    // Lets go of every layer and buffer, for a head that was unplugged.
+    fn Reset(&self) void {
+        self.layers.Clear()
+        self.screen.ForgetAll()
+        self.hasClient = false
+        self.vsync = false
+        if self.clientFence >= 0 {
+            linux.CloseDescriptor(self.clientFence)
+        }
+        self.clientFence = -1
     }
 
     fn run(&self, command frame, index i32, &out binder.Parcel) i32 {

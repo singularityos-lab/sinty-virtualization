@@ -114,12 +114,13 @@ fn Supported(fourcc u32) bool {
         fourcc == 875713089
 }
 
-// The display of the microVM: one connector, its CRTC and every plane it
-// can show, with the framebuffers made for the buffer slots SurfaceFlinger
-// fills.
+// One output of the microVM's display: one connector, its CRTC and every
+// plane it can show, with the framebuffers made for the buffer slots
+// SurfaceFlinger fills. Head 0 is the screen; the others are displays the
+// monitor plugs in for app windows.
 struct Screen {
-    file own linux.File
     card i32
+    head u32
     connector u32
     crtcId u32
     mode drm.ModeInfo
@@ -212,6 +213,19 @@ struct Screen {
             }
             entry += 1
         }
+    }
+
+    // Lets go of every framebuffer made, for a head that was unplugged.
+    fn ForgetAll(&self) void {
+        var entry u64 = 0
+        while entry < bufferRoom() {
+            if self.bufferWord(entry, 7) == 1 {
+                self.release(entry)
+            }
+            entry += 1
+        }
+        self.stagedCount = 0
+        self.configured = false
     }
 
     // Returns the framebuffer made for one slot of `owner`.
@@ -451,50 +465,47 @@ struct found {
     mode drm.ModeInfo
 }
 
-fn crtcOf(card i32, resources drm.Resources, encoder u32) u32 {
-    match drm.EncoderCrtc(card, encoder) {
-        Ok(current): {
-            if current != 0 return current
-        }
-        Err(error): {}
-    }
-    resources.Crtc(0)
-}
-
-fn findOutput(card i32) Result<found, String> {
+// Finds the connector and CRTC of head `head`: the driver makes them in
+// head order. Fails while the head is unplugged.
+fn findOutput(card i32, head u32) Result<found, String> {
     const resources = drm.ReadResources(card) else error {
         return .Err("cannot read the card: " + format.I32(error))
     }
-    var index u32 = 0
-    while index < resources.ConnectorCount() {
-        const id = resources.Connector(index)
-        index += 1
-        const connector = drm.ReadConnector(card, id) else error {
-            continue
-        }
-        if !connector.Connected() continue
-        const crtc = crtcOf(card, resources, connector.Encoder())
-        var position u32 = 0
-        while position < resources.CrtcCount() {
-            if resources.Crtc(position) != crtc {
-                position += 1
-                continue
-            }
-            match connector.PreferredMode() {
-                Some(mode): {
-                    return .Ok(found {
-                        connector = id
-                        crtc = crtc
-                        crtcIndex = position
-                        mode = mode
-                    })
-                }
-                None: {}
-            }
-            position += 1
-        }
+    if head >= resources.ConnectorCount() || head >= resources.CrtcCount() {
+        return .Err("no head " + format.U32(head))
     }
-    .Err("no connected screen")
+    const id = resources.Connector(head)
+    const connector = drm.ReadConnector(card, id) else error {
+        return .Err("cannot read connector " + format.U32(id))
+    }
+    if !connector.Connected() return .Err("head " + format.U32(head) + " is unplugged")
+    match connector.PreferredMode() {
+        Some(mode): {
+            .Ok(found {
+                connector = id
+                crtc = resources.Crtc(head)
+                crtcIndex = head
+                mode = mode
+            })
+        }
+        None: .Err("head " + format.U32(head) + " has no mode")
+    }
+}
+
+// Returns the width and height of head `head` now.
+fn HeadSize(card i32, head u32) Result< [2]u32, String> {
+    const output = findOutput(card, head) else error {
+        return .Err(error)
+    }
+    .Ok([u32.From(output.mode.Width), u32.From(output.mode.Height)])
+}
+
+// Tells whether head `head` is plugged in now.
+fn HeadPlugged(card i32, head u32) bool {
+    match findOutput(card, head) {
+        Ok(output): true
+        Err(error): false
+    }
 }
 
 // Writes a plane and the properties a commit sets on it into row `row`
@@ -547,9 +558,9 @@ fn readPlanes(card i32, crtcIndex u32, &table linux.Scratch) Result<u64, String>
     .Ok(count)
 }
 
-// Opens the card, takes it as DRM master with atomic commits, and finds
-// the screen and its planes.
-fn OpenScreen(path String) Result<own Screen, String> {
+// Opens the card and takes it as DRM master with atomic commits. Every
+// head's screen commits through it.
+fn OpenCard(path String) Result<own linux.File, String> {
     const file = linux.Open(path, .ReadWrite) else error {
         return .Err("cannot open " + path)
     }
@@ -564,7 +575,12 @@ fn OpenScreen(path String) Result<own Screen, String> {
     drm.SetClientCapability(card, drm.AtomicCapability(), 1) else error {
         return .Err("no atomic commits")
     }
-    const output = findOutput(card) else error {
+    .Ok(file)
+}
+
+// Finds head `head` of the card and its planes.
+fn OpenScreen(card i32, head u32) Result<own Screen, String> {
+    const output = findOutput(card, head) else error {
         return .Err(error)
     }
     const crtc = drm.CrtcObject()
@@ -602,8 +618,8 @@ fn OpenScreen(path String) Result<own Screen, String> {
         return .Err("out of memory")
     }
     .Ok(own Screen {
-        file = file
         card = card
+        head = head
         connector = output.connector
         crtcId = output.crtc
         mode = output.mode
@@ -621,4 +637,65 @@ fn OpenScreen(path String) Result<own Screen, String> {
         configured = false
         lastFence = -1
     })
+}
+
+// A screen for a head that is not plugged in yet: its tables are ready,
+// its output is none. Nothing is shown on it until OpenScreen replaces it.
+fn IdleScreen(card i32, head u32) Result<own Screen, String> {
+    const planes = linux.NewScratch(planeRoom() * planeWords() * 4) else error {
+        return .Err("out of memory")
+    }
+    const buffers = linux.NewScratch(bufferRoom() * bufferWords() * 4) else error {
+        return .Err("out of memory")
+    }
+    const staged = linux.NewScratch(planeRoom() * placementWords() * 4) else error {
+        return .Err("out of memory")
+    }
+    .Ok(own Screen {
+        card = card
+        head = head
+        connector = 0
+        crtcId = 0
+        mode = noMode()
+        blob = 0
+        active = 0
+        modeProperty = 0
+        fenceProperty = 0
+        connectorCrtc = 0
+        planes = planes
+        planeCount = 0
+        buffers = buffers
+        staged = staged
+        stagedCount = 0
+        shown = 0
+        configured = false
+        lastFence = -1
+    })
+}
+
+fn noMode() drm.ModeInfo {
+    drm.ModeInfo {
+        Clock = 0
+        Width = 0
+        HorizontalSyncStart = 0
+        HorizontalSyncEnd = 0
+        HorizontalTotal = 0
+        HorizontalSkew = 0
+        Height = 0
+        VerticalSyncStart = 0
+        VerticalSyncEnd = 0
+        VerticalTotal = 0
+        VerticalScan = 0
+        Refresh = 0
+        Flags = 0
+        Kind = 0
+        Name0 = 0
+        Name1 = 0
+        Name2 = 0
+        Name3 = 0
+        Name4 = 0
+        Name5 = 0
+        Name6 = 0
+        Name7 = 0
+    }
 }

@@ -1,0 +1,14 @@
+package virtualization
+
+test "big endian words land in a block" {
+    const out = NewBlock(8)
+    bigEndian32(out, 0, 13)
+    expect(out.Peek8(3) == 13)
+    FreeBlock(out)
+}
+
+test "the crc table is built" {
+    const table = crcTable()
+    expect(table.Peek32(4) != 0)
+    FreeBlock(table)
+}

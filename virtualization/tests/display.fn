@@ -193,7 +193,7 @@ test "the screen size and the boot framebuffer are reported" {
     var display = testDisplay(ram, .Xbgr)
     expect(display.Read(16) == 8)
     expect(display.Read(20) == 4)
-    expect(display.Read(24) == 16)
+    expect(display.Read(24) == 32)
     expect(display.Read(64) == 128)
     expect((display.Read(8) & 2) == 2)
     expect(display.Read(8) == 0)
@@ -216,4 +216,48 @@ test "vertical blanks come at their pace only while asked for" {
     expect(display.Read(8) == 4)
     display.Tick(510000)
     expect(display.Read(8) == 0)
+}
+
+test "a plugged head is reported and draws only its own planes into its back buffer" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    const pixels = NewBlock(4 * 4 * 4 * 2)
+    display.AttachHead(2, 4, 4, pixels)
+    expect((display.Read(8) & 16) == 16)
+    discard display.Write(116, 2)
+    expect(display.Read(120) == 4 && display.Read(124) == 4 && display.Read(128) == 1)
+    testBuffer(ram, 8192, 65536, 2)
+    fillBuffer(ram, 8192, 0, 4096, 4278190335)
+    setPlane(ram, 0, 0, xbgr(), 2, 1, 0, 0)
+    ram.Write32(4096 + 56, 2)
+    commit(ram, 1, 9)
+    ram.Write32(4096 + 64 + 56, 2)
+    match display.Write(44, 2) {
+        Some(frame): {
+            expect(frame.Head == 2)
+            expect(frame.Buffer == 0)
+            expect(frame.Last == 3)
+        }
+        None: expect(false)
+    }
+    expect(pixels.Peek32(4) == 4278190335)
+    expect(pixels.Peek32(0) == 0)
+    expect(pixelAt(display, 1, 0) == 0)
+    expect(display.Read(132) == 4)
+    expect(display.Read(132) == 0)
+}
+
+test "an unplugged head takes no commits" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    display.AttachHead(3, 4, 4, NewBlock(4 * 4 * 4 * 2))
+    display.DetachHead(3)
+    discard display.Write(116, 3)
+    expect(display.Read(128) == 0)
+    commit(ram, 0, 1)
+    ram.Write32(4096 + 56, 3)
+    match display.Write(44, 1) {
+        Some(frame): expect(false)
+        None: expect(true)
+    }
 }

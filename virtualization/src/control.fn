@@ -114,7 +114,7 @@ struct Control {
         if first == "move" || first == "press" || first == "release" {
             const atX = screenScaled(x, self.width)
             const atY = screenScaled(y, self.height)
-            devices.Pointer(atX, atY, 0, 0, buttons, 0)
+            devices.Pointer(0, atX, atY, 0, 0, buttons, 0)
         }
     }
 
