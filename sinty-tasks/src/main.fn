@@ -38,6 +38,10 @@ fn registerListenerCall() u32 {
     45
 }
 
+fn taskBoundsCall() u32 {
+    31
+}
+
 fn resizeTaskCall() u32 {
     48
 }
@@ -81,6 +85,7 @@ fn cardToken() u64 {
 // Hears the task changes of ActivityTaskManager and tells the monitor.
 struct Listener implements binder.Service {
     card i32
+    manager u32
 
     fn Transact(
         &self,
@@ -110,6 +115,9 @@ struct Listener implements binder.Service {
                 flags = 1
             }
             self.tell(focused(), id, flags, "")
+            if flags == 1 {
+                self.report(&process, id)
+            }
             return true
         }
         if call.Code == taskMovedToFront() {
@@ -124,12 +132,44 @@ struct Listener implements binder.Service {
                 return true
             }
             self.tell(front(), id, 0, component)
+            self.report(&process, id)
             return true
         }
         if call.Code == taskMovedToBack() {
             self.tell(back(), runningTask(&data), 0, "")
         }
         true
+    }
+
+    // Tells the monitor where task `id` is on the guest screen, as the
+    // guest may move a task after it was placed.
+    fn report(&self, &process binder.Process, id i32) void {
+        if self.manager == 0 return
+        var parcel = binder.NewParcel()
+        parcel.InterfaceToken(managerDescriptor())
+        parcel.Int32(id)
+        const reply = process.Call(self.manager, taskBoundsCall(), parcel, &self) else error {
+            return
+        }
+        var data = reply.Data
+        const exception = data.Int32()
+        const present = data.Int32()
+        const left = data.Int32()
+        const top = data.Int32()
+        const right = data.Int32()
+        const bottom = data.Int32()
+        process.Done(reply)
+        if reply.Status != 0 || exception != 0 || present == 0 || right <= left return
+        Send(self.card, Message {
+            Kind = bounds()
+            Task = id
+            X = left
+            Y = top
+            Width = right - left
+            Height = bottom - top
+            Flags = 0
+            Text = ""
+        })
     }
 
     fn tell(self, kind u32, id i32, flags u32, detail String) void {
@@ -205,9 +245,14 @@ fn invoke(
     }
     var data = reply.Data
     const exception = data.Int32()
+    var reason = ""
+    if exception != 0 {
+        reason = data.String16()
+    }
     process.Done(reply)
     if reply.Status != 0 || exception != 0 {
-        Log(what + " refused: " + format.I32(reply.Status) + " " + format.I32(exception))
+        const codes = format.I32(reply.Status) + " " + format.I32(exception)
+        Log(what + " refused: " + codes + " " + reason)
         return false
     }
     true
@@ -277,6 +322,7 @@ fn obey(&process binder.Process, &listener Listener, manager u32, command Messag
         parcel.Int32(0)
         if invoke(&process, &listener, manager, resizeTaskCall(), parcel, "resizeTask") {
             Log("task " + format.I32(command.Task) + " placed")
+            listener.report(&process, command.Task)
         }
         return
     }
@@ -364,11 +410,12 @@ fn main(args [String]) i32 {
         return 1
     }
     var process = opened
-    var listener = Listener { card = card }
+    var listener = Listener { card = card manager = 0 }
     const manager = connect(&process, &listener) else error {
         Log(error)
         return 2
     }
+    listener.manager = manager
     Log("listening")
     provision(&process, &listener)
     makeFreeform(&process, &listener)

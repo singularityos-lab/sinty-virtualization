@@ -1,4 +1,4 @@
 service sinty-tasks /system_ext/bin/sinty-tasks
     class main
-    user shell
-    group shell
+    user system
+    group system

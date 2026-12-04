@@ -525,6 +525,13 @@ fn arrange(&desk Desk, &shown Window, message TaskMessage) Option<TaskMessage> {
         shown.CloseTask(message.Task)
         return .None
     }
+    if message.Kind == taskBounds() {
+        if shown.MoveTask(message.Task, message.X, message.Y, message.Width, message.Height) {
+            const area = format.I32(message.Width) + "x" + format.I32(message.Height)
+            say("task " + format.U32(message.Task) + " shows " + area)
+        }
+        return .None
+    }
     if message.Kind != taskShown() || !shown.active || shown.HasTask(message.Task) return .None
     const free = desk.Take(message.Task)
     var placed = Placement {

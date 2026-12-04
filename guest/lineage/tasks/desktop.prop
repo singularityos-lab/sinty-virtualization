@@ -1,0 +1,4 @@
+persist.wm.debug.desktop_max_task_limit=0
+persist.wm.debug.desktop_use_rounded_corners=false
+persist.wm.debug.desktop_use_window_shadows=false
+persist.wm.debug.desktop_use_window_shadows_focused_window=false

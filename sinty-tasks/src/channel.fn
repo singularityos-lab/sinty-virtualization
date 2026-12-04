@@ -46,6 +46,10 @@ fn back() u32 {
     5
 }
 
+fn bounds() u32 {
+    6
+}
+
 fn placeTask() u32 {
     1
 }

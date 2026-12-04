@@ -41,6 +41,54 @@ fn whenReady(&process binder.Process, &listener Listener, name String, words [St
     }
 }
 
+fn lockSettingsDescriptor() String {
+    "com.android.internal.widget.ILockSettings"
+}
+
+fn setBooleanCall() u32 {
+    1
+}
+
+// Turns the guest's lock screen off for its first user, as the lock
+// settings keep it: the host locks the machine.
+fn disableLockScreen(&process binder.Process, &listener Listener) bool {
+    match awaitService(&process, &listener, "lock_settings") {
+        Some(settings): {
+            var parcel = binder.NewParcel()
+            parcel.InterfaceToken(lockSettingsDescriptor())
+            parcel.String16("lockscreen.disabled")
+            parcel.Bool(true)
+            parcel.Int32(0)
+            const what = "lockscreen.disabled"
+            const done = invoke(&process, &listener, settings, setBooleanCall(), parcel, what)
+            discard process.Forget(settings)
+            done
+        }
+        None: false
+    }
+}
+
+fn dismissKeyguardCall() u32 {
+    32
+}
+
+// Takes the lock screen the guest showed while it started away.
+fn dismissKeyguard(&process binder.Process, &listener Listener) bool {
+    match awaitService(&process, &listener, "window") {
+        Some(window): {
+            var parcel = binder.NewParcel()
+            parcel.InterfaceToken(windowDescriptor())
+            parcel.NullBinder()
+            parcel.Int32(0)
+            const what = "dismissKeyguard"
+            const done = invoke(&process, &listener, window, dismissKeyguardCall(), parcel, what)
+            discard process.Forget(window)
+            done
+        }
+        None: false
+    }
+}
+
 // Marks the guest as set up and turns its own lock screen off: it has no
 // first-run setup and no lock of its own, the host does both.
 fn provision(&process binder.Process, &listener Listener) void {
@@ -48,9 +96,10 @@ fn provision(&process binder.Process, &listener Listener) void {
     const secure = ["put", "secure", "user_setup_complete", "1"]
     const provisioned = whenReady(&process, &listener, "settings", global)
     const completed = whenReady(&process, &listener, "settings", secure)
-    const unlocked = whenReady(&process, &listener, "lock_settings", ["set-disabled", "true"])
-    const dismissed = whenReady(&process, &listener, "window", ["dismiss-keyguard"])
-    if provisioned && completed && unlocked && dismissed {
+    const unlocked = disableLockScreen(&process, &listener)
+    const dismissed = dismissKeyguard(&process, &listener)
+    const bare = bareWindows(&process, &listener)
+    if provisioned && completed && unlocked && dismissed && bare {
         Log("the guest is set up")
     }
 }

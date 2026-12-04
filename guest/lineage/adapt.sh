@@ -129,8 +129,13 @@ if [ -n "$tasks" ]; then
     while read -r line; do
         append "$work/ext_contexts" "$line"
     done < "$here/tasks/file_contexts"
+    dump system_ext /etc/build.prop "$work/build.prop"
+    while read -r line; do
+        append "$work/build.prop" "$line"
+    done < "$here/tasks/desktop.prop"
     cat "$work/policy.cil" "$work/mapping.cil" | sha256sum | cut -d' ' -f1 > "$work/hash"
     replace system_ext /bin sinty-tasks "$tasks" u:object_r:sinty_tasks_exec:s0 0100755 2000
+    replace system_ext /etc build.prop "$work/build.prop" u:object_r:system_file:s0 0100644
     replace system_ext /etc/init sinty-tasks.rc "$here/tasks/sinty-tasks.rc" u:object_r:system_file:s0 0100644
     replace system_ext /etc/selinux system_ext_sepolicy.cil "$work/policy.cil" u:object_r:system_file:s0 0100644
     replace system_ext /etc/selinux system_ext_file_contexts "$work/ext_contexts" u:object_r:file_contexts_file:s0 0100644

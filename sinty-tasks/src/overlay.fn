@@ -1,0 +1,157 @@
+package sinty.tasks
+
+import binder
+
+fn overlayDescriptor() String {
+    "android.content.om.IOverlayManager"
+}
+
+fn commitCall() u32 {
+    14
+}
+
+fn registerFabricated() i32 {
+    2
+}
+
+fn enableOverlay() i32 {
+    0
+}
+
+fn everyUser() i32 {
+    -1
+}
+
+fn firstUser() i32 {
+    0
+}
+
+fn overlayOwner() String {
+    "android"
+}
+
+fn fabricatedClass() String {
+    "android.os.FabricatedOverlayInternal"
+}
+
+fn fabricatedKey() String {
+    "fabricated_overlay"
+}
+
+// The type of a dimension in an Android typed value, and the unit of one
+// density-independent pixel in its data.
+fn dimension() i32 {
+    5
+}
+
+fn densityPixels() i32 {
+    1
+}
+
+// A resource of the guest the host gives another value, as an Android
+// typed value.
+struct Override {
+    Name String
+    Kind i32
+    Data i32
+}
+
+fn identifier(&parcel binder.Parcel, name String) void {
+    parcel.String16("android.content.om.OverlayIdentifier")
+    parcel.Int32(3)
+    parcel.String16(overlayOwner())
+    parcel.String16(name)
+}
+
+fn entry(&parcel binder.Parcel, value Override) void {
+    const start = parcel.Parcelable()
+    parcel.String16(value.Name)
+    parcel.Int32(value.Kind)
+    parcel.Int32(value.Data)
+    parcel.NullString16()
+    parcel.Int32(0)
+    parcel.NullString16()
+    parcel.Word64(0)
+    parcel.Word64(0)
+    parcel.Bool(false)
+    parcel.EndStructure(start)
+}
+
+fn fabricated(&parcel binder.Parcel, target String, name String, values [Override]) void {
+    const bundle = parcel.BeginBundle(1)
+    const value = parcel.BeginParcelableValue(fabricatedKey(), fabricatedClass())
+    const start = parcel.BeginStructure()
+    parcel.String16(overlayOwner())
+    parcel.String16(name)
+    parcel.String16(target)
+    parcel.String16("")
+    parcel.Int32(i32Count(len(values)))
+    for override in values {
+        entry(&parcel, override)
+    }
+    parcel.EndStructure(start)
+    parcel.EndValue(value)
+    endBundle(&parcel, bundle)
+}
+
+// Ends a Bundle as Android 17 writes one: followed by whether it holds an
+// Intent.
+fn endBundle(&parcel binder.Parcel, start u64) void {
+    parcel.EndBundle(start)
+    parcel.Bool(false)
+}
+
+fn i32Count(count usize) i32 {
+    match i32.From(count) {
+        Ok(narrow): narrow
+        Err(error): 0
+    }
+}
+
+// Gives resources of the package `target` the values in `values`, through
+// an overlay named `name` that the overlay manager keeps and enables.
+fn override(
+    &process binder.Process,
+    &listener Listener,
+    target String,
+    name String,
+    values [Override]
+) bool {
+    match awaitService(&process, &listener, "overlay") {
+        Some(manager): {
+            var parcel = binder.NewParcel()
+            parcel.InterfaceToken(overlayDescriptor())
+            parcel.Int32(1)
+            parcel.Int32(2)
+            parcel.Int32(registerFabricated())
+            identifier(&parcel, name)
+            parcel.Int32(everyUser())
+            fabricated(&parcel, target, name, values)
+            parcel.Int32(0)
+            parcel.Int32(enableOverlay())
+            identifier(&parcel, name)
+            parcel.Int32(firstUser())
+            parcel.NullBundle()
+            parcel.Int32(0)
+            const what = "overlay commit"
+            const done = invoke(&process, &listener, manager, commitCall(), parcel, what)
+            discard process.Forget(manager)
+            if done {
+                Log("the overlay " + name + " is on " + target)
+            }
+            done
+        }
+        None: false
+    }
+}
+
+// Takes the guest's own window header away: the host draws the frame of
+// every window.
+fn bareWindows(&process binder.Process, &listener Listener) bool {
+    const header = Override {
+        Name = "android:dimen/desktop_view_default_large_header_height"
+        Kind = dimension()
+        Data = densityPixels()
+    }
+    override(&process, &listener, "android", "SintyWindows", [header])
+}

@@ -595,34 +595,8 @@ struct Window {
         opened.y = placed.Y
         opened.width = placed.Width
         opened.height = placed.Height
-        const frameSize = u64.From(placed.Width) * u64.From(placed.Height) * 4
-        const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
-            return .Err("memfd: " + linux.Describe(error))
-        }
-        const mapped = MapShared(descriptor, frameSize * 2) else code {
-            linux.CloseDescriptor(descriptor)
-            return .Err("mmap: " + linux.ErrorText(code))
-        }
-        opened.memory = mapped
-        opened.pool = self.connection.NewId()
-        var made = wayland.NewRequest(self.shm, 0)
-        made.U32(opened.pool)
-        made.Pass(descriptor)
-        made.I32(sizeI32(frameSize * 2))
-        self.send(&made)
-        var index usize = 0
-        while index < 2 {
-            const id = self.connection.NewId()
-            var buffer = wayland.NewRequest(opened.pool, 0)
-            buffer.U32(id)
-            buffer.I32(sizeI32(frameSize * u64.From(index)))
-            buffer.I32(sizeI32(u64.From(placed.Width)))
-            buffer.I32(sizeI32(u64.From(placed.Height)))
-            buffer.I32(sizeI32(u64.From(placed.Width) * 4))
-            buffer.U32(shmFormat(self.order))
-            self.send(&buffer)
-            opened.buffers[index] = id
-            index += 1
+        self.makeBuffers(&opened, placed.Width, placed.Height) else reason {
+            return .Err(reason)
         }
         opened.surface = self.connection.NewId()
         var surface = wayland.NewRequest(self.compositor, 0)
@@ -666,8 +640,94 @@ struct Window {
         opened.mark(0, 0, placed.Height - 1)
         opened.mark(1, 0, placed.Height - 1)
         self.views[slot] = opened
-        linux.CloseDescriptor(descriptor)
         .Ok(true)
+    }
+
+    fn makeBuffers(&self, &opened View, width u32, height u32) Result<void, String> {
+        const frameSize = u64.From(width) * u64.From(height) * 4
+        const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
+            return .Err("memfd: " + linux.Describe(error))
+        }
+        const mapped = MapShared(descriptor, frameSize * 2) else code {
+            linux.CloseDescriptor(descriptor)
+            return .Err("mmap: " + linux.ErrorText(code))
+        }
+        opened.memory = mapped
+        opened.pool = self.connection.NewId()
+        var made = wayland.NewRequest(self.shm, 0)
+        made.U32(opened.pool)
+        made.Pass(descriptor)
+        made.I32(sizeI32(frameSize * 2))
+        self.send(&made)
+        var index usize = 0
+        while index < 2 {
+            const id = self.connection.NewId()
+            var buffer = wayland.NewRequest(opened.pool, 0)
+            buffer.U32(id)
+            buffer.I32(sizeI32(frameSize * u64.From(index)))
+            buffer.I32(sizeI32(u64.From(width)))
+            buffer.I32(sizeI32(u64.From(height)))
+            buffer.I32(sizeI32(u64.From(width) * 4))
+            buffer.U32(shmFormat(self.order))
+            self.send(&buffer)
+            opened.buffers[index] = id
+            opened.busy[index] = false
+            index += 1
+        }
+        opened.width = width
+        opened.height = height
+        linux.CloseDescriptor(descriptor)
+        .Ok
+    }
+
+    // Shows task `id` from the part of the guest screen the guest reports
+    // it at, clipped to the screen; resizes its window when the size
+    // changed. Returns false when the task has no window or no part of it
+    // is on the screen.
+    fn MoveTask(&self, id u32, x i32, y i32, width i32, height i32) bool {
+        const left = clipped(x, 0, self.screenWidth)
+        const top = clipped(y, 0, self.screenHeight)
+        const right = clipped(x + width, 0, self.screenWidth)
+        const bottom = clipped(y + height, 0, self.screenHeight)
+        if right <= left || bottom <= top return false
+        var slot usize = 1
+        while slot < windowViews() {
+            if self.views[slot].used && self.views[slot].id == id {
+                return self.moveView(slot, left, top, right - left, bottom - top)
+            }
+            slot += 1
+        }
+        false
+    }
+
+    fn moveView(&self, slot usize, x u32, y u32, width u32, height u32) bool {
+        var opened = self.views[slot]
+        opened.x = x
+        opened.y = y
+        if opened.width != width || opened.height != height {
+            self.empty(opened.buffers[0], 0)
+            self.empty(opened.buffers[1], 0)
+            self.empty(opened.pool, 1)
+            Unmap(opened.memory)
+            self.makeBuffers(&opened, width, height) else reason {
+                self.failure = reason
+                self.views[slot] = opened
+                self.closeView(slot)
+                return false
+            }
+            var least = wayland.NewRequest(opened.toplevel, 8)
+            least.I32(sizeI32(u64.From(width)))
+            least.I32(sizeI32(u64.From(height)))
+            self.send(&least)
+            var most = wayland.NewRequest(opened.toplevel, 7)
+            most.I32(sizeI32(u64.From(width)))
+            most.I32(sizeI32(u64.From(height)))
+            self.send(&most)
+        }
+        opened.mark(0, 0, height - 1)
+        opened.mark(1, 0, height - 1)
+        self.views[slot] = opened
+        true
     }
 
     fn closeView(&self, slot usize) void {
@@ -688,6 +748,15 @@ struct Window {
         }
         self.views[slot] = noView()
     }
+}
+
+fn clipped(value i32, least u32, most u32) u32 {
+    if value <= 0 return least
+    const wide = u32.From(value) else error {
+        return least
+    }
+    if wide > most return most
+    wide
 }
 
 fn wholeRow(value u32) i32 {

@@ -57,3 +57,9 @@ test "a window's application follows the task's package" {
     expect(packageOf("org.lineageos.jelly/.MainActivity") == "org.lineageos.jelly")
     expect(packageOf("") == "android")
 }
+
+test "a task reported partly off the screen is clipped to it" {
+    expect(clipped(-40, 0, 1920) == 0)
+    expect(clipped(800, 0, 1920) == 800)
+    expect(clipped(2400, 0, 1920) == 1920)
+}
