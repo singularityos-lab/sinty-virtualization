@@ -95,6 +95,7 @@ fn Run($config own Config) i32 {
         checked = 0
         script = ""
         at = 0
+        commands = collections.NewQueue<TaskMessage>()
     }
     const Channel {
         sender as exitSender
@@ -134,6 +135,14 @@ fn Run($config own Config) i32 {
         sender as frameSender
         receiver as frameReceiver
     } = channel<DisplayFrame>(64)
+    const Channel {
+        sender as guestTaskSender
+        receiver as guestTaskReceiver
+    } = channel<TaskMessage>(64)
+    const Channel {
+        sender as hostTaskSender
+        receiver as hostTaskReceiver
+    } = channel<TaskMessage>(64)
     var recording = ""
     if parsed.Control != "" {
         recording = parsed.Control + "/playback.raw"
@@ -158,7 +167,9 @@ fn Run($config own Config) i32 {
         Height = parsed.Height
         Order = parsed.Order
     },
-            $frameSender
+            $frameSender,
+            $guestTaskSender,
+            $hostTaskReceiver
         ))
     var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0
@@ -190,7 +201,9 @@ fn Run($config own Config) i32 {
         $exitReceiver,
         $wakeReceiver,
         $resumeSender,
-        $frameReceiver
+        $frameReceiver,
+        $guestTaskReceiver,
+        $hostTaskSender
     )
     const code = $driving.wait()
     leave(code)
@@ -382,7 +395,9 @@ task drive(
     $exits Receiver<Exit>,
     $wakes Receiver<void>,
     $resumes Sender<bool>,
-    $frames Receiver<DisplayFrame>
+    $frames Receiver<DisplayFrame>,
+    $guestTasks Receiver<TaskMessage>,
+    $hostTasks Sender<TaskMessage>
 ) i32 {
     var shown = window
     var driver = control
@@ -395,6 +410,7 @@ task drive(
     }
     const scratch = NewBlock(4096)
     var composed = frameDamage { first = 0 last = 0 any = false }
+    var desk = NewDesk(shown.Width(), shown.Height())
     while true {
         select {
             const exit = exits.receive(): {
@@ -414,22 +430,21 @@ task drive(
                     Rdx
                     Answer as reply
                 } = exit
-                if Stopped {
-                    devices.serial.Flush()
-                    say(Reason)
-                    return stopCode(Reason)
+                if Stopped return stopped(&devices, Reason)
+                const access = portExit {
+                    Backdoor = Backdoor
+                    Write = Write
+                    Port = u64.From(Port)
+                    Size = u64.From(Size)
+                    Value = Value
+                    Rax = Rax
+                    Rbx = Rbx
+                    Rcx = Rcx
+                    Rdx = Rdx
                 }
-                var answer = backdoorAnswer(&devices, Rax, Rbx, Rcx, Rdx)
-                if !Backdoor {
-                    answer = portAnswer(&devices, Write, u64.From(Port), u64.From(Size), Value)
-                }
-                const answered = reply.send(answer)
+                const answered = reply.send(answerPort(&devices, access))
                 discard answered
-                if devices.ps2.resetAsked {
-                    devices.serial.Flush()
-                    say("guest asked for a reset")
-                    return 0
-                }
+                if devices.ps2.resetAsked return stopped(&devices, "guest asked for a reset")
             }
             wakes.receive(): {
                 if stdinOpen {
@@ -441,6 +456,16 @@ task drive(
             }
             const frame = frames.receive(): {
                 composed = withRows(composed, frame.First, frame.Last)
+            }
+            const message = guestTasks.receive(): {
+                driver.Record(message)
+                match arrange(&desk, &shown, message) {
+                    Some(command): {
+                        const sent = hostTasks.send(command)
+                        discard sent
+                    }
+                    None: {}
+                }
             }
             timeout 16.milliseconds: {}
             else error: {
@@ -455,13 +480,21 @@ task drive(
             return 0
         }
         const now = monotonicMicroseconds()
-        present(machine, &shown, framebuffer, bitmap, composed)
+        lastReport = show(machine, &shown, framebuffer, bitmap, composed, now, lastReport)
         composed = frameDamage { first = 0 last = 0 any = false }
-        if now - lastReport >= 10000000 && parsedWindow(shown) {
-            lastReport = now
-            report(shown)
-        }
         driver.Poll(now, framebuffer, &devices)
+        var commanding = true
+        while commanding {
+            match nextCommand(&driver, &shown) {
+                Some(command): {
+                    const sent = hostTasks.send(command)
+                    discard sent
+                }
+                None: {
+                    commanding = false
+                }
+            }
+        }
         var sending = true
         while sending {
             match devices.TakeReport() {
@@ -479,6 +512,133 @@ task drive(
     0
 }
 
+// Opens a window for a task the first time the guest shows it, in a cell
+// of the desk, and returns the command that places the task there;
+// closes the window of a task the guest closed. Tasks that never come to
+// the front, as those the system keeps in the background, get none.
+fn arrange(&desk Desk, &shown Window, message TaskMessage) Option<TaskMessage> {
+    if message.Kind == taskClosed() {
+        desk.Release(message.Task)
+        if shown.HasTask(message.Task) {
+            say("task " + format.U32(message.Task) + " closed its window")
+        }
+        shown.CloseTask(message.Task)
+        return .None
+    }
+    if message.Kind != taskShown() || !shown.active || shown.HasTask(message.Task) return .None
+    const free = desk.Take(message.Task)
+    var placed = Placement {
+        Id = message.Task
+        Title = taskTitle(message.Text)
+        AppId = "sinty-virtualization." + packageOf(message.Text)
+        X = 0
+        Y = 0
+        Width = 0
+        Height = 0
+    }
+    match free {
+        Some(cell): {
+            placed.X = cell.X
+            placed.Y = cell.Y
+            placed.Width = cell.Width
+            placed.Height = cell.Height
+        }
+        None: {
+            return .None
+        }
+    }
+    if !shown.OpenTask(placed) {
+        desk.Release(message.Task)
+        return .None
+    }
+    say("task " + format.U32(message.Task) + " has a window showing " + areaOf(placed))
+    .Some(TaskMessage {
+        Kind = taskPlace()
+        Task = message.Task
+        X = signed32Of(placed.X)
+        Y = signed32Of(placed.Y)
+        Width = signed32Of(placed.Width)
+        Height = signed32Of(placed.Height)
+        Flags = 0
+        Text = ""
+    })
+}
+
+fn areaOf(placed Placement) String {
+    const size = format.U32(placed.Width) + "x" + format.U32(placed.Height)
+    size + " at " + format.U32(placed.X) + "," + format.U32(placed.Y)
+}
+
+fn taskTitle(component String) String {
+    if component == "" return "Android"
+    text.Copy(component)
+}
+
+// Returns the package of a component written package/activity.
+fn packageOf(component String) String {
+    match text.Find(component, "/") {
+        Some(at): match text.Slice(component, 0, at) {
+            Ok(found): found
+            Err(error): "android"
+        }
+        None: "android"
+    }
+}
+
+// Returns the next command for the guest's tasks: one of the control
+// directory's first, then one of the windows.
+fn nextCommand(&driver Control, &shown Window) Option<TaskMessage> {
+    match driver.TakeCommand() {
+        Some(command): .Some(command)
+        None: shown.TakeCommand()
+    }
+}
+
+// Puts the rows the guest changed in the window and, every ten seconds,
+// reports how the window is doing; returns when it last reported.
+fn show(
+    machine Machine,
+    &shown Window,
+    framebuffer Block,
+    bitmap Block,
+    composed frameDamage,
+    now u64,
+    lastReport u64
+) u64 {
+    present(machine, &shown, framebuffer, bitmap, composed)
+    if now - lastReport < 10000000 || !parsedWindow(shown) return lastReport
+    report(shown)
+    now
+}
+
+// What a vCPU asked of a port or of the backdoor.
+struct portExit {
+    Backdoor bool
+    Write bool
+    Port u64
+    Size u64
+    Value u64
+    Rax u64
+    Rbx u64
+    Rcx u64
+    Rdx u64
+}
+
+fn answerPort(&devices Devices, access portExit) Answer {
+    if access.Backdoor {
+        return backdoorAnswer(&devices, access.Rax, access.Rbx, access.Rcx, access.Rdx)
+    }
+    portAnswer(&devices, access.Write, access.Port, access.Size, access.Value)
+}
+
+// Flushes the console and says why the machine stops; returns its exit
+// code.
+fn stopped(&devices Devices, reason String) i32 {
+    devices.serial.Flush()
+    say(reason)
+    if reason == "guest asked for a reset" return 0
+    stopCode(reason)
+}
 
 // Opens a file as a disk namespace. A writable one that does not exist
 // yet is created empty: the host gives it blocks only as the guest
@@ -560,15 +720,13 @@ fn present(
     bitmap Block,
     composed frameDamage
 ) void {
-    if framebuffer.size == 0 || !window.Ready() return
+    if framebuffer.size == 0 || !window.active return
     const written = damagedRows(machine, bitmap, window.Stride(), window.Height())
     var damage = written
     if composed.any {
         damage = withRows(written, composed.first, composed.last)
     }
-    if damage.any {
-        window.Present(framebuffer, damage.first, damage.last)
-    }
+    window.Present(framebuffer, damage.any, damage.first, damage.last)
 }
 
 fn report(window Window) void {

@@ -226,7 +226,9 @@ task runPci(
     $ticks Receiver<void>,
     $played Sender<own bytes.Bytes>,
     screen ScreenShape,
-    $frames Sender<DisplayFrame>
+    $frames Sender<DisplayFrame>,
+    $guestTasks Sender<TaskMessage>,
+    $hostTasks Receiver<TaskMessage>
 ) void {
     var bus = NewPci(3758096384, 3758112768, inputPresent, 3758129152, 3758145536)
     var display = NewSintyDisplay(machine, RamAt(layout), 19, screen.Order)
@@ -287,6 +289,18 @@ task runPci(
                     }
                     None: {}
                 }
+                var forwarding = true
+                while forwarding {
+                    match display.TakeTask() {
+                        Some(message): {
+                            const forwarded = guestTasks.send(message)
+                            discard forwarded
+                        }
+                        None: {
+                            forwarding = false
+                        }
+                    }
+                }
                 const answer = Answer { Value = access.Value Rbx = 0 Rcx = 0 Rdx = 0 }
                 const answered = reply.send(answer)
                 discard answered
@@ -294,6 +308,9 @@ task runPci(
                     disk.Process()
                 }
                 disk.Signal()
+            }
+            const command = hostTasks.receive(): {
+                discard display.SendTask(command)
             }
             const report = inputs.receive(): {
                 if bus.InputMaster() {

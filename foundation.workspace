@@ -3,3 +3,4 @@ member virtualization virtualization library
 member sinty-virtualization sinty-virtualization
 member sinty-virtualization-probe sinty-virtualization-probe
 member sinty-composer sinty-composer
+member sinty-tasks sinty-tasks

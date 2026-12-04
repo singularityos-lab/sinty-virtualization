@@ -1,6 +1,9 @@
 package virtualization
 
 import linux
+import std.bytes
+import std.collections
+import std.format
 import std.io
 import std.parse
 import std.text
@@ -9,7 +12,9 @@ import std.text
 // named `request` there asks for the screen in `latest.png`; a file named
 // `input` holds lines run one every quarter second:
 // `move X Y`, `press X Y`, `release X Y` in screen pixels, `key CODE`
-// with a Linux input key code, and `wait`.
+// with a Linux input key code, `wait`, and for the guest's tasks `place
+// TASK X Y WIDTH HEIGHT`, `front TASK` and `close TASK`. The messages the
+// guest sends about its tasks are added to `tasks.log`, one a line.
 struct Control {
     directory String
     width u32
@@ -18,6 +23,7 @@ struct Control {
     checked u64
     script String
     at u64
+    commands own collections.Queue<TaskMessage>
 
     fn Poll(&self, now u64, framebuffer Block, &devices Devices) void {
         if self.directory == "" || now - self.checked < 250000 return
@@ -94,6 +100,10 @@ struct Control {
         const first = fieldOf(line, 0)
         const x = numberOf(fieldOf(line, 1))
         const y = numberOf(fieldOf(line, 2))
+        if first == "place" || first == "front" || first == "close" {
+            self.command(line)
+            return
+        }
         if first == "key" {
             devices.Key(narrow32(x), true)
             devices.Key(narrow32(x), false)
@@ -105,6 +115,45 @@ struct Control {
             const atY = screenScaled(y, self.height)
             devices.Pointer(atX, atY, 0, 0, buttons, 0)
         }
+    }
+
+    // Writes `message` from the guest at the end of `tasks.log`.
+    fn Record(self, message TaskMessage) void {
+        if self.directory == "" return
+        const line = format.U32(message.Kind) + " " + format.U32(message.Task) + " " +
+            format.I32(message.X) + " " + format.I32(message.Y) + " " +
+            format.I32(message.Width) + " " + format.I32(message.Height) + " " +
+            format.U32(message.Flags) + " " + message.Text + "\n"
+        appendText(self.directory + "/tasks.log", line)
+    }
+
+    fn command(&self, line String) void {
+        const first = fieldOf(line, 0)
+        var kind u32 = 1
+        if first == "front" {
+            kind = 3
+        }
+        if first == "close" {
+            kind = 2
+        }
+        const message = TaskMessage {
+            Kind = kind
+            Task = narrow32(numberOf(fieldOf(line, 1)))
+            X = signed32Of(narrow32(numberOf(fieldOf(line, 2))))
+            Y = signed32Of(narrow32(numberOf(fieldOf(line, 3))))
+            Width = signed32Of(narrow32(numberOf(fieldOf(line, 4))))
+            Height = signed32Of(narrow32(numberOf(fieldOf(line, 5))))
+            Flags = 0
+            Text = ""
+        }
+        if self.commands.Len() < 64 {
+            self.commands.Enqueue($message)
+        }
+    }
+
+    // Hands out the next command for the guest's tasks, if any.
+    fn TakeCommand(&self) Option<TaskMessage> {
+        self.commands.Dequeue()
     }
 }
 
@@ -144,4 +193,14 @@ fn numberOf(value String) u64 {
         return 0
     }
     found
+}
+
+// Adds `line` at the end of the file at `path`, creating it.
+fn appendText(path String, line String) void {
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() | linux.AppendFlag()
+    const descriptor = linux.OpenFile(path, flags, 420) else {
+        return
+    }
+    discard writeBytes(descriptor, bytes.FromText(line))
+    linux.CloseDescriptor(descriptor)
 }

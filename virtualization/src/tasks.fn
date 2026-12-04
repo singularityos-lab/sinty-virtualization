@@ -1,0 +1,159 @@
+package virtualization
+
+import std.bytes
+
+// Bytes of one message of the task channel, and of the text it carries.
+fn taskEntry() u64 {
+    128
+}
+
+fn taskText() u64 {
+    96
+}
+
+fn taskClosed() u32 {
+    2
+}
+
+fn taskShown() u32 {
+    4
+}
+
+fn taskPlace() u32 {
+    1
+}
+
+fn taskClose() u32 {
+    2
+}
+
+fn taskFront() u32 {
+    3
+}
+
+// One message of the task channel of the Sinty display, between the
+// guest's task bridge and the windows that show its tasks.
+//
+// From the guest: 1 a task opened (Text holds package/activity), 2 a
+// task closed, 3 a task gained (Flags 1) or lost (Flags 0) the focus, 4 a
+// task came to the front, 5 a task went to the back, 6 a task has the
+// bounds X, Y, Width, Height on the guest screen, 7 a task has the title
+// Text.
+//
+// From the host: 1 place a task at X, Y, Width, Height, 2 close it, 3
+// bring it to the front and focus it, 4 send it to the back.
+struct TaskMessage {
+    Kind u32
+    Task u32
+    X i32
+    Y i32
+    Width i32
+    Height i32
+    Flags u32
+    Text String
+}
+
+fn signed32Of(value u32) i32 {
+    match i32.From(value) {
+        Ok(fits): fits
+        Err(error): {
+            match i32.From(i64.From(value) - 4294967296) {
+                Ok(negative): negative
+                Err(other): 0
+            }
+        }
+    }
+}
+
+fn unsigned32Of(value i32) u32 {
+    match u32.From(value) {
+        Ok(fits): fits
+        Err(error): {
+            match u32.From(i64.From(value) + 4294967296) {
+                Ok(wrapped): wrapped
+                Err(other): 0
+            }
+        }
+    }
+}
+
+// Reads the message in `entry`, taskEntry() bytes of guest memory.
+fn ReadTaskMessage(entry Block) TaskMessage {
+    const length = smaller64u(u64.From(entry.Peek32(28)), taskText())
+    var text = ""
+    match bytes.NewBuilder(taskText()) {
+        Ok(made): {
+            var builder = made
+            var at u64 = 0
+            var whole = true
+            while at < length && whole {
+                match builder.WriteByte(u64.From(entry.Peek8(32 + at))) {
+                    Ok: {}
+                    Err(error): {
+                        whole = false
+                    }
+                }
+                at += 1
+            }
+            match builder.Finish() {
+                Ok(finished): {
+                    match finished.Text() {
+                        Ok(decoded): {
+                            text = decoded
+                        }
+                        Err(error): {}
+                    }
+                }
+                Err(error): {}
+            }
+        }
+        Err(error): {}
+    }
+    TaskMessage {
+        Kind = entry.Peek32(0)
+        Task = entry.Peek32(4)
+        X = signed32Of(entry.Peek32(8))
+        Y = signed32Of(entry.Peek32(12))
+        Width = signed32Of(entry.Peek32(16))
+        Height = signed32Of(entry.Peek32(20))
+        Flags = entry.Peek32(24)
+        Text = text
+    }
+}
+
+// Writes `message` into `entry`, its text cut to what fits.
+fn WriteTaskMessage(entry Block, message TaskMessage) void {
+    entry.Poke32(0, message.Kind)
+    entry.Poke32(4, message.Task)
+    entry.Poke32(8, unsigned32Of(message.X))
+    entry.Poke32(12, unsigned32Of(message.Y))
+    entry.Poke32(16, unsigned32Of(message.Width))
+    entry.Poke32(20, unsigned32Of(message.Height))
+    entry.Poke32(24, message.Flags)
+    const text = bytes.FromText(message.Text)
+    var length u64 = 0
+    match text.Len() {
+        Ok(count): {
+            length = smaller64u(count, taskText())
+        }
+        Err(error): {}
+    }
+    var at u64 = 0
+    while at < taskText() {
+        var value u64 = 0
+        if at < length {
+            match text.At(at) {
+                Ok(byte): {
+                    value = byte
+                }
+                Err(error): {}
+            }
+        }
+        match u8.From(value) {
+            Ok(byte): entry.Poke8(32 + at, byte)
+            Err(error): entry.Poke8(32 + at, 0)
+        }
+        at += 1
+    }
+    entry.Poke32(28, narrow32(length))
+}

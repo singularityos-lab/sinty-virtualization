@@ -113,11 +113,20 @@ metadata and userdata.
 `sinty-composer` is the guest's display composer, an
 `android.hardware.graphics.composer3` service. It puts each layer that fits
 on a plane of the Sinty display device, which the monitor blends, and leaves
-the rest to SurfaceFlinger. Given its binary, linked statically since the
-guest has no glibc, `adapt.sh` installs it in place of the vendor composer.
+the rest to SurfaceFlinger. Given its binary with `--composer`, `adapt.sh`
+installs it in place of the vendor composer.
+
+`sinty-tasks` connects Android's tasks to host windows. It reports each task
+that opens, comes forward or closes over the display's task channel, and
+moves and resizes tasks as the monitor asks, with the display in freeform
+mode. Given its binary with `--tasks`, `adapt.sh` installs it in system_ext
+with its SELinux policy and turns on freeform windows. With `--window`, the
+monitor gives each task that comes forward a window of its own, showing the
+part of the guest screen the task was placed on. Both binaries are linked
+statically, since the guest has no glibc.
 
 ```sh
-guest/lineage/adapt.sh IMAGES [COMPOSER]
+guest/lineage/adapt.sh IMAGES [--composer COMPOSER] [--tasks TASKS]
 guest/lineage/run.sh build/sinty-virtualization IMAGES DATA
 ```
 

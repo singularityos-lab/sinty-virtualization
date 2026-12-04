@@ -1,5 +1,7 @@
 package virtualization
 
+import std.collections
+
 // The most planes the Sinty display composes.
 fn displayPlanes() u64 {
     16
@@ -36,6 +38,14 @@ struct DisplayFrame {
 // sequence of the last commit shown, 56 and 60 the guest address of the
 // boot framebuffer the planes replace, 64 its size in bytes.
 //
+// Feature bit 1 is the task channel, two rings of taskEntry() byte
+// messages in guest memory: 72 and 76 the address of the ring the guest
+// writes, 80 its entries (a power of two), 84 its head (the guest writes
+// the index after its last message), 88 its tail; 92 and 96 the address
+// of the ring the host writes, 100 its entries, 104 its head, 108 its
+// tail (the guest writes the index after the last message it read).
+// Status bit 3 says the host queued messages.
+//
 // A command is 64 bytes: 0 kind (1 set a plane, 2 clear it, 3 commit),
 // 4 plane, 8 DRM format, 12 stride, 16 width, 20 height, 24 x, 28 y (both
 // signed), 32 z, 36 page count, 40 address of the list of the buffer's
@@ -61,10 +71,18 @@ struct SintyDisplay {
     shown Block
     sequence u32
     nextBlank u64
+    outbox u64
+    outEntries u32
+    outTail u32
+    inbox u64
+    inEntries u32
+    inHead u32
+    inTail u32
+    received own collections.Queue<TaskMessage>
 
     fn Read(&self, offset u64) u32 {
         if offset == 0 return 1
-        if offset == 4 return 1
+        if offset == 4 return 3
         if offset == 8 {
             const value = self.status
             self.status = 0
@@ -92,6 +110,19 @@ struct SintyDisplay {
         if offset == 56 return narrow32(self.boot)
         if offset == 60 return narrow32(self.boot >> 32)
         if offset == 64 return narrow32(self.screen.size)
+        self.taskRegister(offset)
+    }
+
+    fn taskRegister(self, offset u64) u32 {
+        if offset == 72 return narrow32(self.outbox)
+        if offset == 76 return narrow32(self.outbox >> 32)
+        if offset == 80 return self.outEntries
+        if offset == 88 return self.outTail
+        if offset == 92 return narrow32(self.inbox)
+        if offset == 96 return narrow32(self.inbox >> 32)
+        if offset == 100 return self.inEntries
+        if offset == 104 return self.inHead
+        if offset == 108 return self.inTail
         0
     }
 
@@ -118,7 +149,92 @@ struct SintyDisplay {
             return .None
         }
         if offset == 44 return self.run(value)
+        self.taskWrite(offset, value)
         .None
+    }
+
+    fn taskWrite(&self, offset u64, value u32) void {
+        if offset == 72 {
+            self.outbox = withHalf(self.outbox, false, value)
+            self.outTail = 0
+            return
+        }
+        if offset == 76 {
+            self.outbox = withHalf(self.outbox, true, value)
+            return
+        }
+        if offset == 80 {
+            self.outEntries = value
+            self.outTail = 0
+            return
+        }
+        if offset == 84 {
+            self.readTasks(value)
+            return
+        }
+        if offset == 92 {
+            self.inbox = withHalf(self.inbox, false, value)
+            self.inHead = 0
+            self.inTail = 0
+            return
+        }
+        if offset == 96 {
+            self.inbox = withHalf(self.inbox, true, value)
+            return
+        }
+        if offset == 100 {
+            self.inEntries = value
+            self.inHead = 0
+            self.inTail = 0
+            return
+        }
+        if offset == 108 && powerOfTwo(self.inEntries) {
+            self.inTail = value % self.inEntries
+        }
+    }
+
+    // Takes the messages the guest wrote up to `head`; TakeTask hands
+    // them out.
+    fn readTasks(&self, head u32) void {
+        if self.outbox == 0 || !powerOfTwo(self.outEntries) return
+        var guard u32 = 0
+        while self.outTail != head % self.outEntries && guard < self.outEntries {
+            const at = self.outbox + u64.From(self.outTail) * taskEntry()
+            match self.ram.Span(at, taskEntry()) {
+                Some(entry): {
+                    if self.received.Len() < 256 {
+                        self.received.Enqueue(ReadTaskMessage(entry))
+                    }
+                }
+                None: {}
+            }
+            self.outTail = (self.outTail + 1) % self.outEntries
+            guard += 1
+        }
+    }
+
+    // Hands out the next message the guest sent, if any.
+    fn TakeTask(&self) Option<TaskMessage> {
+        self.received.Dequeue()
+    }
+
+    // Queues `message` for the guest and raises the interrupt; returns
+    // false when the guest has no ring yet or its ring is full.
+    fn SendTask(&self, message TaskMessage) bool {
+        if self.inbox == 0 || !powerOfTwo(self.inEntries) return false
+        const next = (self.inHead + 1) % self.inEntries
+        if next == self.inTail return false
+        const at = self.inbox + u64.From(self.inHead) * taskEntry()
+        match self.ram.Span(at, taskEntry()) {
+            Some(entry): WriteTaskMessage(entry, message)
+            None: {
+                return false
+            }
+        }
+        self.inHead = next
+        self.status = self.status | 8
+        self.Signal()
+        true
     }
 
     fn run(&self, head u32) Option<DisplayFrame> {
@@ -489,5 +605,13 @@ fn NewSintyDisplay(machine Machine, ram Ram, line u32, order PixelOrder) SintyDi
         shown = NewBlock(table)
         sequence = 0
         nextBlank = 0
+        outbox = 0
+        outEntries = 0
+        outTail = 0
+        inbox = 0
+        inEntries = 0
+        inHead = 0
+        inTail = 0
+        received = collections.NewQueue<TaskMessage>()
     }
 }

@@ -1,0 +1,361 @@
+package sinty.tasks
+
+import binder
+import drm
+import linux
+import std.format
+import std.text
+
+fn managerDescriptor() String {
+    "android.app.IActivityTaskManager"
+}
+
+fn listenerDescriptor() String {
+    "android.app.ITaskStackListener"
+}
+
+fn windowDescriptor() String {
+    "android.view.IWindowManager"
+}
+
+fn listenerCookie() u64 {
+    4096
+}
+
+fn checkService() u32 {
+    3
+}
+
+fn removeTaskCall() u32 {
+    21
+}
+
+fn setFocusedTaskCall() u32 {
+    19
+}
+
+fn registerListenerCall() u32 {
+    45
+}
+
+fn resizeTaskCall() u32 {
+    48
+}
+
+fn setWindowingModeCall() u32 {
+    101
+}
+
+fn freeform() i32 {
+    5
+}
+
+fn taskCreated() u32 {
+    9
+}
+
+fn taskRemoved() u32 {
+    10
+}
+
+fn taskMovedToFront() u32 {
+    11
+}
+
+fn taskFocusChanged() u32 {
+    21
+}
+
+fn taskMovedToBack() u32 {
+    23
+}
+
+fn binderToken() u64 {
+    1
+}
+
+fn cardToken() u64 {
+    2
+}
+
+// Hears the task changes of ActivityTaskManager and tells the monitor.
+struct Listener implements binder.Service {
+    card i32
+
+    fn Transact(
+        &self,
+        call binder.Incoming,
+        &data binder.Reader,
+        &reply binder.Parcel,
+        &process binder.Process
+    ) bool {
+        if !data.InterfaceToken(listenerDescriptor()) return false
+        if call.Code == taskCreated() {
+            const id = data.Int32()
+            var component = ""
+            if data.Int32() != 0 {
+                component = data.String16() + "/" + data.String16()
+            }
+            self.tell(opened(), id, 0, component)
+            return true
+        }
+        if call.Code == taskRemoved() {
+            self.tell(closed(), data.Int32(), 0, "")
+            return true
+        }
+        if call.Code == taskFocusChanged() {
+            const id = data.Int32()
+            var flags u32 = 0
+            if data.Bool() {
+                flags = 1
+            }
+            self.tell(focused(), id, flags, "")
+            return true
+        }
+        if call.Code == taskMovedToFront() {
+            self.tell(front(), runningTask(&data), 0, "")
+            return true
+        }
+        if call.Code == taskMovedToBack() {
+            self.tell(back(), runningTask(&data), 0, "")
+        }
+        true
+    }
+
+    fn tell(self, kind u32, id i32, flags u32, detail String) void {
+        Log("task " + format.I32(id) + " event " + format.U32(kind) + " " + detail)
+        Send(self.card, Message {
+            Kind = kind
+            Task = id
+            X = 0
+            Y = 0
+            Width = 0
+            Height = 0
+            Flags = flags
+            Text = text.Copy(detail)
+        })
+    }
+}
+
+// Reads the task id of the RunningTaskInfo at the reader's position: it
+// is written after a null mark, the id the class still carries and the
+// user id.
+fn runningTask(&data binder.Reader) i32 {
+    if data.Int32() == 0 return -1
+    discard data.Int32()
+    discard data.Int32()
+    data.Int32()
+}
+
+// Finds the service called `name` and keeps a handle to it.
+fn find(&process binder.Process, &listener Listener, name String) Result<u32, String> {
+    var parcel = binder.NewParcel()
+    parcel.InterfaceToken("android.os.IServiceManager")
+    parcel.String16(name)
+    const reply = process.Call(0, checkService(), parcel, &listener) else error {
+        return .Err("checkService failed: " + format.I32(error))
+    }
+    var data = reply.Data
+    const exception = data.Int32()
+    const found = data.Object()
+    var kept = false
+    match found.Kind {
+        Remote: {
+            if reply.Status == 0 && exception == 0 {
+                match process.Keep(found.Handle) {
+                    Ok: {
+                        kept = true
+                    }
+                    Err(error): {}
+                }
+            }
+        }
+        _: {}
+    }
+    process.Done(reply)
+    if !kept {
+        return .Err(name + " not found: " + format.I32(exception))
+    }
+    .Ok(found.Handle)
+}
+
+// Calls `code` of the service behind `handle` and tells whether it
+// answered without an exception.
+fn invoke(
+    &process binder.Process,
+    &listener Listener,
+    handle u32,
+    code u32,
+    parcel binder.Parcel,
+    what String
+) bool {
+    const reply = process.Call(handle, code, parcel, &listener) else error {
+        Log(what + " failed: " + format.I32(error))
+        return false
+    }
+    var data = reply.Data
+    const exception = data.Int32()
+    process.Done(reply)
+    if reply.Status != 0 || exception != 0 {
+        Log(what + " refused: " + format.I32(reply.Status) + " " + format.I32(exception))
+        return false
+    }
+    true
+}
+
+fn listen(&process binder.Process, &listener Listener, manager u32) bool {
+    var parcel = binder.NewParcel()
+    parcel.InterfaceToken(managerDescriptor())
+    parcel.Local(listenerCookie())
+    const what = "registerTaskStackListener"
+    invoke(&process, &listener, manager, registerListenerCall(), parcel, what)
+}
+
+// Finds the services and registers the listener, trying again for up to
+// five minutes while the system server starts.
+fn connect(&process binder.Process, &listener Listener) Result<u32, String> {
+    var tries = 0
+    while tries < 600 {
+        match find(&process, &listener, "activity_task") {
+            Ok(manager): {
+                if listen(&process, &listener, manager) return .Ok(manager)
+            }
+            Err(error): {}
+        }
+        linux.Pause(500)
+        tries += 1
+    }
+    .Err("ActivityTaskManager did not take the listener")
+}
+
+// Lets every task of the default display be a free window, waiting for
+// the window manager while the system server starts it.
+fn makeFreeform(&process binder.Process, &listener Listener) void {
+    var tries = 0
+    while tries < 600 {
+        match find(&process, &listener, "window") {
+            Ok(window): {
+                var parcel = binder.NewParcel()
+                parcel.InterfaceToken(windowDescriptor())
+                parcel.Int32(0)
+                parcel.Int32(freeform())
+                const what = "setWindowingMode"
+                if invoke(&process, &listener, window, setWindowingModeCall(), parcel, what) {
+                    Log("display 0 is freeform")
+                }
+                return
+            }
+            Err(error): {}
+        }
+        linux.Pause(500)
+        tries += 1
+    }
+    Log("the window manager did not appear")
+}
+
+// Carries out a command of the monitor about a task.
+fn obey(&process binder.Process, &listener Listener, manager u32, command Message) void {
+    var parcel = binder.NewParcel()
+    parcel.InterfaceToken(managerDescriptor())
+    parcel.Int32(command.Task)
+    if command.Kind == placeTask() {
+        parcel.Int32(1)
+        parcel.Int32(command.X)
+        parcel.Int32(command.Y)
+        parcel.Int32(command.X + command.Width)
+        parcel.Int32(command.Y + command.Height)
+        parcel.Int32(0)
+        if invoke(&process, &listener, manager, resizeTaskCall(), parcel, "resizeTask") {
+            Log("task " + format.I32(command.Task) + " placed")
+        }
+        return
+    }
+    if command.Kind == closeTask() {
+        if invoke(&process, &listener, manager, removeTaskCall(), parcel, "removeTask") {
+            Log("task " + format.I32(command.Task) + " removed")
+        }
+        return
+    }
+    if command.Kind == raiseTask() {
+        const what = "setFocusedTask"
+        if invoke(&process, &listener, manager, setFocusedTaskCall(), parcel, what) {
+            Log("task " + format.I32(command.Task) + " focused")
+        }
+    }
+}
+
+fn readCommands(&process binder.Process, &listener Listener, manager u32) bool {
+    const events = drm.ReadEvents(listener.card) else error {
+        Log("cannot read the card: " + format.I32(error))
+        return false
+    }
+    var queue = events
+    while true {
+        match queue.Dequeue() {
+            Some(event): {
+                if event.Kind == taskEvent() {
+                    obey(&process, &listener, manager, decode(event.Body))
+                }
+            }
+            None: {
+                return true
+            }
+        }
+    }
+    true
+}
+
+fn serve(&process binder.Process, &listener Listener, manager u32) i32 {
+    const poller = linux.NewPoller() else error {
+        Log("cannot watch: " + linux.Describe(error))
+        return 4
+    }
+    poller.Watch(process.Descriptor(), binderToken()) else error {
+        Log("cannot watch binder: " + linux.Describe(error))
+        return 4
+    }
+    poller.Watch(listener.card, cardToken()) else error {
+        Log("cannot watch the card: " + linux.Describe(error))
+        return 4
+    }
+    while true {
+        const ready = poller.Wait(-1) else error {
+            Log("wait failed: " + linux.Describe(error))
+            return 5
+        }
+        if ready.Token == binderToken() {
+            const served = process.ServeFor(&listener, 0) else error {
+                Log("binder failed: " + format.I32(error))
+                return 5
+            }
+            discard served
+        }
+        if ready.Token == cardToken() && !readCommands(&process, &listener, manager) return 6
+    }
+    0
+}
+
+fn main(args [String]) i32 {
+    Log("starting")
+    const card = linux.OpenFile("/dev/dri/card0", linux.ReadWriteFlag(), 0) else error {
+        Log("cannot open the card: " + linux.Describe(error))
+        return 1
+    }
+    drm.DriverSignal(card, listenRequest()) else error {
+        Log("the display has no task channel: " + format.I32(error))
+        return 1
+    }
+    const opened = binder.OpenProcess(0) else error {
+        Log("cannot open /dev/binder: " + format.I32(error))
+        return 1
+    }
+    var process = opened
+    var listener = Listener { card = card }
+    const manager = connect(&process, &listener) else error {
+        Log(error)
+        return 2
+    }
+    Log("listening")
+    makeFreeform(&process, &listener)
+    serve(&process, &listener, manager)
+}

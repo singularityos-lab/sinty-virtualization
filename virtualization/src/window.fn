@@ -1,27 +1,26 @@
 package virtualization
 
 import linux
+import std.collections
 import std.text
 import wayland
 
-// A window of the host's Wayland session showing the guest framebuffer,
-// and passing the keyboard and pointer over it to the guest.
-struct Window {
-    active bool
-    connection own wayland.Connection
-    registry u32
-    compositor u32
-    shm u32
-    wmBase u32
-    seat u32
+// The most windows one machine shows: the whole screen and a task in each
+// of the others.
+fn windowViews() usize {
+    8
+}
+
+// One window of the host's session: the whole guest screen, or the part
+// of it a guest task was placed in.
+struct View {
+    used bool
+    id u32
     surface u32
     xdgSurface u32
     toplevel u32
-    pointer u32
-    keyboard u32
-    width u32
-    height u32
-    pool Block
+    pool u32
+    memory Block
     buffers [2]u32
     busy [2]bool
     staleFirst [2]u32
@@ -30,6 +29,123 @@ struct Window {
     frameWait u32
     configured bool
     closed bool
+    x u32
+    y u32
+    width u32
+    height u32
+
+    // Tells whether the compositor is ready for a new frame and a buffer
+    // is free.
+    fn Ready(self) bool {
+        if !self.used || !self.configured || self.closed || self.frameWait != 0 return false
+        !self.busy[0] || !self.busy[1]
+    }
+
+    fn mark(&self, slot usize, first u32, last u32) void {
+        if !self.stale[slot] {
+            self.staleFirst[slot] = first
+            self.staleLast[slot] = last
+            self.stale[slot] = true
+            return
+        }
+        if first < self.staleFirst[slot] {
+            self.staleFirst[slot] = first
+        }
+        if last > self.staleLast[slot] {
+            self.staleLast[slot] = last
+        }
+    }
+
+    // Notes that rows `first` to `last` of the guest screen changed, as
+    // rows of this opened.
+    fn Changed(&self, first u32, last u32) void {
+        if !self.used || last < self.y || first >= self.y + self.height return
+        var top u32 = 0
+        if first > self.y {
+            top = first - self.y
+        }
+        var bottom = self.height - 1
+        if last < self.y + self.height - 1 {
+            bottom = last - self.y
+        }
+        self.mark(0, top, bottom)
+        self.mark(1, top, bottom)
+    }
+
+    // Picks the buffer to fill next and copies into it the rows it lacks;
+    // returns the rows to show or none when it lacks nothing.
+    fn fill(&self, framebuffer Block, stride u64) Option<usize> {
+        var slot usize = 1
+        if !self.busy[0] {
+            slot = 0
+        }
+        if !self.stale[slot] return .None
+        const row = u64.From(self.width) * 4
+        const size = row * u64.From(self.height)
+        var line = self.staleFirst[slot]
+        while line <= self.staleLast[slot] {
+            const from = u64.From(self.y + line) * stride + u64.From(self.x) * 4
+            const into = u64.From(slot) * size + u64.From(line) * row
+            self.memory.CopyFrom(into, framebuffer, from, row)
+            line += 1
+        }
+        .Some(slot)
+    }
+}
+
+fn noView() View {
+    View {
+        used = false
+        id = 0
+        surface = 0
+        xdgSurface = 0
+        toplevel = 0
+        pool = 0
+        memory = Block { base = addressPointer(0) size = 0 }
+        buffers = [0, 0]
+        busy = [false, false]
+        staleFirst = [0, 0]
+        staleLast = [0, 0]
+        stale = [false, false]
+        frameWait = 0
+        configured = false
+        closed = false
+        x = 0
+        y = 0
+        width = 0
+        height = 0
+    }
+}
+
+// Where a view sits on the guest screen, and what the host calls it.
+struct Placement {
+    Id u32
+    Title String
+    AppId String
+    X u32
+    Y u32
+    Width u32
+    Height u32
+}
+
+// The windows of the host's Wayland session showing the guest screen,
+// whole and task by task, passing the keyboard and pointer over them to
+// the guest.
+struct Window {
+    active bool
+    connection own wayland.Connection
+    registry u32
+    compositor u32
+    shm u32
+    wmBase u32
+    seat u32
+    pointer u32
+    keyboard u32
+    screenWidth u32
+    screenHeight u32
+    order PixelOrder
+    views [8]View
+    pointed usize
     lastX f64
     lastY f64
     havePosition bool
@@ -38,6 +154,7 @@ struct Window {
     failure String
     shown u64
     released u64
+    commands own collections.Queue<TaskMessage>
 
     fn send(&self, &request wayland.Request) void {
         match self.connection.Send(&request) {
@@ -65,9 +182,29 @@ struct Window {
         self.released
     }
 
-    // Tells whether the compositor closed the window or the connection.
+    // Tells whether the compositor closed the window of the whole screen
+    // or the connection.
     fn Closed(self) bool {
-        self.active && (self.closed || self.failure != "")
+        self.active && (self.views[0].closed || self.failure != "")
+    }
+
+    // Returns the next message for the guest's tasks: a window was
+    // focused or closed.
+    fn TakeCommand(&self) Option<TaskMessage> {
+        self.commands.Dequeue()
+    }
+
+    fn command(&self, kind u32, id u32) void {
+        self.commands.Enqueue(TaskMessage {
+            Kind = kind
+            Task = id
+            X = 0
+            Y = 0
+            Width = 0
+            Height = 0
+            Flags = 0
+            Text = ""
+        })
     }
 
     // Handles everything the compositor sent, passing input to the
@@ -110,35 +247,6 @@ struct Window {
             self.send(&pong)
             return
         }
-        if object == self.xdgSurface {
-            var args = wayland.ArgsOf(event)
-            var ack = wayland.NewRequest(self.xdgSurface, 4)
-            ack.U32(args.U32())
-            self.send(&ack)
-            self.configured = true
-            return
-        }
-        if object == self.toplevel {
-            if event.Opcode == 1 {
-                self.closed = true
-            }
-            return
-        }
-        if object == self.frameWait && object != 0 {
-            self.frameWait = 0
-            self.shown += 1
-            return
-        }
-        if object == self.buffers[0] {
-            self.busy[0] = false
-            self.released += 1
-            return
-        }
-        if object == self.buffers[1] {
-            self.busy[1] = false
-            self.released += 1
-            return
-        }
         if object == self.seat {
             self.seatEvent(event)
             return
@@ -149,7 +257,56 @@ struct Window {
         }
         if object == self.keyboard && object != 0 {
             self.keyboardEvent(event, &devices)
+            return
         }
+        var slot usize = 0
+        while slot < windowViews() {
+            if self.views[slot].used && self.viewEvent(slot, event) return
+            slot += 1
+        }
+    }
+
+    // Handles an event for an object of view `slot`; tells whether the
+    // object was one of its.
+    fn viewEvent(&self, slot usize, event wayland.Event) bool {
+        const object = event.Object
+        if object == self.views[slot].xdgSurface {
+            var args = wayland.ArgsOf(event)
+            var ack = wayland.NewRequest(object, 4)
+            ack.U32(args.U32())
+            self.send(&ack)
+            self.views[slot].configured = true
+            return true
+        }
+        if object == self.views[slot].toplevel {
+            if event.Opcode == 1 {
+                self.closeAsked(slot)
+            }
+            return true
+        }
+        if object == self.views[slot].frameWait && object != 0 {
+            self.views[slot].frameWait = 0
+            self.shown += 1
+            return true
+        }
+        var index usize = 0
+        while index < 2 {
+            if object == self.views[slot].buffers[index] {
+                self.views[slot].busy[index] = false
+                self.released += 1
+                return true
+            }
+            index += 1
+        }
+        false
+    }
+
+    fn closeAsked(&self, slot usize) void {
+        if slot == 0 {
+            self.views[0].closed = true
+            return
+        }
+        self.command(taskClose(), self.views[slot].id)
     }
 
     fn seatEvent(&self, event wayland.Event) void {
@@ -177,6 +334,16 @@ struct Window {
             request.U32(self.keyboard)
             self.send(&request)
         }
+    }
+
+    // Returns the view showing `surface`, or the whole screen.
+    fn viewOf(self, surface u32) usize {
+        var slot usize = 0
+        while slot < windowViews() {
+            if self.views[slot].used && self.views[slot].surface == surface return slot
+            slot += 1
+        }
+        0
     }
 
     fn pointerEvent(&self, event wayland.Event, &devices Devices) void {
@@ -207,7 +374,7 @@ struct Window {
 
     fn entered(&self, &args wayland.Args, &devices Devices) void {
         const serial = args.U32()
-        discard args.U32()
+        self.pointed = self.viewOf(args.U32())
         const x = args.Fixed()
         const y = args.Fixed()
         var cursor = wayland.NewRequest(self.pointer, 0)
@@ -216,6 +383,7 @@ struct Window {
         cursor.I32(0)
         cursor.I32(0)
         self.send(&cursor)
+        self.havePosition = false
         self.moveTo(x, y, &devices)
     }
 
@@ -273,15 +441,27 @@ struct Window {
         self.report(dx, dy, 0, &devices)
     }
 
+    // Tells the guest where the pointer is on its whole screen.
     fn report(&self, dx i32, dy i32, wheel i32, &devices Devices) void {
-        const x = scaledPosition(self.lastX, self.width)
-        const y = scaledPosition(self.lastY, self.height)
+        const opened = self.views[self.pointed]
+        const left = f64.From(opened.x) + self.lastX
+        const top = f64.From(opened.y) + self.lastY
+        const x = scaledPosition(left, self.screenWidth)
+        const y = scaledPosition(top, self.screenHeight)
         devices.Pointer(x, y, dx, dy, self.buttons, wheel)
     }
 
     fn keyboardEvent(&self, event wayland.Event, &devices Devices) void {
-        if event.Opcode != 3 return
         var args = wayland.ArgsOf(event)
+        if event.Opcode == 1 {
+            discard args.U32()
+            const slot = self.viewOf(args.U32())
+            if slot != 0 {
+                self.command(taskFront(), self.views[slot].id)
+            }
+            return
+        }
+        if event.Opcode != 3 return
         discard args.U32()
         discard args.U32()
         const key = args.U32()
@@ -289,26 +469,9 @@ struct Window {
         devices.Key(key, state == 1)
     }
 
-    // Tells whether the compositor is ready for a new frame and a buffer
-    // is free.
+    // Tells whether the window of the whole screen can take a frame.
     fn Ready(self) bool {
-        if !self.active || !self.configured || self.Closed() || self.frameWait != 0 return false
-        !self.busy[0] || !self.busy[1]
-    }
-
-    fn mark(&self, slot usize, first u32, last u32) void {
-        if !self.stale[slot] {
-            self.staleFirst[slot] = first
-            self.staleLast[slot] = last
-            self.stale[slot] = true
-            return
-        }
-        if first < self.staleFirst[slot] {
-            self.staleFirst[slot] = first
-        }
-        if last > self.staleLast[slot] {
-            self.staleLast[slot] = last
-        }
+        self.active && !self.Closed() && self.views[0].Ready()
     }
 
     fn Descriptor(self) i32 {
@@ -317,51 +480,197 @@ struct Window {
     }
 
     fn Stride(self) u32 {
-        self.width * 4
+        self.screenWidth * 4
     }
 
     fn Height(self) u32 {
-        self.height
+        self.screenHeight
     }
 
-    // Shows the framebuffer after rows `changedFirst` to `changedLast`
-    // changed. Each buffer gets the rows that changed since it was last
-    // filled.
-    fn Present(&self, framebuffer Block, changedFirst u32, changedLast u32) void {
-        if !self.Ready() return
-        var slot usize = 1
-        if !self.busy[0] {
-            slot = 0
+    fn Width(self) u32 {
+        self.screenWidth
+    }
+
+    // Notes that rows `changedFirst` to `changedLast` of the guest screen
+    // changed and shows every view that can take a frame. Each buffer of
+    // a view gets the rows that changed since it was last filled.
+    fn Present(&self, framebuffer Block, changed bool, changedFirst u32, changedLast u32) void {
+        if !self.active || self.Closed() return
+        const stride = u64.From(self.screenWidth) * 4
+        var slot usize = 0
+        while slot < windowViews() {
+            if changed {
+                self.views[slot].Changed(changedFirst, changedLast)
+            }
+            if self.views[slot].Ready() {
+                self.present(slot, framebuffer, stride)
+            }
+            slot += 1
         }
-        var other usize = 0
-        if slot == 0 {
-            other = 1
+    }
+
+    fn present(&self, slot usize, framebuffer Block, stride u64) void {
+        var filled usize = 0
+        match self.views[slot].fill(framebuffer, stride) {
+            Some(chosen): {
+                filled = chosen
+            }
+            None: {
+                return
+            }
         }
-        self.mark(slot, changedFirst, changedLast)
-        self.mark(other, changedFirst, changedLast)
-        const stride = u64.From(self.width) * 4
-        const size = stride * u64.From(self.height)
-        const start = u64.From(self.staleFirst[slot]) * stride
-        const length = (u64.From(self.staleLast[slot]) + 1) * stride - start
-        self.pool.CopyFrom(u64.From(slot) * size + start, framebuffer, start, length)
-        self.stale[slot] = false
-        self.busy[slot] = true
-        var attach = wayland.NewRequest(self.surface, 1)
-        attach.U32(self.buffers[slot])
+        const first = self.views[slot].staleFirst[filled]
+        const last = self.views[slot].staleLast[filled]
+        self.views[slot].stale[filled] = false
+        self.views[slot].busy[filled] = true
+        const surface = self.views[slot].surface
+        var attach = wayland.NewRequest(surface, 1)
+        attach.U32(self.views[slot].buffers[filled])
         attach.I32(0)
         attach.I32(0)
         self.send(&attach)
-        var damage = wayland.NewRequest(self.surface, 9)
+        var damage = wayland.NewRequest(surface, 9)
         damage.I32(0)
-        damage.I32(wholeRow(changedFirst))
-        damage.I32(wholeRow(self.width))
-        damage.I32(wholeRow(changedLast - changedFirst + 1))
+        damage.I32(wholeRow(first))
+        damage.I32(wholeRow(self.views[slot].width))
+        damage.I32(wholeRow(last - first + 1))
         self.send(&damage)
-        self.frameWait = self.connection.NewId()
-        var frame = wayland.NewRequest(self.surface, 3)
-        frame.U32(self.frameWait)
+        const frameWait = self.connection.NewId()
+        self.views[slot].frameWait = frameWait
+        var frame = wayland.NewRequest(surface, 3)
+        frame.U32(frameWait)
         self.send(&frame)
-        self.empty(self.surface, 6)
+        self.empty(surface, 6)
+    }
+
+    // Opens a window showing the part of the guest screen a task was
+    // placed in. Returns false when every view is taken or the part lies
+    // outside the screen.
+    fn OpenTask(&self, placed Placement) bool {
+        if !self.active || placed.Width == 0 || placed.Height == 0 return false
+        if placed.X + placed.Width > self.screenWidth return false
+        if placed.Y + placed.Height > self.screenHeight return false
+        var slot usize = 1
+        while slot < windowViews() {
+            if !self.views[slot].used {
+                const opened = self.openView(slot, placed) else reason {
+                    self.failure = reason
+                    return false
+                }
+                return opened
+            }
+            slot += 1
+        }
+        false
+    }
+
+    // Tells whether task `id` has a window.
+    fn HasTask(self, id u32) bool {
+        var slot usize = 1
+        while slot < windowViews() {
+            if self.views[slot].used && self.views[slot].id == id return true
+            slot += 1
+        }
+        false
+    }
+
+    // Closes the window of task `id`, if it has one.
+    fn CloseTask(&self, id u32) void {
+        var slot usize = 1
+        while slot < windowViews() {
+            if self.views[slot].used && self.views[slot].id == id {
+                self.closeView(slot)
+            }
+            slot += 1
+        }
+    }
+
+    fn openView(&self, slot usize, placed Placement) Result<bool, String> {
+        var opened = noView()
+        opened.id = placed.Id
+        opened.x = placed.X
+        opened.y = placed.Y
+        opened.width = placed.Width
+        opened.height = placed.Height
+        const frameSize = u64.From(placed.Width) * u64.From(placed.Height) * 4
+        const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
+            return .Err("memfd: " + linux.Describe(error))
+        }
+        const mapped = MapShared(descriptor, frameSize * 2) else code {
+            linux.CloseDescriptor(descriptor)
+            return .Err("mmap: " + linux.ErrorText(code))
+        }
+        opened.memory = mapped
+        opened.pool = self.connection.NewId()
+        var made = wayland.NewRequest(self.shm, 0)
+        made.U32(opened.pool)
+        made.Pass(descriptor)
+        made.I32(sizeI32(frameSize * 2))
+        self.send(&made)
+        var index usize = 0
+        while index < 2 {
+            const id = self.connection.NewId()
+            var buffer = wayland.NewRequest(opened.pool, 0)
+            buffer.U32(id)
+            buffer.I32(sizeI32(frameSize * u64.From(index)))
+            buffer.I32(sizeI32(u64.From(placed.Width)))
+            buffer.I32(sizeI32(u64.From(placed.Height)))
+            buffer.I32(sizeI32(u64.From(placed.Width) * 4))
+            buffer.U32(shmFormat(self.order))
+            self.send(&buffer)
+            opened.buffers[index] = id
+            index += 1
+        }
+        opened.surface = self.connection.NewId()
+        var surface = wayland.NewRequest(self.compositor, 0)
+        surface.U32(opened.surface)
+        self.send(&surface)
+        opened.xdgSurface = self.connection.NewId()
+        var wrapped = wayland.NewRequest(self.wmBase, 2)
+        wrapped.U32(opened.xdgSurface)
+        wrapped.U32(opened.surface)
+        self.send(&wrapped)
+        opened.toplevel = self.connection.NewId()
+        var role = wayland.NewRequest(opened.xdgSurface, 1)
+        role.U32(opened.toplevel)
+        self.send(&role)
+        var named = wayland.NewRequest(opened.toplevel, 2)
+        named.Text(placed.Title)
+        self.send(&named)
+        var app = wayland.NewRequest(opened.toplevel, 3)
+        app.Text(placed.AppId)
+        self.send(&app)
+        var least = wayland.NewRequest(opened.toplevel, 8)
+        least.I32(sizeI32(u64.From(placed.Width)))
+        least.I32(sizeI32(u64.From(placed.Height)))
+        self.send(&least)
+        var most = wayland.NewRequest(opened.toplevel, 7)
+        most.I32(sizeI32(u64.From(placed.Width)))
+        most.I32(sizeI32(u64.From(placed.Height)))
+        self.send(&most)
+        self.empty(opened.surface, 6)
+        opened.used = true
+        opened.mark(0, 0, placed.Height - 1)
+        opened.mark(1, 0, placed.Height - 1)
+        self.views[slot] = opened
+        linux.CloseDescriptor(descriptor)
+        .Ok(true)
+    }
+
+    fn closeView(&self, slot usize) void {
+        const opened = self.views[slot]
+        self.empty(opened.toplevel, 0)
+        self.empty(opened.xdgSurface, 0)
+        self.empty(opened.surface, 0)
+        self.empty(opened.buffers[0], 0)
+        self.empty(opened.buffers[1], 0)
+        self.empty(opened.pool, 1)
+        Unmap(opened.memory)
+        if self.pointed == slot {
+            self.pointed = 0
+            self.havePosition = false
+        }
+        self.views[slot] = noView()
     }
 }
 
@@ -438,22 +747,13 @@ fn NoWindow() own Window {
         shm = 0
         wmBase = 0
         seat = 0
-        surface = 0
-        xdgSurface = 0
-        toplevel = 0
         pointer = 0
         keyboard = 0
-        width = 0
-        height = 0
-        pool = Block { base = addressPointer(0) size = 0 }
-        buffers = [0, 0]
-        busy = [false, false]
-        staleFirst = [0, 0]
-        staleLast = [0, 0]
-        stale = [false, false]
-        frameWait = 0
-        configured = false
-        closed = false
+        screenWidth = 0
+        screenHeight = 0
+        order = .Xrgb
+        views = [noView(), noView(), noView(), noView(), noView(), noView(), noView(), noView()]
+        pointed = 0
         lastX = 0.0
         lastY = 0.0
         havePosition = false
@@ -462,10 +762,11 @@ fn NoWindow() own Window {
         failure = ""
         shown = 0
         released = 0
+        commands = collections.NewQueue<TaskMessage>()
     }
 }
 
-// Opens a window the size of the framebuffer.
+// Opens a window the size of the guest screen.
 fn OpenWindow(title String, width u32, height u32, order PixelOrder) Result<own Window, String> {
     const socket = wayland.SessionSocket()
     const reached = wayland.Connect(socket, 2000) else error {
@@ -493,8 +794,9 @@ fn OpenWindow(title String, width u32, height u32, order PixelOrder) Result<own 
     window.active = true
     window.connection = connection
     window.registry = registry
-    window.width = width
-    window.height = height
+    window.screenWidth = width
+    window.screenHeight = height
+    window.order = order
     window.compositor = bindGlobal(&window, &globals, "wl_compositor", 4)
     window.shm = bindGlobal(&window, &globals, "wl_shm", 1)
     window.wmBase = bindGlobal(&window, &globals, "xdg_wm_base", 1)
@@ -502,62 +804,19 @@ fn OpenWindow(title String, width u32, height u32, order PixelOrder) Result<own 
     if window.compositor == 0 || window.shm == 0 || window.wmBase == 0 {
         return .Err("the compositor cannot open a window")
     }
-    const frameSize = u64.From(width) * u64.From(height) * 4
-    const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
-        return .Err("memfd: " + linux.Describe(error))
+    const whole = Placement {
+        Id = 0
+        Title = text.Copy(title)
+        AppId = "sinty-virtualization"
+        X = 0
+        Y = 0
+        Width = width
+        Height = height
     }
-    const mapped = MapShared(descriptor, frameSize * 2) else code {
-        return .Err("mmap: " + linux.ErrorText(code))
+    const opened = window.openView(0, whole) else reason {
+        return .Err(reason)
     }
-    window.pool = mapped
-    const pool = window.connection.NewId()
-    var made = wayland.NewRequest(window.shm, 0)
-    made.U32(pool)
-    made.Pass(descriptor)
-    made.I32(sizeI32(frameSize * 2))
-    window.send(&made)
-    var index usize = 0
-    while index < 2 {
-        const id = window.connection.NewId()
-        var buffer = wayland.NewRequest(pool, 0)
-        buffer.U32(id)
-        buffer.I32(sizeI32(frameSize * u64.From(index)))
-        buffer.I32(sizeI32(u64.From(width)))
-        buffer.I32(sizeI32(u64.From(height)))
-        buffer.I32(sizeI32(u64.From(width) * 4))
-        buffer.U32(shmFormat(order))
-        window.send(&buffer)
-        window.buffers[index] = id
-        index += 1
-    }
-    window.surface = window.connection.NewId()
-    var surface = wayland.NewRequest(window.compositor, 0)
-    surface.U32(window.surface)
-    window.send(&surface)
-    window.xdgSurface = window.connection.NewId()
-    var wrapped = wayland.NewRequest(window.wmBase, 2)
-    wrapped.U32(window.xdgSurface)
-    wrapped.U32(window.surface)
-    window.send(&wrapped)
-    window.toplevel = window.connection.NewId()
-    var role = wayland.NewRequest(window.xdgSurface, 1)
-    role.U32(window.toplevel)
-    window.send(&role)
-    var named = wayland.NewRequest(window.toplevel, 2)
-    named.Text(title)
-    window.send(&named)
-    var app = wayland.NewRequest(window.toplevel, 3)
-    app.Text("sinty-virtualization")
-    window.send(&app)
-    var least = wayland.NewRequest(window.toplevel, 8)
-    least.I32(sizeI32(u64.From(width)))
-    least.I32(sizeI32(u64.From(height)))
-    window.send(&least)
-    var most = wayland.NewRequest(window.toplevel, 7)
-    most.I32(sizeI32(u64.From(width)))
-    most.I32(sizeI32(u64.From(height)))
-    window.send(&most)
-    window.empty(window.surface, 6)
+    discard opened
     if window.failure != "" return .Err(text.Copy(window.failure))
     .Ok(window)
 }
