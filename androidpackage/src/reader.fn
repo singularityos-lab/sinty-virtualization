@@ -1,0 +1,193 @@
+package androidpackage
+
+import std.bytes
+
+fn typeReference() u64 {
+    1
+}
+
+fn labelAttribute() u64 {
+    16842753
+}
+
+fn iconAttribute() u64 {
+    16842754
+}
+
+// A value of an attribute or a resource as Android stores it: its kind,
+// its data, and its text when it is a string.
+struct TypedValue {
+    Kind u64
+    Data u64
+    Text String
+}
+
+fn noValue() TypedValue {
+    TypedValue { Kind = 0 Data = 0 Text = "" }
+}
+
+// Appends `point` to `out` in UTF-8.
+fn writeUtf8(&out Buffer, point u64) void {
+    if point < 128 {
+        out.Byte(point)
+        return
+    }
+    if point < 2048 {
+        out.Byte(192 | (point >> 6))
+        out.Byte(128 | (point & 63))
+        return
+    }
+    if point < 65536 {
+        out.Byte(224 | (point >> 12))
+        out.Byte(128 | ((point >> 6) & 63))
+        out.Byte(128 | (point & 63))
+        return
+    }
+    out.Byte(240 | (point >> 18))
+    out.Byte(128 | ((point >> 12) & 63))
+    out.Byte(128 | ((point >> 6) & 63))
+    out.Byte(128 | (point & 63))
+}
+
+fn textOf(&out Buffer) String {
+    match out.Take() {
+        Ok(made): {
+            match made.Text() {
+                Ok(value): value
+                Err(error): ""
+            }
+        }
+        Err(reason): ""
+    }
+}
+
+// Returns string `index` of the pool chunk that starts at `pool`.
+fn poolText(data bytes.Bytes, pool u64, index u64) String {
+    if index >= word32(data, pool + 8) return ""
+    const utf8 = (word32(data, pool + 16) & 256) != 0
+    const strings = pool + word32(data, pool + 20)
+    var at = strings + word32(data, pool + word16(data, pool + 2) + index * 4)
+    var out = NewBuffer()
+    if utf8 {
+        if (byteAt(data, at) & 128) != 0 {
+            at += 1
+        }
+        at += 1
+        var length = byteAt(data, at)
+        if (length & 128) != 0 {
+            length = ((length & 127) << 8) | byteAt(data, at + 1)
+            at += 1
+        }
+        at += 1
+        var index8 u64 = 0
+        while index8 < length {
+            out.Byte(byteAt(data, at + index8))
+            index8 += 1
+        }
+        return textOf(&out)
+    }
+    var units = word16(data, at)
+    if (units & 32768) != 0 {
+        units = ((units & 32767) << 16) | word16(data, at + 2)
+        at += 2
+    }
+    at += 2
+    var unit u64 = 0
+    while unit < units {
+        const first = word16(data, at + unit * 2)
+        unit += 1
+        if first >= 55296 && first < 56320 && unit < units {
+            const second = word16(data, at + unit * 2)
+            unit += 1
+            writeUtf8(&out, 65536 + ((first - 55296) << 10) + (second - 56320))
+            continue
+        }
+        writeUtf8(&out, first)
+    }
+    textOf(&out)
+}
+
+// Where an element of a binary XML file is, with the string pool and the
+// resource map that name its attributes.
+struct xmlElement {
+    found bool
+    pool u64
+    map u64
+    mapCount u64
+    at u64
+}
+
+// Finds the first element called `element`.
+fn findElement(xml bytes.Bytes, element String) xmlElement {
+    const size = lengthOf(xml)
+    var place = xmlElement { found = false pool = 0 map = 0 mapCount = 0 at = 0 }
+    var at = word16(xml, 2)
+    while at + 8 <= size {
+        const kind = word16(xml, at)
+        const length = word32(xml, at + 4)
+        if length < 8 return place
+        if kind == 1 {
+            place.pool = at
+        }
+        if kind == 384 {
+            place.map = at + 8
+            place.mapCount = (length - 8) / 4
+        }
+        if kind == 258 && poolText(xml, place.pool, word32(xml, at + 20)) == element {
+            place.found = true
+            place.at = at
+            return place
+        }
+        at += length
+    }
+    place
+}
+
+// Returns where attribute `index` of the element at `at` starts.
+fn attributeAt(xml bytes.Bytes, at u64, index u64) u64 {
+    at + 16 + word16(xml, at + 24) + index * word16(xml, at + 26)
+}
+
+fn rawText(xml bytes.Bytes, pool u64, raw u64) String {
+    if raw == noIndex() return ""
+    poolText(xml, pool, raw)
+}
+
+// Returns attribute `id` of the first element called `element` in a
+// binary XML file, or a value of kind 0 when there is none.
+fn XmlAttribute(xml bytes.Bytes, element String, id u64) TypedValue {
+    const place = findElement(xml, element)
+    if !place.found return noValue()
+    const count = word16(xml, place.at + 28)
+    var index u64 = 0
+    while index < count {
+        const item = attributeAt(xml, place.at, index)
+        const name = word32(xml, item + 4)
+        if name < place.mapCount && word32(xml, place.map + name * 4) == id {
+            return TypedValue {
+                Kind = byteAt(xml, item + 15)
+                Data = word32(xml, item + 16)
+                Text = rawText(xml, place.pool, word32(xml, item + 8))
+            }
+        }
+        index += 1
+    }
+    noValue()
+}
+
+// Returns the attribute without a namespace called `name` of the first
+// element called `element`, as `package` of the manifest.
+fn XmlPlainAttribute(xml bytes.Bytes, element String, name String) String {
+    const place = findElement(xml, element)
+    if !place.found return ""
+    const count = word16(xml, place.at + 28)
+    var index u64 = 0
+    while index < count {
+        const item = attributeAt(xml, place.at, index)
+        if poolText(xml, place.pool, word32(xml, item + 4)) == name {
+            return rawText(xml, place.pool, word32(xml, item + 8))
+        }
+        index += 1
+    }
+    ""
+}

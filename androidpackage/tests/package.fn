@@ -1,0 +1,106 @@
+package androidpackage
+
+import std.bytes
+import std.collections
+import std.fs
+
+fn testWord(data bytes.Bytes, at u64) u64 {
+    byteAt(data, at) | (byteAt(data, at + 1) << 8) | (byteAt(data, at + 2) << 16) |
+        (byteAt(data, at + 3) << 24)
+}
+
+test "the checksum of a zip entry is CRC-32" {
+    expect(crcOf(bytes.FromText("123456789")) == 3421780262)
+}
+
+test "a manifest is one XML chunk as long as its bytes" {
+    const manifest = OverlayManifest("app.test", "android", 3) else reason {
+        expect(false)
+        return
+    }
+    expect(testWord(manifest, 0) == 524291)
+    expect(testWord(manifest, 4) == lengthOf(manifest))
+    expect(testWord(manifest, 8) == 1835009)
+}
+
+test "a resource table holds one package with a type of each kind" {
+    var resources = NewResources()
+    resources.Bool("config_one", false)
+    resources.Integer("config_two", 7)
+    resources.Bool("config_three", true)
+    const table = OverlayResources("app.test", &resources) else reason {
+        expect(false)
+        return
+    }
+    expect(resources.Count() == 0)
+    expect(testWord(table, 0) == 786434)
+    expect(testWord(table, 4) == lengthOf(table))
+    expect(testWord(table, 8) == 1)
+    const packageStart = testWord(table, 16) + 12
+    expect(testWord(table, packageStart) == 18874880)
+    expect(packageStart + testWord(table, packageStart + 4) == lengthOf(table))
+    expect(testWord(table, packageStart + 8) == 127)
+}
+
+test "stored files start on four-byte boundaries" {
+    var entries = collections.NewQueue<own ZipEntry>()
+    const first = own ZipEntry { Name = "odd" Data = bytes.FromText("abcde") }
+    entries.Enqueue($first)
+    const second = own ZipEntry { Name = "x" Data = bytes.FromText("yz") }
+    entries.Enqueue($second)
+    const archive = StoredZip(&entries) else reason {
+        expect(false)
+        return
+    }
+    expect(testWord(archive.Data, 0) == 67324752)
+    const firstData = testWord(archive.Data, 26) / 65536 + 33
+    expect(firstData % 4 == 0)
+    expect(byteAt(archive.Data, firstData) == 97)
+    const next = firstData + 5
+    expect(testWord(archive.Data, next) == 67324752)
+    const secondData = next + testWord(archive.Data, next + 26) / 65536 + 31
+    expect(secondData % 4 == 0)
+    expect(byteAt(archive.Data, secondData) == 121)
+    expect(testWord(archive.Data, archive.Directory) == 33639248)
+}
+
+test "a package written here reads back" {
+    var resources = NewResources()
+    resources.Bool("config_one", true)
+    resources.Integer("config_two", 42)
+    const made = OverlayArchive("app.test", "android", 1, &resources) else reason {
+        expect(false)
+        return
+    }
+    const opened = fs.OpenRoot(".") else error {
+        expect(false)
+        return
+    }
+    var root = opened
+    root.WriteFile("test-package.apk", made.Data, 420) else error {
+        expect(false)
+        return
+    }
+    const archive = OpenArchive("test-package.apk") else reason {
+        expect(false)
+        return
+    }
+    const app = ReadApp(archive) else reason {
+        expect(false)
+        return
+    }
+    expect(app.Package == "app.test")
+    expect(app.Label == "app.test")
+    expect(app.IconPath == "")
+    const table = archive.File("resources.arsc") else reason {
+        expect(false)
+        return
+    }
+    const one = ResourceValue(table, 2130771968, false)
+    expect(one.Kind == typeBoolean())
+    expect(one.Data == 4294967295)
+    const two = ResourceValue(table, 2130837504, false)
+    expect(two.Kind == typeDecimal())
+    expect(two.Data == 42)
+    discard root.RemoveFile("test-package.apk")
+}

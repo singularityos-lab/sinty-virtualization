@@ -1,0 +1,188 @@
+package sinty.overlay
+
+import androidpackage
+import apksign
+import crypto
+import std.bytes
+import std.fs
+import std.io
+import std.path
+import std.text
+
+fn usage() String {
+    "usage: sinty-overlay --name PACKAGE --key FILE -o FILE [--target PACKAGE]\n" +
+        "         [--priority NUMBER] [--bool NAME=true|false]... [--integer NAME=NUMBER]...\n"
+}
+
+fn keyLimit() u64 {
+    4096
+}
+
+fn privateFile() u32 {
+    384
+}
+
+fn sharedFile() u32 {
+    420
+}
+
+fn complain(message String) i32 {
+    discard io.WriteStderrText("sinty-overlay: " + message + "\n")
+    1
+}
+
+fn numberOf(value String) Option<u64> {
+    const length = text.ByteLen(value)
+    if length == 0 return .None
+    var result u64 = 0
+    var at u64 = 0
+    while at < length {
+        const digit = text.ByteAt(value, at) else error {
+            return .None
+        }
+        if digit < 48 || digit > 57 return .None
+        result = result * 10 + digit - 48
+        at += 1
+    }
+    .Some(result)
+}
+
+struct pair {
+    name String
+    value String
+}
+
+// Splits NAME=VALUE at its first equals sign.
+fn splitPair(whole String) Result<pair, String> {
+    const found = text.Find(whole, "=")
+    match found {
+        Some(at): {
+            const name = text.Slice(whole, 0, at) else error {
+                return .Err("no name")
+            }
+            const value = text.Slice(whole, at + 1, text.ByteLen(whole)) else error {
+                return .Err("no value")
+            }
+            .Ok(pair { name = text.Copy(name) value = text.Copy(value) })
+        }
+        None: .Err("no equals sign")
+    }
+}
+
+// Reads the signing key from `file`, making a new one there when there is
+// none yet: the same key must sign every build of the overlay.
+fn signingKey(file String) Result<own crypto.P256Key, String> {
+    const exists = fs.Exists(file) else error {
+        return .Err(file + ": cannot be checked")
+    }
+    if exists {
+        const encoded = fs.ReadBytesSync(file, keyLimit()) else error {
+            return .Err(file + ": cannot be read")
+        }
+        return crypto.ParseP256Key(encoded)
+    }
+    const made = crypto.NewP256Key() else error {
+        return .Err("cannot make a key: " + crypto.Describe(error))
+    }
+    const encoded = crypto.MarshalP256Key(made) else error {
+        return .Err("cannot encode the key: " + crypto.Describe(error))
+    }
+    writeWhole(file, encoded, privateFile()) else reason {
+        return .Err(reason)
+    }
+    .Ok(made)
+}
+
+fn writeWhole(file String, data bytes.Bytes, permissions u32) Result<void, String> {
+    var parent = path.Parent(file)
+    if parent == "" {
+        parent = "."
+    }
+    const root = fs.OpenRoot(parent) else error {
+        return .Err(parent + ": cannot be opened")
+    }
+    root.WriteFile(path.FileName(file), data, permissions) else error {
+        return .Err(file + ": cannot be written")
+    }
+    .Ok
+}
+
+fn main(args [String]) i32 {
+    var name = ""
+    var target = "android"
+    var priority u64 = 1
+    var keyFile = ""
+    var output = ""
+    var resources = androidpackage.NewResources()
+    var index usize = 0
+    while index < len(args) {
+        const option = text.Copy(args[index])
+        if index + 1 >= len(args) return complain(usage())
+        const argument = text.Copy(args[index + 1])
+        index += 2
+        if option == "--name" {
+            name = text.Copy(argument)
+            continue
+        }
+        if option == "--target" {
+            target = text.Copy(argument)
+            continue
+        }
+        if option == "--key" {
+            keyFile = text.Copy(argument)
+            continue
+        }
+        if option == "-o" {
+            output = text.Copy(argument)
+            continue
+        }
+        if option == "--priority" {
+            match numberOf(argument) {
+                Some(number): {
+                    priority = number
+                }
+                None: {
+                    return complain("--priority takes a number")
+                }
+            }
+            continue
+        }
+        const split = splitPair(argument) else reason {
+            return complain(option + " takes NAME=VALUE")
+        }
+        if option == "--bool" {
+            if split.value != "true" && split.value != "false" {
+                return complain("--bool takes true or false")
+            }
+            resources.Bool(split.name, split.value == "true")
+            continue
+        }
+        if option == "--integer" {
+            match numberOf(split.value) {
+                Some(number): {
+                    resources.Integer(split.name, number)
+                }
+                None: {
+                    return complain("--integer takes a number")
+                }
+            }
+            continue
+        }
+        return complain(usage())
+    }
+    const missing = name == "" || keyFile == "" || output == ""
+    if missing || resources.Count() == 0 return complain(usage())
+    const key = signingKey(keyFile) else reason {
+        return complain(reason)
+    }
+    const archive = androidpackage.OverlayArchive(name, target, priority, &resources) else reason {
+        return complain(reason)
+    }
+    const made = apksign.Sign(archive, key, name) else reason {
+        return complain(reason)
+    }
+    writeWhole(output, made, sharedFile()) else reason {
+        return complain(reason)
+    }
+    0
+}

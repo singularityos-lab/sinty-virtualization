@@ -1,0 +1,172 @@
+package virtualization
+
+import linux
+import std.bytes
+
+fn testPiece(entry Block, serial u32, size u32, at u32, round u32, text String) void {
+    entry.Poke32(0, taskAppPiece())
+    entry.Poke32(4, serial)
+    entry.Poke32(8, size)
+    entry.Poke32(12, at)
+    entry.Poke32(24, round)
+    const raw = bytes.FromText(text)
+    const length = lengthOf(raw)
+    var index u64 = 0
+    while index < length {
+        entry.Poke8(32 + index, narrow8(byteOf(raw, index)))
+        index += 1
+    }
+    entry.Poke32(28, narrow32(length))
+}
+
+fn testBytes(values [i32]) own bytes.Bytes {
+    const size = u64.From(len(values))
+    const block = NewBlock(size)
+    var index usize = 0
+    while index < len(values) {
+        const value = u64.From(values[index]) else error {
+            return bytes.FromText("")
+        }
+        block.Poke8(u64.From(index), narrow8(value))
+        index += 1
+    }
+    const made = bytes.CopyFromRaw(block.At(0, size), size) else error {
+        FreeBlock(block)
+        return bytes.FromText("")
+    }
+    FreeBlock(block)
+    made
+}
+
+test "an app sent in pieces comes out whole" {
+    var pieces = NewAppPieces()
+    const entry = NewBlock(taskEntry())
+    testPiece(entry, 0, 7, 0, 1, "app")
+    expect(pieces.Take(entry))
+    testPiece(entry, 0, 7, 3, 1, ".one")
+    expect(pieces.Take(entry))
+    entry.Poke32(0, taskAppsListed())
+    expect(pieces.Take(entry))
+    entry.Poke32(0, taskShownOn())
+    expect(!pieces.Take(entry))
+    match pieces.TakeApp() {
+        Some(app): {
+            expect(lengthOf(app) == 8)
+            expect(byteOf(app, 0) == 1)
+            expect(byteOf(app, 4) == 46)
+        }
+        None: expect(false)
+    }
+    match pieces.TakeApp() {
+        Some(end): expect(byteOf(end, 0) == 2)
+        None: expect(false)
+    }
+    FreeBlock(entry)
+}
+
+test "a piece out of order drops the app" {
+    var pieces = NewAppPieces()
+    const entry = NewBlock(taskEntry())
+    testPiece(entry, 0, 7, 0, 1, "app")
+    expect(pieces.Take(entry))
+    testPiece(entry, 0, 7, 4, 1, "one")
+    expect(pieces.Take(entry))
+    match pieces.TakeApp() {
+        Some(app): expect(false)
+        None: {}
+    }
+    FreeBlock(entry)
+}
+
+test "the program is told about the apps in a memory file" {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    const app = testBytes([1, 97, 0, 65, 0, 120, 121, 122])
+    link.TakeApp($app)
+    const end = testBytes([2])
+    link.TakeApp($end)
+    const read = linux.ReadWithDescriptors(client, 4096) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    var carried = read
+    expect(byteOf(carried.Data, 0) == u64.From(linkApps()))
+    expect(byteOf(carried.Data, 8) == 1)
+    expect(byteOf(carried.Data, 12) == 12)
+    match carried.Descriptors.Dequeue() {
+        Some(descriptor): {
+            match MapShared(descriptor, 12) {
+                Ok(listed): {
+                    expect(listed.Peek32(0) == 7)
+                    expect(listed.Peek8(4) == 97)
+                    expect(listed.Peek8(10) == 122)
+                    Unmap(listed)
+                }
+                Err(code): expect(false)
+            }
+            linux.CloseDescriptor(descriptor)
+        }
+        None: expect(false)
+    }
+    linux.CloseDescriptor(client)
+    link.Close()
+}
+
+fn testLaunch(name String) own bytes.Bytes {
+    const raw = bytes.FromText(name)
+    const length = lengthOf(raw)
+    const size = (length + 3) / 4 * 4 + 32
+    const record = NewBlock(size)
+    record.Poke32(0, linkLaunch())
+    record.Poke32(8, narrow32(length))
+    var index u64 = 0
+    while index < length {
+        record.Poke8(32 + index, narrow8(byteOf(raw, index)))
+        index += 1
+    }
+    const made = bytes.CopyFromRaw(record.At(0, size), size) else error {
+        FreeBlock(record)
+        return bytes.FromText("")
+    }
+    FreeBlock(record)
+    made
+}
+
+test "a program asks for an app by its package" {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    var devices = NewDevices(false)
+    const asked = testLaunch("org.fdroid.fdroid")
+    link.take(asked, lengthOf(asked), &devices)
+    match link.TakeCommand() {
+        Some(command): {
+            expect(command.Kind == taskLaunch())
+            expect(command.Text == "org.fdroid.fdroid")
+        }
+        None: expect(false)
+    }
+    const odd = testLaunch("../etc")
+    link.take(odd, lengthOf(odd), &devices)
+    match link.TakeCommand() {
+        Some(command): expect(false)
+        None: {}
+    }
+    expect(validPackage("a.b_c.D9"))
+    expect(!validPackage("a..b"))
+    expect(!validPackage(".a"))
+    expect(!validPackage("a b"))
+    link.Close()
+}

@@ -194,10 +194,10 @@ test "a layered head waits for the program to finish with a scene" {
     expect(link.heads[4].waiting)
     var devices = NewDevices(false)
     testDone(link.partial, 4, 76)
-    link.run(0, &devices)
+    discard link.run(0, 32, &devices)
     expect(link.heads[4].waiting)
     testDone(link.partial, 4, 77)
-    link.run(0, &devices)
+    discard link.run(0, 32, &devices)
     expect(!link.heads[4].waiting)
     match link.TakeCompletion() {
         Some(request): {

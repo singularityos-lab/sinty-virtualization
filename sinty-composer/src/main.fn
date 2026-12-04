@@ -296,7 +296,7 @@ struct Composer implements binder.Service {
         }
         if code == 12 {
             reply.Success()
-            reply.Int32(connectionOf(slot))
+            reply.Int32(connectionOf())
             return true
         }
         if code == 13 {
@@ -381,11 +381,11 @@ struct Composer implements binder.Service {
     }
 }
 
-// The screen is the machine's own display; the heads of app windows are
-// external displays.
-fn connectionOf(slot usize) i32 {
-    if slot == 0 return 0
-    1
+// Every head is one of the machine's own panels, as its screen is, so
+// that Android keeps each to the app on it instead of offering it to the
+// desktop as it does an external display.
+fn connectionOf() i32 {
+    0
 }
 
 // Reports whether a client call starts with a display id.

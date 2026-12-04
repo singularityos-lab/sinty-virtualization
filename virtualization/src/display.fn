@@ -1,5 +1,6 @@
 package virtualization
 
+import std.bytes
 import std.collections
 
 // The most heads of the Sinty display: head 0 is the screen, the others
@@ -187,6 +188,7 @@ struct SintyDisplay {
     inHead u32
     inTail u32
     received own collections.Queue<TaskMessage>
+    apps own AppPieces
     heads [8]Head
     planeHeads [32]u32
     selected u32
@@ -342,7 +344,7 @@ struct SintyDisplay {
             const at = self.outbox + u64.From(self.outTail) * taskEntry()
             match self.ram.Span(at, taskEntry()) {
                 Some(entry): {
-                    if self.received.Len() < 256 {
+                    if !self.apps.Take(entry) && self.received.Len() < 256 {
                         self.received.Enqueue(ReadTaskMessage(entry))
                     }
                 }
@@ -356,6 +358,11 @@ struct SintyDisplay {
     // Hands out the next message the guest sent, if any.
     fn TakeTask(&self) Option<TaskMessage> {
         self.received.Dequeue()
+    }
+
+    // Hands out what the guest said of its apps; see AppPieces.
+    fn TakeApp(&self) Option<own bytes.Bytes> {
+        self.apps.TakeApp()
     }
 
     // Queues `message` for the guest and raises the interrupt; returns
@@ -893,6 +900,7 @@ fn NewSintyDisplay(machine Machine, ram Ram, line u32, order PixelOrder) SintyDi
         inHead = 0
         inTail = 0
         received = collections.NewQueue<TaskMessage>()
+        apps = NewAppPieces()
         heads = [noHead(), noHead(), noHead(), noHead(), noHead(), noHead(), noHead(), noHead()]
         planeHeads = [
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,

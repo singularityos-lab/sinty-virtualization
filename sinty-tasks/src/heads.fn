@@ -96,12 +96,13 @@ fn NewHeads() Heads {
 }
 
 // Finds, in what `cmd display get-displays` wrote, the display of head
-// `head` by the name the composer gives it in its EDID, "Sinty <head>":
-// Android derives the id of a display plugged in after boot from a hash of
-// the EDID, which no longer carries the port. Returns -1 when none is
+// `head` by the product name the composer gives it in its EDID, "Sinty
+// <head>": Android derives the id of a display plugged in after boot from
+// a hash of the EDID, which no longer carries the port, and names a
+// built-in panel after its kind, not its EDID. Returns -1 when none is
 // listed.
 fn displayOfHead(output String, head u32) i32 {
-    const named = "DisplayInfo{\"Sinty " + format.U32(head) + "\","
+    const named = "DeviceProductInfo{name=Sinty " + format.U32(head) + ","
     var start u64 = 0
     const size = text.ByteLen(output)
     while start < size {

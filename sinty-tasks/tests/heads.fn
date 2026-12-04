@@ -2,9 +2,12 @@ package sinty.tasks
 
 test "the display of a head is found by its name" {
     const output = "Display id 0: DisplayInfo{\"Built-in Screen\", displayId 0}\n" +
-        "Display id 4: DisplayInfo{\"Sinty 2\", displayId 4, real 960 x 640}\n" +
-        "Display id 12: DisplayInfo{\"Sinty 1\", displayId 12, address {port=0}}\n" +
-        "Display id 13: DisplayInfo{\"Sinty 11\", displayId 13}\n"
+        "Display id 4: DisplayInfo{\"Built-in Screen\", " +
+        "deviceProductInfo DeviceProductInfo{name=Sinty 2, productId=2}}\n" +
+        "Display id 12: DisplayInfo{\"Sinty 1\", " +
+        "deviceProductInfo DeviceProductInfo{name=Sinty 1, productId=1}}\n" +
+        "Display id 13: DisplayInfo{\"Sinty 11\", " +
+        "deviceProductInfo DeviceProductInfo{name=Sinty 11, productId=11}}\n"
     expect(displayOfHead(output, 2) == 4)
     expect(displayOfHead(output, 1) == 12)
     expect(displayOfHead(output, 3) == -1)

@@ -1,0 +1,66 @@
+package androidpackage
+
+import std.bytes
+import std.text
+
+fn manifestName() String {
+    "AndroidManifest.xml"
+}
+
+fn tableName() String {
+    "resources.arsc"
+}
+
+// What a launcher shows of an app: its package, its label and its icon,
+// a PNG or WebP picture, or nothing when the app draws it only as a
+// vector or does not have one.
+struct App {
+    Package String
+    Label String
+    Icon own bytes.Bytes
+    IconPath String
+}
+
+// Reads the package, label and icon of the app in `archive`.
+fn ReadApp(archive Archive) Result<own App, String> {
+    const manifest = archive.File(manifestName()) else reason {
+        return .Err(reason)
+    }
+    const name = XmlPlainAttribute(manifest, "manifest", "package")
+    if name == "" return .Err("the manifest names no package")
+    const table = archive.File(tableName()) else reason {
+        return .Err(reason)
+    }
+    var label = text.Copy(name)
+    const labelValue = XmlAttribute(manifest, "application", labelAttribute())
+    if labelValue.Kind == typeString() {
+        label = text.Copy(labelValue.Text)
+    }
+    if labelValue.Kind == typeReference() {
+        const resolved = ResourceValue(table, labelValue.Data, false)
+        if resolved.Text != "" {
+            label = text.Copy(resolved.Text)
+        }
+    }
+    var path = ""
+    const iconValue = XmlAttribute(manifest, "application", iconAttribute())
+    if iconValue.Kind == typeReference() {
+        const resolved = ResourceValue(table, iconValue.Data, true)
+        if isBitmap(resolved.Text) {
+            path = text.Copy(resolved.Text)
+        }
+    }
+    const icon = pictureAt(archive, path)
+    if lengthOf(icon) == 0 {
+        path = ""
+    }
+    .Ok(own App { Package = name Label = label Icon = icon IconPath = path })
+}
+
+fn pictureAt(archive Archive, path String) own bytes.Bytes {
+    if path == "" return bytes.FromText("")
+    match archive.File(path) {
+        Ok(picture): picture
+        Err(reason): bytes.FromText("")
+    }
+}

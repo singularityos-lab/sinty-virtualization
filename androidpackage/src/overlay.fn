@@ -1,0 +1,26 @@
+package androidpackage
+
+import std.collections
+
+// Returns the archive, not yet signed, of a static overlay package called
+// `name` that gives the resources of `target` the values in `resources`,
+// taking them out of it.
+fn OverlayArchive(
+    name String,
+    target String,
+    priority u64,
+    &resources Resources
+) Result<own Zip, String> {
+    const manifest = OverlayManifest(name, target, priority) else reason {
+        return .Err(reason)
+    }
+    const table = OverlayResources(name, &resources) else reason {
+        return .Err(reason)
+    }
+    var entries = collections.NewQueue<own ZipEntry>()
+    const first = own ZipEntry { Name = "resources.arsc" Data = table }
+    entries.Enqueue($first)
+    const second = own ZipEntry { Name = "AndroidManifest.xml" Data = manifest }
+    entries.Enqueue($second)
+    StoredZip(&entries)
+}

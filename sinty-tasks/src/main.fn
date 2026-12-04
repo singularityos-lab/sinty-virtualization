@@ -64,6 +64,10 @@ fn binderToken() u64 {
     1
 }
 
+fn appsToken() u64 {
+    3
+}
+
 fn cardToken() u64 {
     2
 }
@@ -258,13 +262,16 @@ fn connect(&process binder.Process, &listener Listener) Result<u32, String> {
     .Err("ActivityTaskManager did not take the listener")
 }
 
-// Carries out a command of the monitor.
+// Carries out a command of the monitor; a head whose app cannot start
+// is given back at once, so its window does not stay empty.
 fn obey(&process binder.Process, &listener Listener, command Message) void {
     if command.Kind != launchApp() return
     const head = u32.From(command.X) else error {
         return
     }
-    discard launch(&process, &listener, command.Text, head)
+    if launch(&process, &listener, command.Text, head) return
+    if listener.heads.Holds(head) return
+    listener.tell(headEmptied(), 0, head, "")
 }
 
 fn readCommands(&process binder.Process, &listener Listener) bool {
@@ -288,7 +295,7 @@ fn readCommands(&process binder.Process, &listener Listener) bool {
     true
 }
 
-fn serve(&process binder.Process, &listener Listener) i32 {
+fn serve(&process binder.Process, &listener Listener, &apps Apps) i32 {
     const poller = linux.NewPoller() else error {
         Log("cannot watch: " + linux.Describe(error))
         return 4
@@ -300,6 +307,12 @@ fn serve(&process binder.Process, &listener Listener) i32 {
     poller.Watch(listener.card, cardToken()) else error {
         Log("cannot watch the card: " + linux.Describe(error))
         return 4
+    }
+    if apps.watcher >= 0 {
+        match poller.Watch(apps.watcher, appsToken()) {
+            Ok: {}
+            Err(error): Log("cannot watch for apps: " + linux.Describe(error))
+        }
     }
     while true {
         const ready = poller.Wait(-1) else error {
@@ -314,6 +327,9 @@ fn serve(&process binder.Process, &listener Listener) i32 {
             discard served
         }
         if ready.Token == cardToken() && !readCommands(&process, &listener) return 6
+        if ready.Token == appsToken() {
+            AppsMoved(&process, &listener, &apps)
+        }
     }
     0
 }
@@ -341,5 +357,7 @@ fn main(args [String]) i32 {
     listener.manager = manager
     Log("listening")
     provision(&process, &listener)
-    serve(&process, &listener)
+    var apps = NewApps()
+    ListApps(&process, &listener, &apps)
+    serve(&process, &listener, &apps)
 }

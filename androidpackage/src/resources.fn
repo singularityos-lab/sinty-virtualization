@@ -1,0 +1,184 @@
+package androidpackage
+
+import std.bytes
+import std.collections
+import std.text
+
+struct value {
+    name String
+    kind u64
+    data u64
+}
+
+// The resources an overlay gives new values, by name, as in
+// `config_name` of type bool.
+struct Resources {
+    bools own collections.Queue<value>
+    integers own collections.Queue<value>
+
+    fn Bool(&self, name String, set bool) void {
+        const item = value { name = text.Copy(name) kind = typeBoolean() data = booleanOf(set) }
+        self.bools.Enqueue($item)
+    }
+
+    fn Integer(&self, name String, number u64) void {
+        const data = number & 4294967295
+        const item = value { name = text.Copy(name) kind = typeDecimal() data = data }
+        self.integers.Enqueue($item)
+    }
+
+    fn Count(self) u64 {
+        match u64.From(self.bools.Len() + self.integers.Len()) {
+            Ok(count): count
+            Err(error): 0
+        }
+    }
+}
+
+fn NewResources() own Resources {
+    own Resources {
+        bools = collections.NewQueue<value>()
+        integers = collections.NewQueue<value>()
+    }
+}
+
+fn overlayPackageId() u64 {
+    127
+}
+
+fn configurationSize() u64 {
+    64
+}
+
+// Writes the name of the package, 128 UTF-16 units with zeros after it.
+fn packageName(&out Buffer, name String) void {
+    writeUtf16(&out, name)
+    out.Zeros((128 - utf16Length(name)) * 2)
+}
+
+// Takes every value out of `values`, adding its name to `keys` and its
+// entry, keyed by its place among all the names, to `entries`.
+fn takeEntries(
+    &values collections.Queue<value>,
+    &keys Buffer,
+    &names pool,
+    &entries Buffer
+) u64 {
+    var count u64 = 0
+    var open = true
+    while open {
+        match values.Dequeue() {
+            Some(item): {
+                entries.U16(8)
+                entries.U16(0)
+                entries.U32(names.added)
+                entries.U16(8)
+                entries.Byte(0)
+                entries.Byte(item.kind)
+                entries.U32(item.data)
+                addToPool(&keys, &names, item.name)
+                count += 1
+            }
+            None: {
+                open = false
+            }
+        }
+    }
+    count
+}
+
+// Writes the spec and the one default configuration of type `id`.
+fn typeChunks(&out Buffer, id u64, count u64, entries bytes.Bytes) void {
+    out.U16(514)
+    out.U16(16)
+    out.U32(16 + count * 4)
+    out.Byte(id)
+    out.Byte(0)
+    out.U16(0)
+    out.U32(count)
+    out.Zeros(count * 4)
+    const header = configurationSize() + 20
+    out.U16(513)
+    out.U16(header)
+    out.U32(header + count * 4 + count * 16)
+    out.Byte(id)
+    out.Byte(0)
+    out.U16(0)
+    out.U32(count)
+    out.U32(header + count * 4)
+    out.U32(configurationSize())
+    out.Zeros(configurationSize() - 4)
+    var entry u64 = 0
+    while entry < count {
+        out.U32(entry * 16)
+        entry += 1
+    }
+    out.Bytes(entries)
+}
+
+// Returns the resources.arsc of an overlay package called `name` that
+// holds `resources`, taking them out of it.
+fn OverlayResources(name String, &resources Resources) Result<own bytes.Bytes, String> {
+    var keys = NewBuffer()
+    var names = beginPool(&keys, resources.Count())
+    var boolEntries = NewBuffer()
+    const boolCount = takeEntries(&resources.bools, &keys, &names, &boolEntries)
+    var integerEntries = NewBuffer()
+    const integerCount = takeEntries(&resources.integers, &keys, &names, &integerEntries)
+    endPool(&keys, names)
+    const keyPool = keys.Take() else reason {
+        return .Err(reason)
+    }
+    const bools = boolEntries.Take() else reason {
+        return .Err(reason)
+    }
+    const integers = integerEntries.Take() else reason {
+        return .Err(reason)
+    }
+    var typeTotal u64 = 0
+    if boolCount > 0 {
+        typeTotal += 1
+    }
+    if integerCount > 0 {
+        typeTotal += 1
+    }
+    var out = NewBuffer()
+    out.U16(2)
+    out.U16(12)
+    out.U32(0)
+    out.U32(1)
+    const global = beginPool(&out, 0)
+    endPool(&out, global)
+    const packageStart = out.size
+    out.U16(512)
+    out.U16(288)
+    out.U32(0)
+    out.U32(overlayPackageId())
+    packageName(&out, name)
+    out.U32(288)
+    out.U32(0)
+    out.U32(0)
+    out.U32(0)
+    out.U32(0)
+    var types = beginPool(&out, typeTotal)
+    if boolCount > 0 {
+        addToPool(&out, &types, "bool")
+    }
+    if integerCount > 0 {
+        addToPool(&out, &types, "integer")
+    }
+    endPool(&out, types)
+    out.Set32(packageStart + 276, out.size - packageStart)
+    out.Bytes(keyPool)
+    var id u64 = 1
+    if boolCount > 0 {
+        typeChunks(&out, id, boolCount, bools)
+        id += 1
+    }
+    if integerCount > 0 {
+        typeChunks(&out, id, integerCount, integers)
+    }
+    out.Set32(packageStart + 4, out.size - packageStart)
+    out.Set32(4, out.size)
+    out.Take()
+}

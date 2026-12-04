@@ -1,0 +1,131 @@
+package androidpackage
+
+import std.bytes
+
+fn bufferLimit() u64 {
+    67108864
+}
+
+// Collects bytes in little-endian order, the order of every Android
+// format, and remembers whether any write failed instead of failing each
+// one.
+struct Buffer {
+    builder own bytes.Builder
+    failed bool
+    size u64
+
+    fn Byte(&self, value u64) void {
+        if self.failed return
+        match self.builder.WriteByte(value & 255) {
+            Ok: {
+                self.size += 1
+            }
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+
+    fn U16(&self, value u64) void {
+        self.Byte(value)
+        self.Byte(value >> 8)
+    }
+
+    fn U32(&self, value u64) void {
+        self.U16(value)
+        self.U16(value >> 16)
+    }
+
+    fn U64(&self, value u64) void {
+        self.U32(value)
+        self.U32(value >> 32)
+    }
+
+    fn Zeros(&self, count u64) void {
+        var left = count
+        while left > 0 {
+            self.Byte(0)
+            left -= 1
+        }
+    }
+
+    fn Text(&self, value String) void {
+        self.Bytes(bytes.FromText(value))
+    }
+
+    fn Bytes(&self, value bytes.Bytes) void {
+        if self.failed return
+        const length = lengthOf(value)
+        match self.builder.Write(value) {
+            Ok: {
+                self.size += length
+            }
+            Err(error): {
+                self.failed = true
+            }
+        }
+    }
+
+    // Writes `value` over the four bytes at `at`, already written.
+    fn Set32(&self, at u64, value u64) void {
+        var index u64 = 0
+        while index < 4 {
+            match self.builder.SetByte(at + index, (value >> (index * 8)) & 255) {
+                Ok: {}
+                Err(error): {
+                    self.failed = true
+                }
+            }
+            index += 1
+        }
+    }
+
+    // Pads with zeros up to a multiple of `unit`.
+    fn Align(&self, unit u64) void {
+        while self.size % unit != 0 {
+            self.Byte(0)
+        }
+    }
+
+    fn Take(&self) Result<own bytes.Bytes, String> {
+        if self.failed return .Err("out of room for the bytes")
+        const made = self.builder.Finish() else {
+            return .Err("cannot finish the bytes")
+        }
+        .Ok(made)
+    }
+}
+
+fn NewBuffer() own Buffer {
+    match bytes.NewBuilder(bufferLimit()) {
+        Ok(builder): own Buffer { builder = builder failed = false size = 0 }
+        Err(error): {
+            const empty = bytes.NewBuilder(0) else {
+                panic("no bytes at all")
+            }
+            own Buffer { builder = empty failed = true size = 0 }
+        }
+    }
+}
+
+fn lengthOf(value bytes.Bytes) u64 {
+    match value.Len() {
+        Ok(length): length
+        Err(error): 0
+    }
+}
+
+fn byteAt(value bytes.Bytes, index u64) u64 {
+    match value.At(index) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn word16(value bytes.Bytes, at u64) u64 {
+    byteAt(value, at) | (byteAt(value, at + 1) << 8)
+}
+
+fn word32(value bytes.Bytes, at u64) u64 {
+    word16(value, at) | (word16(value, at + 2) << 16)
+}

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 usage() {
-    echo "usage: adapt.sh IMAGES [--composer FILE] [--tasks FILE]" >&2
+    echo "usage: adapt.sh IMAGES [--composer FILE] [--tasks FILE] [--overlay TOOL --key FILE]" >&2
     exit 2
 }
 [ $# -ge 1 ] || usage
@@ -9,13 +9,18 @@ disk=$1/system.disk
 shift
 composer=
 tasks=
+overlay=
+key=
 while [ $# -gt 0 ]; do
     case $1 in
         --composer) [ $# -ge 2 ] || usage; composer=$2; shift 2 ;;
         --tasks) [ $# -ge 2 ] || usage; tasks=$2; shift 2 ;;
+        --overlay) [ $# -ge 2 ] || usage; overlay=$2; shift 2 ;;
+        --key) [ $# -ge 2 ] || usage; key=$2; shift 2 ;;
         *) usage ;;
     esac
 done
+[ -z "$overlay" ] || [ -n "$key" ] || usage
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/adapt.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -126,6 +131,12 @@ EOF
     { cat "$work/vendor.base"; echo "$rule"; } > "$work/vendor.cil"
     replace vendor /etc/selinux vendor_sepolicy.cil "$work/vendor.cil" u:object_r:vendor_configs_file:s0 0100644
     debugfs -w -R "rm /apex/com.android.hardware.graphics.composer.drm_hwcomposer_upstream.apex" "$(partition vendor)" >/dev/null 2>&1
+fi
+
+if [ -n "$overlay" ]; then
+    "$overlay" --name app.sinty.heads --key "$key" -o "$work/heads.apk" \
+        --bool config_localDisplaysMirrorContent=false
+    replace vendor /overlay SintyHeads.apk "$work/heads.apk" u:object_r:vendor_overlay_file:s0 0100644
 fi
 
 dump vendor /etc/selinux/plat_sepolicy_vers.txt "$work/version"

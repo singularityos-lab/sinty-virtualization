@@ -1,6 +1,7 @@
 package sinty.tasks
 
 import drm
+import linux
 import std.bytes
 
 // The task channel of the Sinty display: messages of taskEntry() bytes,
@@ -76,12 +77,16 @@ fn byteAt(data bytes.Bytes, at u64) u64 {
 }
 
 fn encode(message Message) Option<own bytes.Bytes> {
+    encodeWith(message, bytes.FromText(message.Text))
+}
+
+// Encodes `message` carrying `payload`, raw bytes, in place of its text.
+fn encodeWith(message Message, payload bytes.Bytes) Option<own bytes.Bytes> {
     const made = bytes.NewBuilder(taskEntry() + 1) else {
         return .None
     }
     var builder = made
-    const text = bytes.FromText(message.Text)
-    const size = text.Len() else {
+    const size = payload.Len() else {
         return .None
     }
     var length = size
@@ -99,7 +104,7 @@ fn encode(message Message) Option<own bytes.Bytes> {
     while at < taskText() {
         var value u64 = 0
         if at < length {
-            value = byteAt(text, at)
+            value = byteAt(payload, at)
         }
         builder.WriteByte(value) else {
             return .None
@@ -175,12 +180,47 @@ fn textAt(data bytes.Bytes, at u64, length u64) String {
     }
 }
 
+fn busy() i32 {
+    11
+}
+
+fn sendTries() u32 {
+    200
+}
+
 // Sends `message` to the monitor through the card.
 fn Send(card i32, message Message) void {
     match encode(message) {
         Some(data): {
-            discard drm.DriverWrite(card, sendRequest(), data)
+            discard deliver(card, data)
         }
         None: {}
     }
+}
+
+// Sends `message` with `payload`, at most taskText() raw bytes, in place
+// of its text, waiting while the monitor's ring is full. Returns whether
+// it went.
+fn SendPayload(card i32, message Message, payload bytes.Bytes) bool {
+    match encodeWith(message, payload) {
+        Some(data): deliver(card, data)
+        None: false
+    }
+}
+
+fn deliver(card i32, data bytes.Bytes) bool {
+    var tries u32 = 0
+    while tries < sendTries() {
+        match drm.DriverWrite(card, sendRequest(), data) {
+            Ok: {
+                return true
+            }
+            Err(error): {
+                if error != busy() return false
+            }
+        }
+        linux.Pause(5)
+        tries += 1
+    }
+    false
 }

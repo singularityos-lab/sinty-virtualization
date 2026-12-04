@@ -1,6 +1,7 @@
 package virtualization
 
 import linux
+import std.bytes
 import std.collections
 import std.text
 import wayland
@@ -228,6 +229,11 @@ struct Window {
     // Passes a layered head's planes to the link's program.
     fn ShowLayers(&self, frame DisplayFrame) void {
         self.link.ShowLayers(frame)
+    }
+
+    // Passes on what the guest said of its apps; see AppPieces.
+    fn TakeApp(&self, $app own bytes.Bytes) void {
+        self.link.TakeApp($app)
     }
 
     fn TakeCompletion(&self) Option<HeadRequest> {

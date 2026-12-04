@@ -229,7 +229,8 @@ task runPci(
     $frames Sender<DisplayFrame>,
     $guestTasks Sender<TaskMessage>,
     $hostTasks Receiver<TaskMessage>,
-    $heads Receiver<HeadRequest>
+    $heads Receiver<HeadRequest>,
+    $guestApps Sender<own bytes.Bytes>
 ) void {
     var bus = NewPci(3758096384, 3758112768, inputPresent, 3758129152, 3758145536)
     var display = NewSintyDisplay(machine, RamAt(layout), 19, screen.Order)
@@ -292,14 +293,20 @@ task runPci(
                 }
                 var forwarding = true
                 while forwarding {
+                    forwarding = false
                     match display.TakeTask() {
                         Some(message): {
-                            const forwarded = guestTasks.send(message)
-                            discard forwarded
+                            discard guestTasks.send(message)
+                            forwarding = true
                         }
-                        None: {
-                            forwarding = false
+                        None: {}
+                    }
+                    match display.TakeApp() {
+                        Some(app): {
+                            discard guestApps.send($app)
+                            forwarding = true
                         }
+                        None: {}
                     }
                 }
                 const answer = Answer { Value = access.Value Rbx = 0 Rcx = 0 Rdx = 0 }
@@ -496,3 +503,4 @@ fn plugHead(&display SintyDisplay, asked HeadRequest) void {
     const memory = Block { base = pointerAt(asked.Pixels) size = asked.Size }
     display.AttachHead(asked.Head, asked.Width, asked.Height, memory)
 }
+

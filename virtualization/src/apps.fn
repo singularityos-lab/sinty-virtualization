@@ -1,0 +1,152 @@
+package virtualization
+
+import std.bytes
+import std.collections
+import std.text
+
+fn taskAppPiece() u32 {
+    3
+}
+
+fn taskAppsListed() u32 {
+    4
+}
+
+// The largest description of one app the guest may send.
+fn appLimit() u64 {
+    4194304
+}
+
+// What AppPieces hands out first: a whole app, or the end of a list.
+fn appWhole() u8 {
+    1
+}
+
+fn appsEnd() u8 {
+    2
+}
+
+// Puts together the apps the guest's tasks describe, each sent in pieces
+// of the task channel: TASK numbers the app within the list, X is the
+// size of its description, Y where the piece goes and FLAGS the round of
+// the list. A description is the package and the label, each ended by a
+// zero byte, then the icon. APPS LISTED ends the round, with TASK apps.
+struct AppPieces {
+    pieces Block
+    size u64
+    filled u64
+    serial u32
+    round u32
+    ready own collections.Queue<own bytes.Bytes>
+
+    // Takes a message of the task channel, returning whether it was about
+    // the apps.
+    fn Take(&self, entry Block) bool {
+        const kind = entry.Peek32(0)
+        if kind == taskAppsListed() {
+            self.discardPieces()
+            self.hand(emptyBlock(), appsEnd())
+            return true
+        }
+        if kind != taskAppPiece() return false
+        const serial = entry.Peek32(4)
+        const size = u64.From(entry.Peek32(8))
+        const at = u64.From(entry.Peek32(12))
+        const round = entry.Peek32(24)
+        const length = smaller64u(u64.From(entry.Peek32(28)), taskText())
+        if size == 0 || size > appLimit() || at + length > size return true
+        if at == 0 {
+            self.discardPieces()
+            self.pieces = NewBlock(size)
+            self.size = size
+            self.serial = serial
+            self.round = round
+        }
+        if self.size != size || self.serial != serial || self.round != round || self.filled != at {
+            self.discardPieces()
+            return true
+        }
+        self.pieces.CopyFrom(at, entry, 32, length)
+        self.filled = at + length
+        if self.filled == self.size {
+            self.hand(self.pieces, appWhole())
+            self.discardPieces()
+        }
+        true
+    }
+
+    fn hand(&self, description Block, what u8) void {
+        if self.ready.Len() >= 1024 return
+        const made = NewBlock(description.size + 1)
+        made.Poke8(0, what)
+        if description.size > 0 {
+            made.CopyFrom(1, description, 0, description.size)
+        }
+        match bytes.CopyFromRaw(made.At(0, made.size), made.size) {
+            Ok(data): self.ready.Enqueue($data)
+            Err(error): {}
+        }
+        FreeBlock(made)
+    }
+
+    fn discardPieces(&self) void {
+        if self.size > 0 {
+            FreeBlock(self.pieces)
+        }
+        self.pieces = emptyBlock()
+        self.size = 0
+        self.filled = 0
+    }
+
+    // Hands out the next whole app, its first byte appWhole(), or the
+    // end of a list, a single appsEnd().
+    fn TakeApp(&self) Option<own bytes.Bytes> {
+        self.ready.Dequeue()
+    }
+}
+
+fn NewAppPieces() own AppPieces {
+    own AppPieces {
+        pieces = emptyBlock()
+        size = 0
+        filled = 0
+        serial = 0
+        round = 0
+        ready = collections.NewQueue<own bytes.Bytes>()
+    }
+}
+
+fn lengthOf(value bytes.Bytes) u64 {
+    match value.Len() {
+        Ok(length): length
+        Err(error): 0
+    }
+}
+
+fn byteOf(value bytes.Bytes, index u64) u64 {
+    match value.At(index) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+// Tells whether `name` can be the package of an Android app: letters,
+// digits and underscores in parts split by dots.
+fn validPackage(name String) bool {
+    const size = text.ByteLen(name)
+    if size == 0 || size > linkLongestName() return false
+    var index u64 = 0
+    var last u64 = 46
+    while index < size {
+        const unit = text.ByteAt(name, index) else error {
+            return false
+        }
+        const letter = (unit >= 97 && unit <= 122) || (unit >= 65 && unit <= 90)
+        const digit = unit >= 48 && unit <= 57
+        if unit == 46 && last == 46 return false
+        if unit != 46 && !letter && !digit && unit != 95 return false
+        last = unit
+        index += 1
+    }
+    last != 46
+}

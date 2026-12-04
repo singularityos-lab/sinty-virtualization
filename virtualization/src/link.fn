@@ -32,6 +32,10 @@ fn linkForget() u32 {
     6
 }
 
+fn linkApps() u32 {
+    8
+}
+
 fn linkScene() u32 {
     7
 }
@@ -55,6 +59,15 @@ fn linkCloseRequest() u32 {
 
 fn linkDone() u32 {
     20
+}
+
+fn linkLaunch() u32 {
+    21
+}
+
+// The longest package a program may ask to launch.
+fn linkLongestName() u64 {
+    256
 }
 
 // The guest buffers the link keeps as dma-bufs for the program.
@@ -158,8 +171,16 @@ fn noLinkBuffer() LinkBuffer {
 // The program sends POINTER with a position in the head's pixels and the
 // buttons held, SCROLL with wheel steps, positive downwards, KEY with a
 // Linux key code and 1 for pressed, CLOSE_REQUEST when its window is
-// closed, and DONE. A program that connects is told about every open
+// closed, DONE, and LAUNCH with the length of the package of an app to
+// start in a window of its own, the package following padded to whole
+// words. A program that connects is told about every open
 // head; a new one replaces it.
+//
+// APPS passes a memory file listing the apps the user installed in the
+// guest, with their count and the file's size in two words, low first.
+// Each app takes a word with its length, then its package and its label,
+// each ended by a zero byte, and its icon, padded to whole words. It is
+// sent again when the list changes and to a program that connects.
 struct Link {
     path String
     listening i32
@@ -174,6 +195,10 @@ struct Link {
     sent u64
     commands own collections.Queue<TaskMessage>
     completions own collections.Queue<HeadRequest>
+    listing own collections.Queue<own bytes.Bytes>
+    appsFile i32
+    appsSize u64
+    appsCount u32
 
     fn Active(self) bool {
         self.listening >= 0
@@ -373,6 +398,7 @@ struct Link {
             self.maker = 0 - 1
         }
         discard linux.RemovePath(self.path)
+        self.forgetApps()
         FreeBlock(self.partial)
         self.partial = emptyBlock()
     }
@@ -397,6 +423,93 @@ struct Link {
             }
             head += 1
         }
+        self.sendApps()
+    }
+
+    // Takes what the guest said of its apps: an app, kept until its list
+    // ends, or the end of the list, which goes to the program.
+    fn TakeApp(&self, $app own bytes.Bytes) void {
+        const size = lengthOf(app)
+        if size == 0 return
+        if byteOf(app, 0) == u64.From(appWhole()) {
+            if self.listing.Len() < 512 {
+                self.listing.Enqueue($app)
+            }
+            return
+        }
+        self.publishApps()
+    }
+
+    fn publishApps(&self) void {
+        var total u64 = 0
+        var count u32 = 0
+        var ready = collections.NewQueue<own bytes.Bytes>()
+        var taking = true
+        while taking {
+            match self.listing.Dequeue() {
+                Some(app): {
+                    total += 4 + (lengthOf(app) - 1 + 3) / 4 * 4
+                    count += 1
+                    ready.Enqueue($app)
+                }
+                None: {
+                    taking = false
+                }
+            }
+        }
+        self.forgetApps()
+        const size = total if total > 0 else 4
+        const descriptor = linux.MemoryFile("sinty-apps", size) else error {
+            complain("memfd: " + linux.Describe(error))
+            return
+        }
+        const mapped = MapShared(descriptor, size) else code {
+            linux.CloseDescriptor(descriptor)
+            complain("mmap: " + linux.ErrorText(code))
+            return
+        }
+        var at u64 = 0
+        var writing = true
+        while writing {
+            match ready.Dequeue() {
+                Some(app): {
+                    const length = lengthOf(app) - 1
+                    mapped.Poke32(at, narrow32(length))
+                    const description = app.Slice(1, length + 1) else error {
+                        return
+                    }
+                    match description.CopyToRaw(mapped.At(at + 4, length), length) {
+                        Ok: {}
+                        Err(error): {}
+                    }
+                    at += 4 + (length + 3) / 4 * 4
+                }
+                None: {
+                    writing = false
+                }
+            }
+        }
+        Unmap(mapped)
+        self.appsFile = descriptor
+        self.appsSize = total
+        self.appsCount = count
+        say("the guest has " + format.U32(count) + " apps")
+        self.sendApps()
+    }
+
+    fn sendApps(&self) void {
+        if self.appsFile < 0 return
+        const low = narrow32(self.appsSize % 4294967296)
+        const high = narrow32(self.appsSize / 4294967296)
+        self.send([linkApps(), 0, self.appsCount, low, high, 0, 0, 0], self.appsFile)
+    }
+
+    fn forgetApps(&self) void {
+        if self.appsFile < 0 return
+        linux.CloseDescriptor(self.appsFile)
+        self.appsFile = 0 - 1
+        self.appsSize = 0
+        self.appsCount = 0
     }
 
     // Drops the program, completing the commits it was showing and
@@ -594,8 +707,11 @@ struct Link {
         const total = self.held + size
         var at u64 = 0
         while total - at >= linkRecord() {
-            self.run(at, &devices)
-            at += linkRecord()
+            const used = self.run(at, total - at, &devices)
+            if used == 0 {
+                break
+            }
+            at += used
         }
         var kept u64 = 0
         while at + kept < total {
@@ -605,10 +721,52 @@ struct Link {
         self.held = kept
     }
 
-    fn run(&self, at u64, &devices Devices) void {
+    // Runs the record at `at`, of the `left` bytes held, returning its
+    // size, or 0 when it is not whole yet.
+    fn run(&self, at u64, left u64, &devices Devices) u64 {
         const kind = self.partial.Peek32(at)
         const head = self.partial.Peek32(at + 4)
-        if !self.HasHead(head) return
+        if kind == linkLaunch() return self.launch(at, left)
+        if self.HasHead(head) {
+            self.runHead(at, head, &devices)
+        }
+        linkRecord()
+    }
+
+    fn launch(&self, at u64, left u64) u64 {
+        const length = u64.From(self.partial.Peek32(at + 8))
+        const size = linkRecord() + (length + 3) / 4 * 4
+        if length == 0 || length > linkLongestName() {
+            self.hangUp()
+            return left
+        }
+        if left < size return 0
+        const start = self.partial.At(at + linkRecord(), length)
+        const name = bytes.CopyFromRaw(start, length) else error {
+            return size
+        }
+        const wanted = name.Text() else error {
+            return size
+        }
+        if !validPackage(wanted) {
+            complain("the program asked to launch " + wanted)
+            return size
+        }
+        self.commands.Enqueue(TaskMessage {
+            Kind = taskLaunch()
+            Task = 0
+            X = 0
+            Y = 0
+            Width = 0
+            Height = 0
+            Flags = 0
+            Text = wanted
+        })
+        size
+    }
+
+    fn runHead(&self, at u64, head u32, &devices Devices) void {
+        const kind = self.partial.Peek32(at)
         const index = usize.From(head)
         if kind == linkPointer() {
             const x = screenScaled(u64.From(self.partial.Peek32(at + 8)), self.heads[index].width)
@@ -675,6 +833,10 @@ fn NoLink() own Link {
         sent = 0
         commands = collections.NewQueue<TaskMessage>()
         completions = collections.NewQueue<HeadRequest>()
+        listing = collections.NewQueue<own bytes.Bytes>()
+        appsFile = 0 - 1
+        appsSize = 0
+        appsCount = 0
     }
 }
 
@@ -691,7 +853,7 @@ fn OpenLink(path String, ram Ram) Result<own Link, String> {
     opened.path = text.Copy(path)
     opened.listening = listening
     opened.ram = ram
-    opened.partial = NewBlock(linkReadSize() + linkRecord())
+    opened.partial = NewBlock(linkReadSize() + linkRecord() + linkLongestName())
     match OpenDmabufMaker() {
         Ok(maker): {
             opened.maker = maker

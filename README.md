@@ -68,6 +68,10 @@ On arm64 only:
   running compositor
 - `sinty-composer/` and `sinty-tasks/`: the guest's display composer and task
   bridge for LineageOS
+- `androidpackage/`: reads and writes Android packages without the SDK:
+  binary manifests, resource tables and aligned archives
+- `apksign/`: signs Android packages with APK Signature Scheme v2
+- `sinty-overlay/`: builds and signs a static resource overlay
 - `sinty-windows/`: the host program that shows each Android app in a
   Singularity window
 - `guest/android-x86/`: the patched Android-x86 init and the script that boots
@@ -133,8 +137,19 @@ monitor opens a window for each head; with `--heads` it passes the heads to
 `sinty-windows`. Both guest binaries are linked statically, since the guest
 has no glibc.
 
+An app's head shows that app alone, without the status bar or the taskbar.
+The composer reports every head as a built-in panel, and Android keeps a
+built-in panel to its own content once the framework is told that local
+displays do not mirror the screen. Given
+`sinty-overlay` with `--overlay`, `adapt.sh` builds a static overlay that
+says so and installs it in the vendor partition. `sinty-overlay` signs it
+with the key in the file given with `--key`, making one there the first
+time; keep that file private and reuse it, since Android takes an update of
+a preinstalled package only when the same key signs it.
+
 ```sh
 guest/lineage/adapt.sh IMAGES [--composer COMPOSER] [--tasks TASKS]
+    [--overlay build/sinty-overlay --key KEY]
 guest/lineage/run.sh build/sinty-virtualization IMAGES DATA
 ```
 
@@ -155,6 +170,13 @@ frames and says which frame to show.
 
 The window sends back pointer, wheel and key input, and asks to close the app
 when it is closed.
+
+The guest's task bridge watches the apps the user installs and sends each
+one's package, label and icon; the monitor passes the list to `sinty-windows`
+in a memory file. `sinty-windows` keeps a desktop entry and an icon for every
+app in the user's data directory, removing them when the app goes, so the
+apps start from the launcher like any other. `sinty-windows --launch PACKAGE`
+asks the running instance to start an app in a window of its own.
 
 ## Build
 

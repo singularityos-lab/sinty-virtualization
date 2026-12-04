@@ -34,3 +34,6 @@
 (allow system_server sinty_tasks (fifo_file (write getattr)))
 (allow sinty_tasks lock_settings_service (service_manager (find)))
 (allow sinty_tasks display_service (service_manager (find)))
+(allow sinty_tasks system_data_root_file (dir (search)))
+(allow sinty_tasks apk_data_file (dir (search getattr open read watch)))
+(allow sinty_tasks apk_data_file (file (read open getattr map)))

@@ -6,9 +6,10 @@ project('sinty-windows', ['vala', 'c'],
 add_project_arguments('-DGETTEXT_PACKAGE="sinty-windows"', language: 'c')
 
 executable('sinty-windows',
-  files('src/head_window.vala', 'src/main.vala'),
+  files('src/app_entries.vala', 'src/head_window.vala', 'src/main.vala'),
   dependencies: [
     dependency('gtk4'),
+    dependency('gdk-pixbuf-2.0'),
     dependency('gtk4-wayland'),
     dependency('gee-0.8'),
     dependency('gio-unix-2.0'),
