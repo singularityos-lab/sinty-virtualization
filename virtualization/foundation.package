@@ -6,3 +6,4 @@ source src
 test_source tests
 dependency linux ^0.1.45 registry foundation
 dependency wayland ^0.1.2 registry foundation
+dependency pulse ^0.1.0 registry foundation

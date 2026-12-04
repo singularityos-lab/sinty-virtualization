@@ -20,6 +20,8 @@ struct Config {
     Window bool
     // Adds the Sinty input device; arm64 guests always get it.
     Input bool
+    // Plays what the guest plays on the host's sound server.
+    Sound bool
     // Holds the screen width in pixels.
     Width u32
     // Holds the screen height in pixels.
@@ -138,7 +140,7 @@ fn Run($config own Config) i32 {
     }
     const pool = worker.NewPool(u64.From(processors) + 4)
     pool.Start(spawn tickAudio($tickSender))
-    pool.Start(spawn playAudio($recording, $playedReceiver))
+    pool.Start(spawn playAudio($recording, parsed.Sound, $playedReceiver))
     pool.Start(spawn runPci(
             machine,
             ram.Layout(),

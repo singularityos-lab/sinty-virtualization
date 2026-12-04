@@ -1,6 +1,7 @@
 package virtualization
 
 import linux
+import pulse
 import std.bytes
 import std.collections
 
@@ -230,9 +231,15 @@ task tickAudio($ticks Sender<void>) void {
     }
 }
 
-// Takes the periods the guest played and keeps them in `recording`, a
-// new file of raw samples, when it is not empty.
-task playAudio($recording String, $periods Receiver<own bytes.Bytes>) void {
+// Takes the periods the guest played: plays them on the host's sound
+// server when `sound` is set, connecting again a while after the server
+// went away, and keeps them in `recording`, a new file of raw samples,
+// when it is not empty.
+task playAudio(
+    $recording String,
+    sound bool,
+    $periods Receiver<own bytes.Bytes>
+) void {
     var descriptor i32 = -1
     if recording != "" {
         discard linux.RemovePath(recording)
@@ -243,19 +250,95 @@ task playAudio($recording String, $periods Receiver<own bytes.Bytes>) void {
             Err(error): {}
         }
     }
+    var retryAt u64 = 0
+    if !sound {
+        retryAt = 18446744073709551615
+    }
     while true {
-        const got = periods.receive()
-        match got {
-            Ok(chunk): {
-                if descriptor >= 0 {
-                    discard writeBytes(descriptor, chunk)
+        while monotonicMicroseconds() < retryAt {
+            const got = periods.receive()
+            match got {
+                Ok(chunk): {
+                    if descriptor >= 0 {
+                        discard writeBytes(descriptor, chunk)
+                    }
+                }
+                Err(error): {
+                    return
                 }
             }
-            Err(error): {
-                return
+        }
+        retryAt = monotonicMicroseconds() + 2000000
+        const reached = pulse.Connect("Sinty Virtualization") else {
+            continue
+        }
+        var client = reached
+        const spec = pulse.Spec { Rate = 48000 Channels = 2 }
+        const stream = client.Play(spec, "Virtual machine", 11520) else {
+            continue
+        }
+        var budget u64 = 0
+        var playing = true
+        while playing {
+            const got = periods.receive()
+            match got {
+                Ok(chunk): {
+                    if descriptor >= 0 {
+                        discard writeBytes(descriptor, chunk)
+                    }
+                    const asked = requested(&client) else {
+                        playing = false
+                        continue
+                    }
+                    budget += asked
+                    const size = chunk.Len() else {
+                        continue
+                    }
+                    if budget < size continue
+                    const written = client.Write(stream, chunk)
+                    match written {
+                        Ok: {
+                            budget -= size
+                        }
+                        Err(error): {
+                            playing = false
+                        }
+                    }
+                }
+                Err(error): {
+                    return
+                }
+            }
+        }
+        retryAt = monotonicMicroseconds() + 2000000
+    }
+}
+
+// Adds up what the server asked for since the last call; fails when it
+// ended the stream or went away.
+fn requested(&client pulse.Client) Result<u64, pulse.Error> {
+    const polled = client.Poll() else error {
+        return .Err(error)
+    }
+    var events = polled
+    var asked u64 = 0
+    while true {
+        match events.Dequeue() {
+            Some(event): match event.Kind {
+                Request: {
+                    asked += event.Bytes
+                }
+                Killed: {
+                    return .Err(.Closed)
+                }
+                _: {}
+            }
+            None: {
+                break
             }
         }
     }
+    .Ok(asked)
 }
 
 fn writeBytes(descriptor i32, data bytes.Bytes) bool {

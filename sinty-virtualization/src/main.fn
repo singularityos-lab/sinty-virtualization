@@ -11,6 +11,7 @@ struct options {
     processors u32
     window bool
     sintyInput bool
+    sound bool
     width u32
     height u32
     order virtualization.PixelOrder
@@ -25,7 +26,7 @@ fn usage() String {
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
         "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
-        "         [--sinty-input]\n"
+        "         [--sinty-input] [--no-sound]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -53,6 +54,7 @@ fn parseOptions(args [String]) own options {
         processors = 0
         window = false
         sintyInput = false
+        sound = true
         width = 1280
         height = 800
         order = .Xrgb
@@ -72,6 +74,11 @@ fn parseOptions(args [String]) own options {
         }
         if name == "--sinty-input" {
             parsed.sintyInput = true
+            index += 1
+            continue
+        }
+        if name == "--no-sound" {
+            parsed.sound = false
             index += 1
             continue
         }
@@ -207,6 +214,7 @@ fn main(args [String]) i32 {
         processors as processors
         window as window
         sintyInput as input
+        sound as sound
         width as width
         height as height
         order as order
@@ -222,6 +230,7 @@ fn main(args [String]) i32 {
         Processors = processors
         Window = window
         Input = input
+        Sound = sound
         Width = width
         Height = height
         Order = order
