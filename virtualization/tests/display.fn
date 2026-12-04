@@ -1,0 +1,219 @@
+package virtualization
+
+fn testRam() Ram {
+    Ram { low = NewBlock(1048576) high = emptyBlock() highStart = 4294967296 }
+}
+
+fn testDisplay(ram Ram, order PixelOrder) SintyDisplay {
+    const machine = Machine { system = -1 vm = -1 runSize = 0 arm = false }
+    var display = NewSintyDisplay(machine, ram, 19, order)
+    display.Resize(NewBlock(8 * 4 * 4), 8, 4)
+    discard display.Write(32, 4096)
+    discard display.Write(36, 0)
+    discard display.Write(40, 16)
+    display
+}
+
+// Lays out a buffer of `pages` guest pages from `first`, listed in
+// reverse at `list` so the copy has to follow the list.
+fn testBuffer(ram Ram, list u64, first u64, pages u64) void {
+    var page u64 = 0
+    while page < pages {
+        ram.Write64(list + page * 8, first + (pages - 1 - page) * 8192)
+        page += 1
+    }
+}
+
+fn putCommand(ram Ram, slot u64, kind u32, plane u32) u64 {
+    const at u64 = 4096 + slot * 64
+    ram.Write32(at, kind)
+    ram.Write32(at + 4, plane)
+    at
+}
+
+fn setPlane(
+    ram Ram,
+    slot u64,
+    plane u32,
+    format u32,
+    size u32,
+    position i64,
+    z u32,
+    offset u32
+) void {
+    const at = putCommand(ram, slot, 1, plane)
+    ram.Write32(at + 8, format)
+    ram.Write32(at + 12, 32)
+    ram.Write32(at + 16, size)
+    ram.Write32(at + 20, size)
+    ram.Write32(at + 24, twos(position))
+    ram.Write32(at + 28, 0)
+    ram.Write32(at + 32, z)
+    ram.Write32(at + 36, 2)
+    ram.Write64(at + 40, 8192 + u64.From(plane) * 64)
+    ram.Write32(at + 48, offset)
+}
+
+// Writes a signed position the way the register holds it.
+fn twos(value i64) u32 {
+    if value >= 0 return narrow32(unsigned(value))
+    narrow32(unsigned(value + 4294967296))
+}
+
+fn commit(ram Ram, slot u64, sequence u32) void {
+    const at = putCommand(ram, slot, 3, 0)
+    ram.Write32(at + 52, sequence)
+}
+
+fn pixelAt(display SintyDisplay, x u64, y u64) u32 {
+    display.screen.Peek32((y * 8 + x) * 4)
+}
+
+// Fills the first `count` bytes of the buffer the list at `list` names
+// with one pixel value.
+fn fillBuffer(ram Ram, list u64, offset u64, count u64, pixel u32) void {
+    var at u64 = 0
+    while at < count {
+        const spot = offset + at
+        const page = ram.Read64(list + spot / 4096 * 8)
+        ram.Write32(page + spot % 4096, pixel)
+        at += 4
+    }
+}
+
+fn xbgr() u32 {
+    875709016
+}
+
+fn xrgb() u32 {
+    875713112
+}
+
+fn abgr() u32 {
+    875708993
+}
+
+test "a plane is copied to the screen and the commit reports its rows" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    testBuffer(ram, 8192, 65536, 2)
+    fillBuffer(ram, 8192, 0, 4096, 4278190335)
+    setPlane(ram, 0, 0, xbgr(), 2, 3, 0, 0)
+    commit(ram, 1, 7)
+    match display.Write(44, 2) {
+        Some(frame): {
+            expect(frame.First == 0)
+            expect(frame.Last == 1)
+        }
+        None: expect(false)
+    }
+    expect(display.Read(52) == 7)
+    expect(display.Read(48) == 2)
+    expect(pixelAt(display, 3, 0) == 4278190335)
+    expect(pixelAt(display, 4, 1) == 4278190335)
+    expect(pixelAt(display, 2, 0) == 0)
+    expect(pixelAt(display, 3, 2) == 0)
+}
+
+test "a plane partly off the screen is clipped" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    testBuffer(ram, 8192, 65536, 2)
+    fillBuffer(ram, 8192, 0, 4096, 305419896)
+    setPlane(ram, 0, 0, xbgr(), 4, -2, 0, 0)
+    commit(ram, 1, 1)
+    discard display.Write(44, 2)
+    expect(pixelAt(display, 0, 0) == 305419896)
+    expect(pixelAt(display, 1, 3) == 305419896)
+    expect(pixelAt(display, 2, 0) == 0)
+}
+
+test "red and blue swap when the plane order differs from the screen" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    testBuffer(ram, 8192, 65536, 2)
+    fillBuffer(ram, 8192, 0, 4096, 4278190335)
+    setPlane(ram, 0, 0, xrgb(), 1, 0, 0, 0)
+    commit(ram, 1, 1)
+    discard display.Write(44, 2)
+    expect(pixelAt(display, 0, 0) == 4294901760)
+}
+
+test "planes stack by z and alpha blends over what is below" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    testBuffer(ram, 8192, 65536, 2)
+    testBuffer(ram, 8256, 131072, 2)
+    fillBuffer(ram, 8192, 0, 4096, 4294967295)
+    fillBuffer(ram, 8256, 0, 4096, 2147483648)
+    setPlane(ram, 0, 1, abgr(), 2, 0, 5, 0)
+    setPlane(ram, 1, 0, xbgr(), 2, 0, 0, 0)
+    commit(ram, 2, 1)
+    discard display.Write(44, 3)
+    expect(pixelAt(display, 0, 0) == 4286545791)
+}
+
+test "a cleared plane leaves its rows empty" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    testBuffer(ram, 8192, 65536, 2)
+    fillBuffer(ram, 8192, 0, 4096, 4294967295)
+    setPlane(ram, 0, 0, xbgr(), 2, 0, 0, 0)
+    commit(ram, 1, 1)
+    discard putCommand(ram, 2, 2, 0)
+    commit(ram, 3, 2)
+    match display.Write(44, 4) {
+        Some(frame): {
+            expect(frame.First == 0)
+            expect(frame.Last == 1)
+        }
+        None: expect(false)
+    }
+    expect(pixelAt(display, 0, 0) == 0)
+    expect(pixelAt(display, 1, 1) == 0)
+}
+
+test "a row that crosses a page follows the page list" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    testBuffer(ram, 8192, 65536, 2)
+    fillBuffer(ram, 8192, 4088, 8, 11259375)
+    fillBuffer(ram, 8192, 4096, 8, 3735928559)
+    setPlane(ram, 0, 0, xbgr(), 4, 0, 0, 4088)
+    commit(ram, 1, 1)
+    discard display.Write(44, 2)
+    expect(pixelAt(display, 0, 0) == 11259375)
+    expect(pixelAt(display, 1, 0) == 11259375)
+    expect(pixelAt(display, 2, 0) == 3735928559)
+    expect(pixelAt(display, 3, 0) == 3735928559)
+}
+
+test "the screen size and the boot framebuffer are reported" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    expect(display.Read(16) == 8)
+    expect(display.Read(20) == 4)
+    expect(display.Read(24) == 16)
+    expect(display.Read(64) == 128)
+    expect((display.Read(8) & 2) == 2)
+    expect(display.Read(8) == 0)
+}
+
+test "vertical blanks come at their pace only while asked for" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    discard display.Read(8)
+    display.Tick(1000)
+    expect(display.Read(8) == 0)
+    discard display.Write(12, 4)
+    display.Tick(1000)
+    expect(display.Read(8) == 4)
+    display.Tick(10000)
+    expect(display.Read(8) == 0)
+    display.Tick(17667)
+    expect(display.Read(8) == 4)
+    display.Tick(500000)
+    expect(display.Read(8) == 4)
+    display.Tick(510000)
+    expect(display.Read(8) == 0)
+}

@@ -5,13 +5,15 @@ import std.bytes
 // The PCI configuration space of bus 0, reached through ports 0xCF8 and
 // 0xCFC on the PC and as ECAM memory on arm64: a host bridge in slot 0,
 // the disk controller in slot 1, when asked for the Sinty input device in
-// slot 2, and the Sinty audio device in slot 3.
+// slot 2, the Sinty audio device in slot 3 and the Sinty display in slot
+// 4.
 struct Pci {
     address u32
     disk PciFunction
     input PciFunction
     inputPresent bool
     audio PciFunction
+    display PciFunction
 
     fn In(self, port u64, size u64) u32 {
         if port == 3320 && size == 4 return self.address
@@ -39,7 +41,7 @@ struct Pci {
     }
 
     fn ConfigWrite(&self, slot u32, offset u32, size u64, value u32) void {
-        if slot != 8 && slot != 24 && !(slot == 16 && self.inputPresent) return
+        if slot != 8 && slot != 24 && slot != 32 && !(slot == 16 && self.inputPresent) return
         const register = offset & 4092
         const shift = u64.From(offset & 3) * 8
         const old = self.read(slot, register)
@@ -54,6 +56,10 @@ struct Pci {
             self.audio.Write(register, merged)
             return
         }
+        if slot == 32 {
+            self.display.Write(register, merged)
+            return
+        }
         self.input.Write(register, merged)
     }
 
@@ -66,6 +72,7 @@ struct Pci {
         if slot == 8 return self.diskWord(register)
         if slot == 16 && self.inputPresent return self.inputWord(register)
         if slot == 24 return self.audioWord(register)
+        if slot == 32 return self.displayWord(register)
         4294967295
     }
 
@@ -90,6 +97,13 @@ struct Pci {
         self.audio.Word(register, 0)
     }
 
+    fn displayWord(self, register u32) u32 {
+        if register == 0 return 3 * 65536 + 21321
+        if register == 8 return 58720257
+        if register == 44 return 3 * 65536 + 21321
+        self.display.Word(register, 0)
+    }
+
     // Where the guest put the controller registers, or 0 while their
     // decoding is off.
     fn DiskBase(self) u64 {
@@ -103,6 +117,14 @@ struct Pci {
 
     fn AudioBase(self) u64 {
         self.audio.Base()
+    }
+
+    fn DisplayBase(self) u64 {
+        self.display.Base()
+    }
+
+    fn DisplayMaster(self) bool {
+        (self.display.command & 4) != 0
     }
 
     fn AudioMaster(self) bool {
@@ -173,13 +195,20 @@ fn newPciFunction(base u64, line u8) PciFunction {
     }
 }
 
-fn NewPci(diskBase u64, inputBase u64, inputPresent bool, audioBase u64) Pci {
+fn NewPci(
+    diskBase u64,
+    inputBase u64,
+    inputPresent bool,
+    audioBase u64,
+    displayBase u64
+) Pci {
     Pci {
         address = 0
         disk = newPciFunction(diskBase, 16)
         input = newPciFunction(inputBase, 17)
         inputPresent = inputPresent
         audio = newPciFunction(audioBase, 18)
+        display = newPciFunction(displayBase, 19)
     }
 }
 
@@ -195,9 +224,16 @@ task runPci(
     $requests Receiver<Exit>,
     $inputs Receiver<InputReport>,
     $ticks Receiver<void>,
-    $played Sender<own bytes.Bytes>
+    $played Sender<own bytes.Bytes>,
+    screen ScreenShape,
+    $frames Sender<DisplayFrame>
 ) void {
-    var bus = NewPci(3758096384, 3758112768, inputPresent, 3758129152)
+    var bus = NewPci(3758096384, 3758112768, inputPresent, 3758129152, 3758145536)
+    var display = NewSintyDisplay(machine, RamAt(layout), 19, screen.Order)
+    const pixels = Block { base = pointerAt(screen.Pixels) size = screen.Size }
+    if screen.Size > 0 {
+        display.Resize(pixels, screen.Width, screen.Height)
+    }
     var disk = NewNvme(machine, RamAt(layout), first, second)
     var input = NewSintyInput(machine, RamAt(layout), 17)
     var clock = NewPl031()
@@ -228,27 +264,30 @@ task runPci(
                 discard Rbx
                 discard Rcx
                 discard Rdx
-                const size = u64.From(Size)
-                var answer = Answer { Value = 0 Rbx = 0 Rcx = 0 Rdx = 0 }
-                if Mmio {
-                    answer.Value = memoryAccess(
-                        &bus,
-                        &disk,
-                        &input,
-                        &clock,
-                        &audio,
-                        Write,
-                        Address,
-                        size,
-                        Value
-                    )
+                const access = deviceAccess(
+                    &bus,
+                    &disk,
+                    &input,
+                    &clock,
+                    &audio,
+                    &display,
+                    busAccess {
+                    Mmio = Mmio
+                    Write = Write
+                    Port = u64.From(Port)
+                    Address = Address
+                    Size = u64.From(Size)
+                    Value = Value
                 }
-                if !Mmio && Write {
-                    bus.Out(u64.From(Port), size, narrow32(Value & 4294967295))
+                )
+                match access.Frame {
+                    Some(frame): {
+                        const sent = frames.send(frame)
+                        discard sent
+                    }
+                    None: {}
                 }
-                if !Mmio && !Write {
-                    answer.Value = u64.From(bus.In(u64.From(Port), size))
-                }
+                const answer = Answer { Value = access.Value Rbx = 0 Rcx = 0 Rdx = 0 }
                 const answered = reply.send(answer)
                 discard answered
                 if bus.BusMaster() {
@@ -262,6 +301,7 @@ task runPci(
                 }
             }
             ticks.receive(): {
+                display.Tick(monotonicMicroseconds())
                 if bus.AudioMaster() {
                     audio.Advance()
                 }
@@ -341,4 +381,86 @@ fn memoryAccess(
         return 0
     }
     disk.Read(address - base, size)
+}
+
+// The screen the Sinty display puts its planes on.
+struct ScreenShape {
+    // Holds the host address of the screen pixels, shared with the window.
+    Pixels u64
+    // Holds the bytes of the screen.
+    Size u64
+    // Holds the width in pixels.
+    Width u32
+    // Holds the height in pixels.
+    Height u32
+    // Holds the byte order of a pixel.
+    Order PixelOrder
+}
+
+fn isDisplay(&bus Pci, address u64) bool {
+    const base = bus.DisplayBase()
+    base != 0 && address >= base && address - base < 16384
+}
+
+struct displayAnswer {
+    Value u64
+    Frame Option<DisplayFrame>
+}
+
+fn displayAccess(
+    &bus Pci,
+    &display SintyDisplay,
+    write bool,
+    address u64,
+    value u64
+) displayAnswer {
+    const offset = address - bus.DisplayBase()
+    if !write return displayAnswer { Value = u64.From(display.Read(offset)) Frame = .None }
+    const frame = display.Write(offset, narrow32(value & 4294967295))
+    displayAnswer { Value = 0 Frame = frame }
+}
+
+// One access a vCPU made to a port or to device memory.
+struct busAccess {
+    Mmio bool
+    Write bool
+    Port u64
+    Address u64
+    Size u64
+    Value u64
+}
+
+fn deviceAccess(
+    &bus Pci,
+    &disk Nvme,
+    &input SintyInput,
+    &clock Pl031,
+    &audio SintyAudio,
+    &display SintyDisplay,
+    access busAccess
+) displayAnswer {
+    if access.Mmio && isDisplay(&bus, access.Address) {
+        return displayAccess(&bus, &display, access.Write, access.Address, access.Value)
+    }
+    var value u64 = 0
+    if access.Mmio {
+        value = memoryAccess(
+            &bus,
+            &disk,
+            &input,
+            &clock,
+            &audio,
+            access.Write,
+            access.Address,
+            access.Size,
+            access.Value
+        )
+        return displayAnswer { Value = value Frame = .None }
+    }
+    if access.Write {
+        bus.Out(access.Port, access.Size, narrow32(access.Value & 4294967295))
+        return displayAnswer { Value = 0 Frame = .None }
+    }
+    value = u64.From(bus.In(access.Port, access.Size))
+    displayAnswer { Value = value Frame = .None }
 }

@@ -1,0 +1,493 @@
+package virtualization
+
+// The most planes the Sinty display composes.
+fn displayPlanes() u64 {
+    16
+}
+
+// Bytes of one command in the ring, and of one plane in the table.
+fn displayEntry() u64 {
+    64
+}
+
+// Microseconds between two vertical blanks, 60 a second.
+fn displayBlankPeriod() u64 {
+    16667
+}
+
+// The rows of the screen one commit changed.
+struct DisplayFrame {
+    // Holds the first changed row.
+    First u32
+    // Holds the last changed row.
+    Last u32
+}
+
+// The Sinty display: planes the guest draws into its own memory, put
+// together on the screen by the host, the same on every architecture.
+//
+// Registers, 32 bits each: 0 version, 4 features (bit 0 planes), 8
+// status (bit 0 a commit was shown, bit 1 the screen size changed, bit 2
+// a vertical blank, 60 a second while its mask bit is set; cleared by
+// reading), 12 interrupt mask, 16 screen width, 20 screen
+// height, 24 planes, 32 and 36 ring address, 40 ring entries (a power
+// of two), 44 head (the guest writes the index after its last command),
+// 48 tail (the index after the last command the host read), 52 the
+// sequence of the last commit shown, 56 and 60 the guest address of the
+// boot framebuffer the planes replace, 64 its size in bytes.
+//
+// A command is 64 bytes: 0 kind (1 set a plane, 2 clear it, 3 commit),
+// 4 plane, 8 DRM format, 12 stride, 16 width, 20 height, 24 x, 28 y (both
+// signed), 32 z, 36 page count, 40 address of the list of the buffer's
+// guest pages (64 bits each), 48 offset of the first pixel in the buffer,
+// 52 commit sequence.
+struct SintyDisplay {
+    ram Ram
+    machine Machine
+    line u32
+    screen Block
+    back Block
+    boot u64
+    width u32
+    height u32
+    order PixelOrder
+    ring u64
+    entries u32
+    tail u32
+    mask u32
+    status u32
+    asserted bool
+    planes Block
+    shown Block
+    sequence u32
+    nextBlank u64
+
+    fn Read(&self, offset u64) u32 {
+        if offset == 0 return 1
+        if offset == 4 return 1
+        if offset == 8 {
+            const value = self.status
+            self.status = 0
+            self.Signal()
+            return value
+        }
+        if offset < 32 return self.screenRegister(offset)
+        self.ringRegister(offset)
+    }
+
+    fn screenRegister(self, offset u64) u32 {
+        if offset == 12 return self.mask
+        if offset == 16 return self.width
+        if offset == 20 return self.height
+        if offset == 24 return narrow32(displayPlanes())
+        0
+    }
+
+    fn ringRegister(self, offset u64) u32 {
+        if offset == 32 return narrow32(self.ring)
+        if offset == 36 return narrow32(self.ring >> 32)
+        if offset == 40 return self.entries
+        if offset == 48 return self.tail
+        if offset == 52 return self.sequence
+        if offset == 56 return narrow32(self.boot)
+        if offset == 60 return narrow32(self.boot >> 32)
+        if offset == 64 return narrow32(self.screen.size)
+        0
+    }
+
+    // Takes a register write; a new head runs the commands up to it and
+    // returns the rows a commit among them changed.
+    fn Write(&self, offset u64, value u32) Option<DisplayFrame> {
+        if offset == 12 {
+            self.mask = value
+            self.Signal()
+            return .None
+        }
+        if offset == 32 {
+            self.ring = withHalf(self.ring, false, value)
+            self.tail = 0
+            return .None
+        }
+        if offset == 36 {
+            self.ring = withHalf(self.ring, true, value)
+            return .None
+        }
+        if offset == 40 {
+            self.entries = value
+            self.tail = 0
+            return .None
+        }
+        if offset == 44 return self.run(value)
+        .None
+    }
+
+    fn run(&self, head u32) Option<DisplayFrame> {
+        if self.ring == 0 || !powerOfTwo(self.entries) return .None
+        var changed = Option<DisplayFrame>.None
+        var guard u32 = 0
+        while self.tail != head % self.entries && guard < self.entries {
+            const at = self.ring + u64.From(self.tail) * displayEntry()
+            match self.ram.Span(at, displayEntry()) {
+                Some(command): {
+                    match self.command(command) {
+                        Some(frame): {
+                            changed = .Some(frame)
+                        }
+                        None: {}
+                    }
+                }
+                None: {}
+            }
+            self.tail = (self.tail + 1) % self.entries
+            guard += 1
+        }
+        changed
+    }
+
+    fn command(&self, command Block) Option<DisplayFrame> {
+        const kind = command.Peek32(0)
+        const plane = u64.From(command.Peek32(4))
+        if kind == 3 {
+            self.sequence = command.Peek32(52)
+            const frame = self.compose()
+            self.status = self.status | 1
+            self.Signal()
+            return .Some(frame)
+        }
+        if plane >= displayPlanes() return .None
+        const slot = plane * displayEntry()
+        if kind == 1 {
+            self.planes.CopyFrom(slot, command, 0, displayEntry())
+            self.planes.Poke32(slot + 56, 1)
+            return .None
+        }
+        if kind == 2 {
+            self.planes.Poke32(slot + 56, 0)
+        }
+        .None
+    }
+
+    // Puts the planes together bottom to top in a buffer of its own, then
+    // copies the finished rows to the screen, so whoever shows the screen
+    // never sees a row half drawn. Returns the rows that may have changed:
+    // those under any plane shown now or before.
+    fn compose(&self) DisplayFrame {
+        var top = self.height
+        var bottom u32 = 0
+        var plane u64 = 0
+        while plane < displayPlanes() {
+            const span = self.rowsOf(self.shown, plane)
+            top = smaller(top, span.First)
+            bottom = larger(bottom, span.Last)
+            const now = self.rowsOf(self.planes, plane)
+            top = smaller(top, now.First)
+            bottom = larger(bottom, now.Last)
+            plane += 1
+        }
+        if top > bottom || self.height == 0 {
+            return DisplayFrame { First = 0 Last = 0 }
+        }
+        self.clearRows(top, bottom)
+        var drawn u64 = 0
+        while drawn < displayPlanes() {
+            match self.lowest() {
+                Some(next): {
+                    self.draw(next)
+                    self.planes.Poke32(next * displayEntry() + 60, 1)
+                }
+                None: {
+                    drawn = displayPlanes()
+                }
+            }
+            drawn += 1
+        }
+        self.unmark()
+        self.shown.CopyFrom(0, self.planes, 0, self.planes.size)
+        const stride = u64.From(self.width) * 4
+        const start = u64.From(top) * stride
+        const length = (u64.From(bottom) - u64.From(top) + 1) * stride
+        self.screen.CopyFrom(start, self.back, start, length)
+        DisplayFrame { First = top Last = bottom }
+    }
+
+    // Finds the active plane not drawn yet with the lowest z, ties going
+    // to the lower plane number.
+    fn lowest(self) Option<u64> {
+        var found = Option<u64>.None
+        var best u32 = 4294967295
+        var plane u64 = 0
+        while plane < displayPlanes() {
+            const slot = plane * displayEntry()
+            const active = self.planes.Peek32(slot + 56) == 1
+            const done = self.planes.Peek32(slot + 60) == 1
+            const z = self.planes.Peek32(slot + 32)
+            if active && !done && z < best {
+                best = z
+                found = .Some(plane)
+            }
+            plane += 1
+        }
+        found
+    }
+
+    fn unmark(&self) void {
+        var plane u64 = 0
+        while plane < displayPlanes() {
+            self.planes.Poke32(plane * displayEntry() + 60, 0)
+            plane += 1
+        }
+    }
+
+    fn rowsOf(self, table Block, plane u64) DisplayFrame {
+        const slot = plane * displayEntry()
+        const none = DisplayFrame { First = self.height Last = 0 }
+        if table.Peek32(slot + 56) != 1 return none
+        const y = signed32(table.Peek32(slot + 28))
+        const high = i64.From(table.Peek32(slot + 20))
+        const first = clampRow(y, self.height)
+        const last = clampRow(y + high - 1, self.height)
+        if y + high <= 0 || y >= i64.From(self.height) return none
+        DisplayFrame { First = first Last = last }
+    }
+
+    fn clearRows(self, first u32, last u32) void {
+        const stride = u64.From(self.width) * 4
+        const start = u64.From(first) * stride
+        const length = (u64.From(last) - u64.From(first) + 1) * stride
+        if start + length > self.back.size return
+        clearBlock(Block { base = self.back.At(start, length) size = length })
+    }
+
+    // Copies one plane onto the screen, clipped to it, blending planes
+    // with alpha over what is below.
+    fn draw(self, plane u64) void {
+        const slot = plane * displayEntry()
+        const format = self.planes.Peek32(slot + 8)
+        const stride = u64.From(self.planes.Peek32(slot + 12))
+        const wide = i64.From(self.planes.Peek32(slot + 16))
+        const high = i64.From(self.planes.Peek32(slot + 20))
+        const x = signed32(self.planes.Peek32(slot + 24))
+        const y = signed32(self.planes.Peek32(slot + 28))
+        const pages = u64.From(self.planes.Peek32(slot + 36))
+        const list = self.planes.Peek64(slot + 40)
+        const offset = u64.From(self.planes.Peek32(slot + 48))
+        const kind = pixelKind(format, self.order)
+        if self.back.size == 0 return
+        if kind == 0 || stride < unsigned(wide) * 4 return
+        const left = larger64(x, 0)
+        const right = smaller64(x + wide, i64.From(self.width))
+        if left >= right return
+        var row = larger64(y, 0)
+        const end = smaller64(y + high, i64.From(self.height))
+        while row < end {
+            const source = offset + unsigned(row - y) * stride + unsigned(left - x) * 4
+            const target = unsigned(row) * u64.From(self.width) * 4 + unsigned(left) * 4
+            self.copyRow(list, pages, source, target, unsigned(right - left) * 4, kind)
+            row += 1
+        }
+    }
+
+    // Copies `length` bytes of a buffer spread over guest pages to the
+    // screen a page at a time.
+    fn copyRow(self, list u64, pages u64, source u64, target u64, length u64, kind u32) void {
+        var done u64 = 0
+        while done < length {
+            const at = source + done
+            const page = at / 4096
+            if page >= pages return
+            const inside = at % 4096
+            const piece = smaller64u(length - done, 4096 - inside)
+            const address = self.ram.Read64(list + page * 8)
+            match self.ram.Span(address + inside, piece) {
+                Some(span): {
+                    putPixels(self.back, target + done, span, piece, kind)
+                }
+                None: {
+                    return
+                }
+            }
+            done += piece
+        }
+    }
+
+    // Sets how big the screen is, telling the guest when it changed.
+    fn Resize(&self, screen Block, width u32, height u32) void {
+        self.screen = screen
+        if self.back.size != screen.size {
+            if self.back.size > 0 {
+                FreeBlock(self.back)
+            }
+            self.back = NewBlock(screen.size)
+        }
+        if width == self.width && height == self.height return
+        self.width = width
+        self.height = height
+        self.status = self.status | 2
+        self.Signal()
+    }
+
+    // Raises the vertical blank when one is due by `now`, in
+    // microseconds, skipping the ones missed.
+    fn Tick(&self, now u64) void {
+        if (self.mask & 4) == 0 {
+            self.nextBlank = 0
+            return
+        }
+        if now < self.nextBlank return
+        const period = displayBlankPeriod()
+        self.nextBlank = self.nextBlank + period
+        if self.nextBlank <= now {
+            self.nextBlank = now + period
+        }
+        self.status = self.status | 4
+        self.Signal()
+    }
+
+    fn Signal(&self) void {
+        const level = (self.status & self.mask) != 0
+        if level == self.asserted return
+        self.asserted = level
+        self.machine.Line(self.line, level)
+    }
+}
+
+// How a plane's pixels go on the screen: 0 not shown, 1 copied as they
+// are, 2 with red and blue swapped, 3 blended as they are, 4 blended with
+// red and blue swapped.
+fn pixelKind(format u32, order PixelOrder) u32 {
+    const same u32 = 875713112
+    const sameAlpha u32 = 875713089
+    const swapped u32 = 875709016
+    const swappedAlpha u32 = 875708993
+    var plain = same
+    var alpha = sameAlpha
+    var otherPlain = swapped
+    var otherAlpha = swappedAlpha
+    match order {
+        Xrgb: {}
+        Xbgr: {
+            plain = swapped
+            alpha = swappedAlpha
+            otherPlain = same
+            otherAlpha = sameAlpha
+        }
+    }
+    if format == plain return 1
+    if format == otherPlain return 2
+    if format == alpha return 3
+    if format == otherAlpha return 4
+    0
+}
+
+fn putPixels(screen Block, target u64, source Block, length u64, kind u32) void {
+    if kind == 1 {
+        screen.CopyFrom(target, source, 0, length)
+        return
+    }
+    var at u64 = 0
+    while at + 4 <= length {
+        var pixel = source.Peek32(at)
+        if kind == 2 || kind == 4 {
+            pixel = swapRedBlue(pixel)
+        }
+        if kind == 3 || kind == 4 {
+            pixel = blend(pixel, screen.Peek32(target + at))
+        }
+        screen.Poke32(target + at, pixel)
+        at += 4
+    }
+}
+
+fn swapRedBlue(pixel u32) u32 {
+    (pixel & 4278255360) | ((pixel & 255) << 16) | ((pixel >> 16) & 255)
+}
+
+// Puts a premultiplied pixel over another, as DRM planes expect.
+fn blend(over u32, under u32) u32 {
+    const alpha = over >> 24
+    if alpha == 255 return over | 4278190080
+    if alpha == 0 return under
+    const keep u32 = 255 - alpha
+    var result u32 = 4278190080
+    var shift u32 = 0
+    while shift < 24 {
+        const top = (over >> shift) & 255
+        const low = (under >> shift) & 255
+        const mixed = smaller(top + (low * keep + 127) / 255, 255)
+        result = result | (mixed << shift)
+        shift += 8
+    }
+    result
+}
+
+fn powerOfTwo(value u32) bool {
+    value != 0 && (value & (value - 1)) == 0
+}
+
+fn signed32(value u32) i64 {
+    if value < 2147483648 return i64.From(value)
+    i64.From(value) - 4294967296
+}
+
+fn clampRow(row i64, height u32) u32 {
+    if row < 0 return 0
+    if row >= i64.From(height) return height - 1
+    narrow32(unsigned(row))
+}
+
+fn smaller(first u32, second u32) u32 {
+    if first < second return first
+    second
+}
+
+fn larger(first u32, second u32) u32 {
+    if first > second return first
+    second
+}
+
+fn smaller64(first i64, second i64) i64 {
+    if first < second return first
+    second
+}
+
+fn larger64(first i64, second i64) i64 {
+    if first > second return first
+    second
+}
+
+fn unsigned(value i64) u64 {
+    match u64.From(value) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+fn smaller64u(first u64, second u64) u64 {
+    if first < second return first
+    second
+}
+
+fn NewSintyDisplay(machine Machine, ram Ram, line u32, order PixelOrder) SintyDisplay {
+    const table = u64.From(displayPlanes()) * displayEntry()
+    SintyDisplay {
+        ram = ram
+        machine = machine
+        line = line
+        screen = emptyBlock()
+        back = emptyBlock()
+        boot = archFramebufferAddress()
+        width = 0
+        height = 0
+        order = order
+        ring = 0
+        entries = 0
+        tail = 0
+        mask = 0
+        status = 0
+        asserted = false
+        planes = NewBlock(table)
+        shown = NewBlock(table)
+        sequence = 0
+        nextBlank = 0
+    }
+}

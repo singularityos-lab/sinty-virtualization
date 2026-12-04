@@ -344,7 +344,7 @@ fn x86ProcessorTable(ram Ram, processors u32) void {
         line += 1
     }
     var slot u8 = 1
-    while slot <= 3 {
+    while slot <= 4 {
         ram.Write8(entry, 3)
         ram.Write8(entry + 1, 0)
         ram.Write16(entry + 2, 13)
