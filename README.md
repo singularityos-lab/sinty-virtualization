@@ -141,11 +141,20 @@ guest/lineage/run.sh build/sinty-virtualization IMAGES DATA
 ### App windows
 
 `sinty-windows SOCKET` connects to a monitor started with `--heads SOCKET` and
-opens a Singularity window for every app. For each head the monitor sends the
-size and a memory file with the head's two frames, the app id and title, and
-which frame to show with the rows it changed; the window sends back pointer,
-wheel and key input, and asks to close the app when it is closed. Every
-record is eight little-endian 32-bit words, the kind and the head first.
+opens a Singularity window for every app. Every record is eight little-endian
+32-bit words, the kind and the head first.
+
+When the host has `/dev/udmabuf`, the window shows the app's own buffers:
+the monitor turns each guest buffer into a dma-buf, sends it once with an id,
+and for every commit sends the planes of the head, bottom first, by id and
+position. The window answers when it shows a commit and no longer reads the
+buffers of the one before; only then does the guest's commit complete, so the
+guest never draws into a buffer the window still shows. Without
+`/dev/udmabuf` the monitor draws each head into a memory file with two
+frames and says which frame to show.
+
+The window sends back pointer, wheel and key input, and asks to close the app
+when it is closed.
 
 ## Build
 

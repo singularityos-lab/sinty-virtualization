@@ -133,6 +133,13 @@ fn NewRam(size u64, holeStart u64) Result<Ram, String> {
     const descriptor = linux.MemoryFile("sinty-virtualization-ram", size) else error {
         return .Err("guest memory: " + linux.Describe(error))
     }
+    match sealGuestMemory(descriptor) {
+        Ok: {}
+        Err(reason): {
+            linux.CloseDescriptor(descriptor)
+            return .Err(reason)
+        }
+    }
     const low = MapGuestMemory(descriptor, lowSize, 0) else code {
         linux.CloseDescriptor(descriptor)
         return .Err("mmap guest memory: " + linux.ErrorText(code))

@@ -39,7 +39,7 @@ fn testLinkRead(client i32, &passed u64) Block {
 }
 
 test "a program that connects is told about every open head" {
-    const made = OpenLink(testLinkPath()) else reason {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
         expect(false)
         return
     }
@@ -80,7 +80,7 @@ test "a program that connects is told about every open head" {
 }
 
 test "frames name their buffer and rows within the head" {
-    const made = OpenLink(testLinkPath()) else reason {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
         expect(false)
         return
     }
@@ -149,4 +149,77 @@ test "guest addresses map to their place in the memory file" {
     }
     expect(again.Peek8(4096 + 16) == 7)
     Unmap(again)
+}
+
+fn testNoRam() Ram {
+    Ram { low = emptyBlock() high = emptyBlock() highStart = 0 descriptor = 0 - 1 }
+}
+
+test "a layered head waits for the program to finish with a scene" {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    const stand = linux.OpenToRead("/dev/null") else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.maker = stand
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    var size u64 = 1
+    match link.OpenHead(4, "Clock", "app.clock", 8, 8) {
+        Some(memory): {
+            size = memory.size
+        }
+        None: {}
+    }
+    expect(size == 0)
+    var passed u64 = 0
+    const opened = testLinkRead(client, &passed)
+    expect(passed == 0)
+    expect(opened.Peek32(0) == linkOpen())
+    expect(opened.Peek32(20) == 0)
+    FreeBlock(opened)
+    var frame = drawnFrame(4, 0, 0, 0)
+    frame.Layered = true
+    frame.Sequence = 77
+    link.ShowLayers(frame)
+    expect(link.heads[4].waiting)
+    var devices = NewDevices(false)
+    testDone(link.partial, 4, 76)
+    link.run(0, &devices)
+    expect(link.heads[4].waiting)
+    testDone(link.partial, 4, 77)
+    link.run(0, &devices)
+    expect(!link.heads[4].waiting)
+    match link.TakeCompletion() {
+        Some(request): {
+            expect(request.Done)
+            expect(request.Head == 4)
+            expect(request.Sequence == 77)
+        }
+        None: expect(false)
+    }
+    frame.Sequence = 78
+    link.ShowLayers(frame)
+    linux.CloseDescriptor(client)
+    link.hangUp()
+    match link.TakeCompletion() {
+        Some(request): expect(request.Sequence == 78)
+        None: expect(false)
+    }
+    link.Close()
+}
+
+fn testDone(partial Block, head u32, sequence u32) void {
+    partial.Poke32(0, linkDone())
+    partial.Poke32(4, head)
+    partial.Poke32(8, sequence)
 }

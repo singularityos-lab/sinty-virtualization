@@ -28,13 +28,38 @@ fn taskCloseHead() u32 {
     5
 }
 
-// Asks the display to plug a head in, or to unplug it when Width is 0.
+// Asks the display to plug a head in, drawn into the Size bytes at
+// Pixels or layered when Size is 0, or to unplug it when Width is 0; or,
+// when Done is set, to complete the head's commits up to Sequence.
 struct HeadRequest {
     Head u32
     Width u32
     Height u32
     Pixels u64
     Size u64
+    Done bool
+    Sequence u32
+}
+
+fn headRequest(head u32, width u32, height u32, pixels u64, size u64) HeadRequest {
+    HeadRequest {
+        Head = head
+        Width = width
+        Height = height
+        Pixels = pixels
+        Size = size
+        Done = false
+        Sequence = 0
+    }
+}
+
+// Asks the display to complete the commits of head `head` up to
+// `sequence`.
+fn headDone(head u32, sequence u32) HeadRequest {
+    var request = headRequest(head, 0, 0, 0, 0)
+    request.Done = true
+    request.Sequence = sequence
+    request
 }
 
 // One message of the task channel of the Sinty display, between the
@@ -158,4 +183,18 @@ fn WriteTaskMessage(entry Block, message TaskMessage) void {
         at += 1
     }
     entry.Poke32(28, narrow32(length))
+}
+
+// A message that says nothing.
+fn noTaskMessage() TaskMessage {
+    TaskMessage {
+        Kind = 0
+        Task = 0
+        X = 0
+        Y = 0
+        Width = 0
+        Height = 0
+        Flags = 0
+        Text = ""
+    }
 }

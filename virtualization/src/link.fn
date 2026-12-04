@@ -3,6 +3,7 @@ package virtualization
 import linux
 import std.bytes
 import std.collections
+import std.format
 import std.io
 import std.text
 
@@ -23,6 +24,18 @@ fn linkTitle() u32 {
     4
 }
 
+fn linkBuffer() u32 {
+    5
+}
+
+fn linkForget() u32 {
+    6
+}
+
+fn linkScene() u32 {
+    7
+}
+
 // The kinds of record the program sends back.
 fn linkPointer() u32 {
     16
@@ -40,6 +53,15 @@ fn linkCloseRequest() u32 {
     19
 }
 
+fn linkDone() u32 {
+    20
+}
+
+// The guest buffers the link keeps as dma-bufs for the program.
+fn linkBuffers() usize {
+    32
+}
+
 // The size of a record: eight little-endian words, the kind, the head
 // and six that depend on the kind.
 fn linkRecord() u64 {
@@ -51,10 +73,15 @@ fn linkReadSize() u64 {
     4096
 }
 
-// A head shown through the link: its two frames live one after the other
+// A head shown through the link: either layered, its planes passed as
+// the guest's own buffers, or drawn, its two frames one after the other
 // in a memory file the program maps.
 struct LinkHead {
     used bool
+    layered bool
+    waiting bool
+    sequence u32
+    failed bool
     descriptor i32
     memory Block
     width u32
@@ -69,6 +96,10 @@ struct LinkHead {
 fn noLinkHead() LinkHead {
     LinkHead {
         used = false
+        layered = false
+        waiting = false
+        sequence = 0
+        failed = false
         descriptor = 0 - 1
         memory = emptyBlock()
         width = 0
@@ -81,28 +112,68 @@ fn noLinkHead() LinkHead {
     }
 }
 
+// A guest buffer passed to the program as a dma-buf: where its pages lie
+// in the guest memory file, and the last commit that showed it.
+struct LinkBuffer {
+    used bool
+    head u32
+    id u32
+    descriptor i32
+    pages Block
+    count u32
+    last u32
+}
+
+fn noLinkBuffer() LinkBuffer {
+    LinkBuffer {
+        used = false
+        head = 0
+        id = 0
+        descriptor = 0 - 1
+        pages = emptyBlock()
+        count = 0
+        last = 0
+    }
+}
+
 // A Unix socket through which one program of the host's session shows the
 // heads of the display in windows of its own and sends back their input.
 //
-// For every head the machine sends OPEN with the width, height and stride
-// and, as the record's descriptor, the memory file of its two frames;
-// TITLE with the length of the text that follows, padded to whole words,
-// the app id and the title split by a line feed; FRAME with the frame now
-// shown and its first and last changed rows; CLOSE when the head goes.
+// For every head the machine sends OPEN with the width, height, stride
+// and flags, bit 0 set when the record's descriptor is the memory file of
+// the head's two frames; TITLE with the length of the text that follows,
+// padded to whole words, the app id and the title split by a line feed;
+// FRAME with the frame now shown and its first and last changed rows;
+// CLOSE when the head goes.
+//
+// A layered head, whose OPEN carries no descriptor, shows the guest's
+// buffers themselves. BUFFER passes one as a dma-buf with an id and its
+// size in two words, low first; FORGET says an id is no longer used.
+// SCENE holds the commit's sequence and a count, then a record per plane,
+// bottom first: buffer id, DRM format, x, y, width, height, stride and
+// offset of the first pixel. The program answers DONE with the sequence
+// once it shows the scene and reads no buffer of an earlier one; until
+// then the guest keeps every buffer of the earlier scene.
+//
 // The program sends POINTER with a position in the head's pixels and the
 // buttons held, SCROLL with wheel steps, positive downwards, KEY with a
-// Linux key code and 1 for pressed, and CLOSE_REQUEST when its window is
-// closed. A program that connects is told about every open head; a new
-// one replaces it.
+// Linux key code and 1 for pressed, CLOSE_REQUEST when its window is
+// closed, and DONE. A program that connects is told about every open
+// head; a new one replaces it.
 struct Link {
     path String
     listening i32
     client i32
     heads [8]LinkHead
+    buffers [32]LinkBuffer
+    nextId u32
+    maker i32
+    ram Ram
     partial Block
     held u64
     sent u64
     commands own collections.Queue<TaskMessage>
+    completions own collections.Queue<HeadRequest>
 
     fn Active(self) bool {
         self.listening >= 0
@@ -113,11 +184,25 @@ struct Link {
         self.heads[usize.From(head)].used
     }
 
-    // Makes the two frames of head `head` and tells the program to open
-    // a window for them; returns the memory the guest draws in.
+    // Tells the program to open a window for head `head`; returns the
+    // memory the guest's frames are drawn in, which is empty when the head
+    // is layered.
     fn OpenHead(&self, head u32, title String, appId String, width u32, height u32) Option<Block> {
         if !self.Active() || head == 0 || head >= displayHeads() return .None
         if width == 0 || height == 0 return .None
+        if self.maker >= 0 {
+            self.CloseHead(head)
+            var opened = noLinkHead()
+            opened.used = true
+            opened.layered = true
+            opened.width = width
+            opened.height = height
+            opened.title = text.Copy(title)
+            opened.appId = text.Copy(appId)
+            self.heads[usize.From(head)] = opened
+            self.announce(head)
+            return .Some(emptyBlock())
+        }
         const frameSize = u64.From(width) * u64.From(height) * 4
         const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
             complain("memfd: " + linux.Describe(error))
@@ -132,6 +217,10 @@ struct Link {
         self.CloseHead(head)
         self.heads[index] = LinkHead {
             used = true
+            layered = false
+            waiting = false
+            sequence = 0
+            failed = false
             descriptor = descriptor
             memory = mapped
             width = width
@@ -157,6 +246,51 @@ struct Link {
         self.sent += 1
     }
 
+    // Passes the planes of a layered head's commit to the program; the
+    // commit is complete at once when no program shows it.
+    fn ShowLayers(&self, frame DisplayFrame) void {
+        const head = frame.Head
+        const index = usize.From(head) % usize.From(displayHeads())
+        if !self.HasHead(head) || self.client < 0 || !self.heads[index].layered {
+            self.completions.Enqueue(headDone(head, frame.Sequence))
+            return
+        }
+        const scene = NewBlock(linkRecord() * (headLayers() + 1))
+        var count u64 = 0
+        var layer usize = 0
+        while u64.From(layer) < headLayers() {
+            if frame.Layers[layer].Used {
+                match self.bufferFor(head, frame.Layers[layer], frame.Sequence) {
+                    Some(id): {
+                        count += 1
+                        writeLayer(scene, count, id, frame.Layers[layer])
+                    }
+                    None: {}
+                }
+            }
+            layer += 1
+        }
+        scene.Poke32(0, linkScene())
+        scene.Poke32(4, head)
+        scene.Poke32(8, frame.Sequence)
+        scene.Poke32(12, narrow32(count))
+        const length = linkRecord() * (count + 1)
+        self.write(Block { base = scene.At(0, length) size = length }, 0 - 1)
+        FreeBlock(scene)
+        if self.client < 0 {
+            self.completions.Enqueue(headDone(head, frame.Sequence))
+            return
+        }
+        self.heads[index].waiting = true
+        self.heads[index].sequence = frame.Sequence
+        self.sent += 1
+    }
+
+    // Hands out the next commit the program completed.
+    fn TakeCompletion(&self) Option<HeadRequest> {
+        self.completions.Dequeue()
+    }
+
     // Returns how many frames were passed to the program and whether one
     // is connected.
     fn Sent(self) u64 {
@@ -173,8 +307,12 @@ struct Link {
         if !self.HasHead(head) return
         const index = usize.From(head)
         self.send([linkClose(), head, 0, 0, 0, 0, 0, 0], 0 - 1)
-        Unmap(self.heads[index].memory)
-        linux.CloseDescriptor(self.heads[index].descriptor)
+        self.release(head)
+        self.forgetBuffers(head, false)
+        if !self.heads[index].layered {
+            Unmap(self.heads[index].memory)
+            linux.CloseDescriptor(self.heads[index].descriptor)
+        }
         self.heads[index] = noLinkHead()
     }
 
@@ -230,6 +368,10 @@ struct Link {
         self.hangUp()
         linux.CloseDescriptor(self.listening)
         self.listening = 0 - 1
+        if self.maker >= 0 {
+            linux.CloseDescriptor(self.maker)
+            self.maker = 0 - 1
+        }
         discard linux.RemovePath(self.path)
         FreeBlock(self.partial)
         self.partial = emptyBlock()
@@ -257,20 +399,135 @@ struct Link {
         }
     }
 
+    // Drops the program, completing the commits it was showing and
+    // forgetting the buffers it was given.
     fn hangUp(&self) void {
         if self.client < 0 return
         linux.CloseDescriptor(self.client)
         self.client = 0 - 1
         self.held = 0
+        var head u32 = 1
+        while head < displayHeads() {
+            self.release(head)
+            self.forgetBuffers(head, true)
+            head += 1
+        }
     }
 
-    // Sends OPEN with the frames of head `head`, then its TITLE.
+    // Completes the commit head `head` waits on, if any.
+    fn release(&self, head u32) void {
+        const index = usize.From(head)
+        if !self.heads[index].waiting return
+        self.heads[index].waiting = false
+        self.completions.Enqueue(headDone(head, self.heads[index].sequence))
+    }
+
+    // Closes every buffer of head `head`, telling the program unless it
+    // is gone.
+    fn forgetBuffers(&self, head u32, gone bool) void {
+        var slot usize = 0
+        while slot < linkBuffers() {
+            if self.buffers[slot].used && self.buffers[slot].head == head {
+                self.forget(slot, gone)
+            }
+            slot += 1
+        }
+    }
+
+    fn forget(&self, slot usize, gone bool) void {
+        if !gone {
+            const head = self.buffers[slot].head
+            self.send([linkForget(), head, self.buffers[slot].id, 0, 0, 0, 0, 0], 0 - 1)
+        }
+        linux.CloseDescriptor(self.buffers[slot].descriptor)
+        FreeBlock(self.buffers[slot].pages)
+        self.buffers[slot] = noLinkBuffer()
+    }
+
+    // Returns the id of the buffer the program knows for `layer`,
+    // passing it as a dma-buf first if it is new.
+    fn bufferFor(&self, head u32, layer Layer, sequence u32) Option<u32> {
+        const offsets = GuestPages(self.ram, layer.List, layer.Pages) else reason {
+            self.failOnce(head, reason)
+            return .None
+        }
+        const size = u64.From(layer.Pages) * 8
+        var slot usize = 0
+        while slot < linkBuffers() {
+            if self.knows(slot, head, layer.Pages, offsets, size) {
+                FreeBlock(offsets)
+                self.buffers[slot].last = sequence
+                return .Some(self.buffers[slot].id)
+            }
+            slot += 1
+        }
+        const file = self.ram.descriptor
+        const descriptor = PagesDmabuf(self.maker, file, offsets, layer.Pages) else reason {
+            FreeBlock(offsets)
+            self.failOnce(head, reason)
+            return .None
+        }
+        const free = self.freeSlot(sequence)
+        self.nextId += 1
+        self.buffers[free] = LinkBuffer {
+            used = true
+            head = head
+            id = self.nextId
+            descriptor = descriptor
+            pages = offsets
+            count = layer.Pages
+            last = sequence
+        }
+        const length = u64.From(layer.Pages) * guestPage()
+        const low = narrow32(length)
+        const high = narrow32(length >> 32)
+        self.send([linkBuffer(), head, self.nextId, low, high, 0, 0, 0], descriptor)
+        .Some(self.nextId)
+    }
+
+    fn knows(self, slot usize, head u32, count u32, offsets Block, size u64) bool {
+        if !self.buffers[slot].used || self.buffers[slot].head != head return false
+        if self.buffers[slot].count != count return false
+        sameBlock(self.buffers[slot].pages, offsets, size)
+    }
+
+    // Returns a free slot, forgetting the buffer shown longest ago when
+    // none is.
+    fn freeSlot(&self, sequence u32) usize {
+        var oldest usize = 0
+        var slot usize = 0
+        while slot < linkBuffers() {
+            if !self.buffers[slot].used return slot
+            const last = self.buffers[slot].last
+            if last != sequence && last < self.buffers[oldest].last {
+                oldest = slot
+            }
+            slot += 1
+        }
+        self.forget(oldest, false)
+        oldest
+    }
+
+    fn failOnce(&self, head u32, reason String) void {
+        const index = usize.From(head)
+        if self.heads[index].failed return
+        self.heads[index].failed = true
+        complain("head " + format.U32(head) + " shows nothing: " + reason)
+    }
+
+    // Sends OPEN with the frames of head `head`, if it is drawn, then its
+    // TITLE.
     fn announce(&self, head u32) void {
         const index = usize.From(head)
         const width = self.heads[index].width
         const height = self.heads[index].height
-        const descriptor = self.heads[index].descriptor
-        self.send([linkOpen(), head, width, height, width * 4, 0, 0, 0], descriptor)
+        if self.heads[index].layered {
+            self.send([linkOpen(), head, width, height, width * 4, 0, 0, 0], 0 - 1)
+        }
+        if !self.heads[index].layered {
+            const frames = self.heads[index].descriptor
+            self.send([linkOpen(), head, width, height, width * 4, 1, 0, 0], frames)
+        }
         const named = self.heads[index].appId + "\n" + self.heads[index].title
         const length = u64.From(len(named))
         const padded = (length + 3) / 4 * 4
@@ -376,6 +633,10 @@ struct Link {
         }
         if kind == linkCloseRequest() {
             self.AskCloseHead(head)
+            return
+        }
+        if kind == linkDone() && self.heads[index].sequence == self.partial.Peek32(at + 8) {
+            self.release(head)
         }
     }
 }
@@ -396,16 +657,31 @@ fn NoLink() own Link {
             noLinkHead(),
             noLinkHead()
         ]
+        buffers = [
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer(),
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer(),
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer(),
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer(),
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer(),
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer(),
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer(),
+            noLinkBuffer(), noLinkBuffer(), noLinkBuffer(), noLinkBuffer()
+        ]
+        nextId = 0
+        maker = 0 - 1
+        ram = Ram { low = emptyBlock() high = emptyBlock() highStart = 0 descriptor = 0 - 1 }
         partial = emptyBlock()
         held = 0
         sent = 0
         commands = collections.NewQueue<TaskMessage>()
+        completions = collections.NewQueue<HeadRequest>()
     }
 }
 
 // Listens at `path` for the program that shows the heads, replacing a
-// socket left there by a machine that ended.
-fn OpenLink(path String) Result<own Link, String> {
+// socket left there by a machine that ended. Heads are layered when the
+// host makes dma-bufs of `ram`, and drawn by the host when it does not.
+fn OpenLink(path String, ram Ram) Result<own Link, String> {
     discard linux.IgnoreBrokenPipes()
     discard linux.RemovePath(path)
     const listening = linux.ListenLocal(path) else error {
@@ -414,8 +690,43 @@ fn OpenLink(path String) Result<own Link, String> {
     var opened = NoLink()
     opened.path = text.Copy(path)
     opened.listening = listening
+    opened.ram = ram
     opened.partial = NewBlock(linkReadSize() + linkRecord())
+    match OpenDmabufMaker() {
+        Ok(maker): {
+            opened.maker = maker
+        }
+        Err(reason): complain("heads are drawn by the host: " + reason)
+    }
     .Ok(opened)
+}
+
+// Puts the record of plane `layer` at position `at` of a scene.
+fn writeLayer(scene Block, at u64, id u32, layer Layer) void {
+    const base = at * linkRecord()
+    scene.Poke32(base, id)
+    scene.Poke32(base + 4, layer.Format)
+    scene.Poke32(base + 8, wordOf32(layer.X))
+    scene.Poke32(base + 12, wordOf32(layer.Y))
+    scene.Poke32(base + 16, layer.Width)
+    scene.Poke32(base + 20, layer.Height)
+    scene.Poke32(base + 24, layer.Stride)
+    scene.Poke32(base + 28, layer.Offset)
+}
+
+fn wordOf32(value i32) u32 {
+    narrow32(unsigned(i64.From(value) + 4294967296))
+}
+
+// Tells whether the first `size` bytes of `a` and `b` are the same.
+fn sameBlock(a Block, b Block, size u64) bool {
+    if a.size < size || b.size < size return false
+    var at u64 = 0
+    while at + 8 <= size {
+        if a.Peek64(at) != b.Peek64(at) return false
+        at += 8
+    }
+    true
 }
 
 fn complain(message String) void {

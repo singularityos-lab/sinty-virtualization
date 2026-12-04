@@ -1,0 +1,129 @@
+package virtualization
+
+import linux
+
+// The size of a guest page.
+fn guestPage() u64 {
+    4096
+}
+
+// The most pieces udmabuf joins into one dma-buf; the host raises its
+// limit of 1024 with udmabuf.list_limit.
+fn dmabufPieces() u64 {
+    16384
+}
+
+// UDMABUF_CREATE_LIST: a list of pieces of a memory file to join into one
+// dma-buf, each its file, offset and size.
+fn dmabufCreateList() u64 {
+    1074296131
+}
+
+// Opens the device that makes dma-bufs of memory files.
+fn OpenDmabufMaker() Result<i32, String> {
+    const descriptor = linux.OpenToUpdate("/dev/udmabuf") else error {
+        return .Err("/dev/udmabuf: " + linux.Describe(error))
+    }
+    .Ok(descriptor)
+}
+
+// Reads the list of `count` guest pages, one guest address of 64 bits
+// each, at guest address `list`, and returns where each page lies in the
+// guest memory file.
+fn GuestPages(ram Ram, list u64, count u32) Result<Block, String> {
+    if count == 0 return .Err("the buffer has no pages")
+    var pages = emptyBlock()
+    match ram.Span(list, u64.From(count) * 8) {
+        Some(found): {
+            pages = found
+        }
+        None: {
+            return .Err("the page list lies outside guest memory")
+        }
+    }
+    const offsets = NewBlock(u64.From(count) * 8)
+    var at u64 = 0
+    while at < u64.From(count) {
+        match ram.FileOffset(pages.Peek64(at * 8), guestPage()) {
+            Some(offset): offsets.Poke64(at * 8, offset)
+            None: {
+                FreeBlock(offsets)
+                return .Err("a page lies outside guest memory")
+            }
+        }
+        at += 1
+    }
+    .Ok(offsets)
+}
+
+// Makes a dma-buf of the `count` pages of memory file `file` at the
+// offsets in `offsets`, joining pages that follow each other in the
+// file. The dma-buf shares the pages: nothing is copied.
+fn PagesDmabuf(maker i32, file i32, offsets Block, count u32) Result<i32, String> {
+    if count == 0 return .Err("the buffer has no pages")
+    const descriptor = u32.From(file) else error {
+        return .Err("guest memory is no file")
+    }
+    const request = NewBlock(u64.From(count) * 24 + 8)
+    var pieces u64 = 0
+    var at u64 = 0
+    while at < u64.From(count) {
+        const offset = offsets.Peek64(at * 8)
+        if !extendsPiece(request, pieces, offset) {
+            if pieces == dmabufPieces() {
+                FreeBlock(request)
+                return .Err("the buffer is split into too many pieces")
+            }
+            const entry = pieces * 24 + 8
+            request.Poke32(entry, descriptor)
+            request.Poke32(entry + 4, 0)
+            request.Poke64(entry + 8, offset)
+            request.Poke64(entry + 16, guestPage())
+            pieces += 1
+        }
+        at += 1
+    }
+    request.Poke32(0, 1)
+    request.Poke32(4, narrow32(pieces))
+    const result = kvmCall(maker, dmabufCreateList(), pointerAddress(request.base))
+    FreeBlock(request)
+    if result < 0 return .Err("udmabuf: " + linux.ErrorText(errnoOf(result)))
+    const made = i32.From(result) else error {
+        return .Err("udmabuf returned no descriptor")
+    }
+    .Ok(made)
+}
+
+// Makes a dma-buf of the guest buffer whose `count` pages are listed at
+// guest address `list`.
+fn GuestDmabuf(maker i32, ram Ram, list u64, count u32) Result<i32, String> {
+    const offsets = GuestPages(ram, list, count) else reason {
+        return .Err(reason)
+    }
+    const made = PagesDmabuf(maker, ram.descriptor, offsets, count)
+    FreeBlock(offsets)
+    made
+}
+
+// Grows the last piece of a request by a page when the page at `offset`
+// follows it in the file.
+fn extendsPiece(request Block, pieces u64, offset u64) bool {
+    if pieces == 0 return false
+    const entry = (pieces - 1) * 24 + 8
+    const size = request.Peek64(entry + 16)
+    if request.Peek64(entry + 8) + size != offset return false
+    request.Poke64(entry + 16, size + guestPage())
+    true
+}
+
+// Seals a guest memory file against shrinking, as udmabuf asks of the
+// files it shares.
+fn sealGuestMemory(descriptor i32) Result<void, String> {
+    var result isize = 0
+    // SAFETY: fcntl with F_ADD_SEALS takes only integers.
+    unsafe {
+        result = syscall("fcntl", descriptor, 1033, 2)
+    }
+    if result < 0 return .Err("seal guest memory: " + linux.ErrorText(errnoOf(result)))
+    .Ok
+}

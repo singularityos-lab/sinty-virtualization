@@ -91,7 +91,7 @@ fn Run($config own Config) i32 {
         window = made
     }
     if parsed.Heads != "" {
-        match window.ServeHeads(parsed.Heads) {
+        match window.ServeHeads(parsed.Heads, ram) {
             Ok: {}
             Err(reason): {
                 return fail(reason)
@@ -505,17 +505,13 @@ task drive(
         driver.Poll(now, framebuffer, &devices)
         var commanding = true
         while commanding {
-            match nextCommand(&driver, &shown) {
-                Some(asked): {
-                    var command = asked
-                    const request = headFor(&shown, &command)
-                    if request.Head != 0 {
-                        const plugging = heads.send(request)
-                        discard plugging
-                        if request.Width != 0 {
-                            const sent = hostTasks.send(command)
-                            discard sent
-                        }
+            match nextPlug(&driver, &shown) {
+                Some(plug): {
+                    const plugging = heads.send(plug.Request)
+                    discard plugging
+                    if plug.Tell {
+                        const sent = hostTasks.send(copyTaskMessage(plug.Command))
+                        discard sent
                     }
                 }
                 None: {
@@ -561,6 +557,10 @@ fn headLeft(&shown Window, message TaskMessage) void {
 // Shows a frame of a head in its window, or adds the rows a frame of the
 // screen changed to those still to show.
 fn takeFrame(&shown Window, composed frameDamage, frame DisplayFrame) frameDamage {
+    if frame.Layered {
+        shown.ShowLayers(frame)
+        return composed
+    }
     if frame.Head == 0 return withRows(composed, frame.First, frame.Last)
     shown.ShowHead(frame.Head, frame.Buffer, frame.First, frame.Last)
     composed
@@ -580,14 +580,14 @@ fn headHeight() u32 {
 // in; returns the request that unplugs the head of a closed window. A
 // request for head 0, which is never plugged, means nothing to do.
 fn headFor(&shown Window, &command TaskMessage) HeadRequest {
-    const none = HeadRequest { Head = 0 Width = 0 Height = 0 Pixels = 0 Size = 0 }
+    const none = headRequest(0, 0, 0, 0, 0)
     if command.Kind == taskCloseHead() {
         const head = u32.From(command.X) else error {
             return none
         }
         if head == 0 || head >= displayHeads() return none
         shown.CloseHead(head)
-        return HeadRequest { Head = head Width = 0 Height = 0 Pixels = 0 Size = 0 }
+        return headRequest(head, 0, 0, 0, 0)
     }
     if command.Kind != taskLaunch() || !shown.HostsHeads() return none
     var head u32 = 1
@@ -607,13 +607,8 @@ fn headFor(&shown Window, &command TaskMessage) HeadRequest {
             }
             command.X = signed32Of(head)
             say(command.Text + " goes on head " + format.U32(head))
-            return HeadRequest {
-                Head = head
-                Width = headWidth()
-                Height = headHeight()
-                Pixels = pointerAddress(memory.base)
-                Size = memory.size
-            }
+            const pixels = pointerAddress(memory.base)
+            return headRequest(head, headWidth(), headHeight(), pixels, memory.size)
         }
         head += 1
     }
@@ -626,6 +621,41 @@ fn nextCommand(&driver Control, &shown Window) Option<TaskMessage> {
         Some(command): .Some(command)
         None: shown.TakeCommand()
     }
+}
+
+// What the display and the guest's tasks are told next: a commit the
+// link's program completed, or a head plugged in or out for a command,
+// which goes on to the guest when Tell is set.
+struct Plug {
+    Request HeadRequest
+    Command TaskMessage
+    Tell bool
+}
+
+fn nextPlug(&driver Control, &shown Window) Option<Plug> {
+    match shown.TakeCompletion() {
+        Some(request): {
+            return .Some(Plug { Request = request Command = noTaskMessage() Tell = false })
+        }
+        None: {}
+    }
+    var asking = true
+    while asking {
+        match nextCommand(&driver, &shown) {
+            Some(asked): {
+                var command = asked
+                const request = headFor(&shown, &command)
+                if request.Head != 0 {
+                    const tell = request.Width != 0
+                    return .Some(Plug { Request = request Command = command Tell = tell })
+                }
+            }
+            None: {
+                asking = false
+            }
+        }
+    }
+    .None
 }
 
 // Puts the rows the guest changed in the window and, every ten seconds,
@@ -815,4 +845,17 @@ fn loadSized(area Block, at u64, size u64) u32 {
 
 fn say(message String) void {
     discard io.WriteStderrText("sinty-virtualization: " + message + "\n")
+}
+
+fn copyTaskMessage(message TaskMessage) TaskMessage {
+    TaskMessage {
+        Kind = message.Kind
+        Task = message.Task
+        X = message.X
+        Y = message.Y
+        Width = message.Width
+        Height = message.Height
+        Flags = message.Flags
+        Text = text.Copy(message.Text)
+    }
 }

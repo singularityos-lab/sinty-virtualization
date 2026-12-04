@@ -206,8 +206,8 @@ struct Window {
 
     // Shows the heads through a program that connects to the socket at
     // `path` instead of in windows of the machine's own.
-    fn ServeHeads(&self, path String) Result<void, String> {
-        const opened = OpenLink(path) else reason {
+    fn ServeHeads(&self, path String, ram Ram) Result<void, String> {
+        const opened = OpenLink(path, ram) else reason {
             return .Err(reason)
         }
         self.link = opened
@@ -223,6 +223,15 @@ struct Window {
     // guest's devices.
     fn PollLink(&self, &devices Devices) void {
         self.link.Poll(&devices)
+    }
+
+    // Passes a layered head's planes to the link's program.
+    fn ShowLayers(&self, frame DisplayFrame) void {
+        self.link.ShowLayers(frame)
+    }
+
+    fn TakeCompletion(&self) Option<HeadRequest> {
+        self.link.TakeCompletion()
     }
 
     fn LinkSent(self) u64 {

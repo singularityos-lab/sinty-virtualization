@@ -485,6 +485,10 @@ fn deviceAccess(
 }
 
 fn plugHead(&display SintyDisplay, asked HeadRequest) void {
+    if asked.Done {
+        display.Complete(asked.Head, asked.Sequence)
+        return
+    }
     if asked.Width == 0 {
         display.DetachHead(asked.Head)
         return

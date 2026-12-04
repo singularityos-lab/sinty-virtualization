@@ -1,0 +1,25 @@
+package virtualization
+
+test "pages that follow each other in the file join one piece" {
+    const request = NewBlock(8 + 2 * 24)
+    request.Poke64(16, 8192)
+    request.Poke64(24, 4096)
+    expect(extendsPiece(request, 1, 12288))
+    expect(request.Peek64(24) == 8192)
+    expect(!extendsPiece(request, 1, 4096))
+    expect(!extendsPiece(request, 0, 0))
+    FreeBlock(request)
+}
+
+test "guest memory is sealed against shrinking" {
+    const made = NewRam(8192, 8192) else reason {
+        expect(false)
+        return
+    }
+    var seals isize = 0
+    // SAFETY: fcntl with F_GET_SEALS takes only integers.
+    unsafe {
+        seals = syscall("fcntl", made.descriptor, 1034, 0)
+    }
+    expect(seals == 2)
+}

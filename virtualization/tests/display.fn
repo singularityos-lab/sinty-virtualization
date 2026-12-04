@@ -261,3 +261,52 @@ test "an unplugged head takes no commits" {
         None: expect(true)
     }
 }
+
+test "a layered head passes its planes on and keeps the commit open until completed" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    display.AttachHead(3, 4, 4, emptyBlock())
+    discard display.Read(132)
+    discard display.Read(8)
+    testBuffer(ram, 8192, 65536, 2)
+    setPlane(ram, 0, 4, xbgr(), 2, 1, 5, 64)
+    ram.Write32(4096 + 56, 3)
+    commit(ram, 1, 12)
+    ram.Write32(4096 + 64 + 56, 3)
+    match display.Write(44, 2) {
+        Some(frame): {
+            expect(frame.Layered)
+            expect(frame.Head == 3)
+            expect(frame.Sequence == 12)
+            expect(frame.Layers[0].Used)
+            expect(frame.Layers[0].List == 8448)
+            expect(frame.Layers[0].Pages == 2)
+            expect(frame.Layers[0].Offset == 64)
+            expect(frame.Layers[0].X == 1)
+            expect(!frame.Layers[1].Used)
+        }
+        None: expect(false)
+    }
+    expect(display.Read(132) == 0)
+    expect(display.Read(136 + 12) == 0)
+    display.Complete(3, 12)
+    expect((display.Read(8) & 1) == 1)
+    expect(display.Read(132) == 8)
+    expect(display.Read(136 + 12) == 12)
+}
+
+test "unplugging a head completes its open commit" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    display.AttachHead(1, 4, 4, emptyBlock())
+    commit(ram, 0, 30)
+    ram.Write32(4096 + 56, 1)
+    match display.Write(44, 1) {
+        Some(frame): expect(frame.Layered)
+        None: expect(false)
+    }
+    discard display.Read(132)
+    display.DetachHead(1)
+    expect(display.Read(132) == 2)
+    expect(display.Read(136 + 4) == 30)
+}

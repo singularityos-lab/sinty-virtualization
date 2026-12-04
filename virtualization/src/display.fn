@@ -23,7 +23,43 @@ fn displayBlankPeriod() u64 {
     16667
 }
 
-// The rows of the screen one commit changed.
+// The most planes a head shows at once.
+fn headLayers() u64 {
+    4
+}
+
+// One plane of a head as the guest set it: its buffer, a list of guest
+// pages, and where its pixels go on the head.
+struct Layer {
+    Used bool
+    List u64
+    Pages u32
+    Offset u32
+    Format u32
+    Stride u32
+    Width u32
+    Height u32
+    X i32
+    Y i32
+}
+
+fn noLayer() Layer {
+    Layer {
+        Used = false
+        List = 0
+        Pages = 0
+        Offset = 0
+        Format = 0
+        Stride = 0
+        Width = 0
+        Height = 0
+        X = 0
+        Y = 0
+    }
+}
+
+// What one commit changed: rows of the screen or of a head drawn by the
+// host, or the planes of a head whose buffers the host shows as they are.
 struct DisplayFrame {
     // Holds the head the commit was for.
     Head u32
@@ -34,21 +70,55 @@ struct DisplayFrame {
     First u32
     // Holds the last changed row.
     Last u32
+    // Tells whether the frame is the head's planes, bottom first, in
+    // Layers, and not rows drawn by the host.
+    Layered bool
+    // Holds the commit's sequence, which the host completes once it
+    // shows the planes and reads no buffer of the commit before.
+    Sequence u32
+    Layers [4]Layer
+}
+
+fn drawnFrame(head u32, buffer u32, first u32, last u32) DisplayFrame {
+    DisplayFrame {
+        Head = head
+        Buffer = buffer
+        First = first
+        Last = last
+        Layered = false
+        Sequence = 0
+        Layers = [noLayer(), noLayer(), noLayer(), noLayer()]
+    }
 }
 
 // One head besides the screen: a display the guest sees plugged in,
 // drawn by the host into two buffers in turn so the window shows one
 // while the next frame is put together in the other.
+//
+// A layered head is not drawn by the host: its planes go out as they
+// are, and each commit stays open until the host completes it.
 struct Head {
     width u32
     height u32
     connected bool
+    layered bool
     pixels Block
     front u32
+    latest u32
+    done u32
 }
 
 fn noHead() Head {
-    Head { width = 0 height = 0 connected = false pixels = emptyBlock() front = 1 }
+    Head {
+        width = 0
+        height = 0
+        connected = false
+        layered = false
+        pixels = emptyBlock()
+        front = 1
+        latest = 0
+        done = 0
+    }
 }
 
 // The Sinty display: planes the guest draws into its own memory, put
@@ -77,6 +147,12 @@ fn noHead() Head {
 // state (bit 0 plugged in), 132 the heads whose commit was shown since
 // the last read (cleared by reading). Status bit 4 says a head was
 // plugged in, unplugged or resized.
+//
+// Feature bit 3 is release: 136 plus 4 times a head holds the sequence of
+// the head's last commit the host completed, that is shows while reading
+// no buffer of an earlier commit. Status bit 0 says a sequence moved;
+// the guest may reuse the buffers of a commit once the next one is
+// completed.
 //
 // A command is 64 bytes: 0 kind (1 set a plane, 2 clear it, 3 commit),
 // 4 plane, 8 DRM format, 12 stride, 16 width, 20 height, 24 x, 28 y (both
@@ -118,7 +194,10 @@ struct SintyDisplay {
 
     fn Read(&self, offset u64) u32 {
         if offset == 0 return 1
-        if offset == 4 return 7
+        if offset == 4 return 15
+        if offset >= 136 && offset < 136 + u64.From(displayHeads()) * 4 {
+            return self.heads[usize.From((offset - 136) / 4)].done
+        }
         if offset == 132 {
             const value = self.shownHeads
             self.shownHeads = 0
@@ -326,26 +405,20 @@ struct SintyDisplay {
         const plane = u64.From(command.Peek32(4))
         const head = command.Peek32(56) % displayHeads()
         if kind == 3 {
-            self.sequence = command.Peek32(52)
-            var frame = DisplayFrame { Head = 0 Buffer = 0 First = 0 Last = 0 }
+            const sequence = command.Peek32(52)
+            self.sequence = sequence
+            self.heads[usize.From(head)].latest = sequence
             if head == 0 {
-                frame = self.compose()
+                const frame = self.compose()
+                self.Complete(0, sequence)
+                return .Some(frame)
             }
-            if head != 0 {
-                match self.composeHead(head) {
-                    Some(drawn): {
-                        frame = drawn
-                    }
-                    None: {
-                        return .None
-                    }
-                }
+            if self.heads[usize.From(head)].connected && self.heads[usize.From(head)].layered {
+                return .Some(self.layersOf(head, sequence))
             }
-            const bit u32 = 1
-            self.shownHeads = self.shownHeads | (bit << head)
-            self.status = self.status | 1
-            self.Signal()
-            return .Some(frame)
+            const drawn = self.composeHead(head)
+            self.Complete(head, sequence)
+            return drawn
         }
         if plane >= displayPlanes() return .None
         const slot = plane * displayEntry()
@@ -379,7 +452,7 @@ struct SintyDisplay {
             plane += 1
         }
         if top > bottom || self.height == 0 {
-            return DisplayFrame { Head = 0 Buffer = 0 First = 0 Last = 0 }
+            return drawnFrame(0, 0, 0, 0)
         }
         self.clearRows(top, bottom)
         var drawn u64 = 0
@@ -401,7 +474,7 @@ struct SintyDisplay {
         const start = u64.From(top) * stride
         const length = (u64.From(bottom) - u64.From(top) + 1) * stride
         self.screen.CopyFrom(start, self.back, start, length)
-        DisplayFrame { Head = 0 Buffer = 0 First = top Last = bottom }
+        drawnFrame(0, 0, top, bottom)
     }
 
     // Draws every plane of `head` into the buffer the window does not
@@ -435,31 +508,92 @@ struct SintyDisplay {
         }
         self.unmark()
         self.heads[chosen].front = next
-        .Some(DisplayFrame { Head = head Buffer = next First = 0 Last = shown.height - 1 })
+        .Some(drawnFrame(head, next, 0, shown.height - 1))
     }
 
     // Plugs head `head` in at `width` by `height`, drawn into `pixels`,
-    // which holds two frames; the guest learns of it from status bit 4.
+    // which holds two frames, or layered when `pixels` is empty; the
+    // guest learns of it from status bit 4.
     fn AttachHead(&self, head u32, width u32, height u32, pixels Block) void {
         if head == 0 || head >= displayHeads() return
-        self.heads[usize.From(head)] = Head {
+        const index = usize.From(head)
+        const latest = self.heads[index].latest
+        self.heads[index] = Head {
             width = width
             height = height
             connected = true
+            layered = pixels.size == 0
             pixels = pixels
             front = 1
+            latest = latest
+            done = self.heads[index].done
         }
+        self.Complete(head, latest)
         self.status = self.status | 16
         self.Signal()
     }
 
-    // Unplugs head `head`; its planes are shown nowhere until the guest
-    // moves them.
+    // Unplugs head `head`, completing its open commit; its planes are
+    // shown nowhere until the guest moves them.
     fn DetachHead(&self, head u32) void {
         if head == 0 || head >= displayHeads() return
-        self.heads[usize.From(head)] = noHead()
+        const index = usize.From(head)
+        const latest = self.heads[index].latest
+        self.heads[index] = noHead()
+        self.heads[index].latest = latest
+        self.Complete(head, latest)
         self.status = self.status | 16
         self.Signal()
+    }
+
+    // Completes the commits of head `head` up to `sequence`: the host
+    // shows it and reads no buffer of an earlier one.
+    fn Complete(&self, head u32, sequence u32) void {
+        if head >= displayHeads() return
+        self.heads[usize.From(head)].done = sequence
+        const bit u32 = 1
+        self.shownHeads = self.shownHeads | (bit << head)
+        self.status = self.status | 1
+        self.Signal()
+    }
+
+    // Takes the planes of head `head`, bottom first, for commit
+    // `sequence`.
+    fn layersOf(&self, head u32, sequence u32) DisplayFrame {
+        var frame = drawnFrame(head, 0, 0, 0)
+        frame.Layered = true
+        frame.Sequence = sequence
+        var count usize = 0
+        while u64.From(count) < headLayers() {
+            match self.lowest(head) {
+                Some(plane): {
+                    frame.Layers[count] = self.layerOf(plane)
+                    self.planes.Poke32(plane * displayEntry() + 60, 1)
+                    count += 1
+                }
+                None: {
+                    count = usize.From(headLayers())
+                }
+            }
+        }
+        self.unmark()
+        frame
+    }
+
+    fn layerOf(self, plane u64) Layer {
+        const slot = plane * displayEntry()
+        Layer {
+            Used = true
+            List = self.planes.Peek64(slot + 40)
+            Pages = self.planes.Peek32(slot + 36)
+            Offset = self.planes.Peek32(slot + 48)
+            Format = self.planes.Peek32(slot + 8)
+            Stride = self.planes.Peek32(slot + 12)
+            Width = self.planes.Peek32(slot + 16)
+            Height = self.planes.Peek32(slot + 20)
+            X = signed32Of(self.planes.Peek32(slot + 24))
+            Y = signed32Of(self.planes.Peek32(slot + 28))
+        }
     }
 
     // Finds the active plane not drawn yet with the lowest z, ties going
@@ -493,14 +627,14 @@ struct SintyDisplay {
 
     fn rowsOf(self, table Block, plane u64) DisplayFrame {
         const slot = plane * displayEntry()
-        const none = DisplayFrame { Head = 0 Buffer = 0 First = self.height Last = 0 }
+        const none = drawnFrame(0, 0, self.height, 0)
         if table.Peek32(slot + 56) != 1 || self.planeHeads[usize.From(plane)] != 0 return none
         const y = signed32(table.Peek32(slot + 28))
         const high = i64.From(table.Peek32(slot + 20))
         const first = clampRow(y, self.height)
         const last = clampRow(y + high - 1, self.height)
         if y + high <= 0 || y >= i64.From(self.height) return none
-        DisplayFrame { Head = 0 Buffer = 0 First = first Last = last }
+        drawnFrame(0, 0, first, last)
     }
 
     fn clearRows(self, first u32, last u32) void {
