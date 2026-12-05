@@ -72,6 +72,7 @@ On arm64 only:
   binary manifests, resource tables and aligned archives
 - `apksign/`: signs Android packages with APK Signature Scheme v2
 - `sinty-overlay/`: builds and signs a static resource overlay
+- `sinty-apk/`: prints the package, label and icon of an Android package
 - `sinty-windows/`: the host program that shows each Android app in a
   Singularity window
 - `guest/android-x86/`: the patched Android-x86 init and the script that boots
@@ -177,6 +178,23 @@ in a memory file. `sinty-windows` keeps a desktop entry and an icon for every
 app in the user's data directory, removing them when the app goes, so the
 apps start from the launcher like any other. `sinty-windows --launch PACKAGE`
 asks the running instance to start an app in a window of its own.
+
+`sinty-windows --install FILE`, which Android packages open with, reads the
+package's name and icon with `sinty-apk` and asks the user to confirm. The
+monitor copies the package into a third NVMe namespace that the guest can
+only read, backed by a memory file whose pages are given back once the
+install ends, and the task bridge installs it from there through the package
+manager. The dialog shows Android's error when the install fails.
+
+Resizing a window resizes the guest's display behind it: the guest's display
+driver reads the new size and Android reconnects the display with the new
+mode, keeping the app on it.
+
+The guest hears the host's microphone only after the user allows it. When an
+app starts recording, `sinty-windows` asks once and keeps the answer in the
+permission store, where the Privacy page of Settings shows it and can change
+it at any time; until then, and whenever the program is not running, the
+guest records silence.
 
 ## Build
 

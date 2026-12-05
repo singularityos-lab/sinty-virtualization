@@ -39,6 +39,14 @@ fn launchApp() u32 {
     1
 }
 
+fn installPackage() u32 {
+    2
+}
+
+fn packageInstalled() u32 {
+    5
+}
+
 // One message of the task channel.
 struct Message {
     Kind u32

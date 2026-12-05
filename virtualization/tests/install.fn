@@ -1,0 +1,95 @@
+package virtualization
+
+import linux
+import std.bytes
+
+fn testInboxSize() u64 {
+    65536
+}
+
+test "a package the program sends goes into the inbox for the guest" {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    const inbox = linux.MemoryFile("test-inbox", testInboxSize()) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.TakeInbox(inbox, testInboxSize())
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    const apk = linux.MemoryFile("test-package", 5) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    match MapShared(apk, 5) {
+        Ok(written): {
+            written.Poke8(0, 80)
+            written.Poke8(4, 9)
+            Unmap(written)
+        }
+        Err(code): expect(false)
+    }
+    const record = NewBlock(32)
+    record.Poke32(0, linkInstall())
+    const asked = bytes.CopyFromRaw(record.At(0, 32), 32) else error {
+        expect(false)
+        return
+    }
+    FreeBlock(record)
+    match linux.WriteWithDescriptor(client, asked, apk) {
+        Ok(written): expect(written == 32)
+        Err(error): expect(false)
+    }
+    linux.CloseDescriptor(apk)
+    var devices = NewDevices(false)
+    link.Poll(&devices)
+    match link.TakeCommand() {
+        Some(command): {
+            expect(command.Kind == taskInstall())
+            expect(command.X == 5)
+        }
+        None: expect(false)
+    }
+    expect(link.installer.inbox.Peek8(0) == 80)
+    expect(link.installer.inbox.Peek8(4) == 9)
+    expect(link.installer.busy)
+    link.Installed(true, "Success")
+    expect(!link.installer.busy)
+    expect(link.installer.inbox.Peek8(0) == 0)
+    var passed u64 = 0
+    const answer = testLinkRead(client, &passed)
+    expect(answer.Peek32(0) == linkInstalled())
+    expect(answer.Peek32(8) == 1)
+    expect(answer.Peek32(12) == 7)
+    expect(answer.Peek8(32) == 83)
+    FreeBlock(answer)
+    linux.CloseDescriptor(client)
+    link.Close()
+}
+
+test "a second package waits for the first" {
+    var installer = NewInstaller()
+    installer.busy = true
+    const descriptor = linux.MemoryFile("test-package", 4) else error {
+        expect(false)
+        return
+    }
+    installer.Keep(descriptor)
+    match installer.Take() {
+        Ok(size): expect(false)
+        Err(reason): expect(reason == "another app is being installed")
+    }
+    match installer.Take() {
+        Ok(size): expect(false)
+        Err(reason): expect(reason == "no package came with the request")
+    }
+}

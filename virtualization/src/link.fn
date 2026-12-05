@@ -36,6 +36,14 @@ fn linkApps() u32 {
     8
 }
 
+fn linkInstalled() u32 {
+    10
+}
+
+fn linkMicrophone() u32 {
+    11
+}
+
 fn linkScene() u32 {
     7
 }
@@ -65,6 +73,27 @@ fn linkLaunch() u32 {
     21
 }
 
+fn linkInstall() u32 {
+    22
+}
+
+fn linkResize() u32 {
+    23
+}
+
+fn linkAllowMicrophone() u32 {
+    24
+}
+
+// The smallest and the largest side a program may ask a head to take.
+fn headLeast() u32 {
+    240
+}
+
+fn headMost() u32 {
+    4096
+}
+
 // The longest package a program may ask to launch.
 fn linkLongestName() u64 {
     256
@@ -88,7 +117,9 @@ fn linkReadSize() u64 {
 
 // A head shown through the link: either layered, its planes passed as
 // the guest's own buffers, or drawn, its two frames one after the other
-// in a memory file the program maps.
+// in a memory file the program maps. A drawn head that was resized keeps
+// its earlier frames until the next resize or its end, as the display
+// may still be drawing in them.
 struct LinkHead {
     used bool
     layered bool
@@ -97,6 +128,7 @@ struct LinkHead {
     failed bool
     descriptor i32
     memory Block
+    retired Block
     width u32
     height u32
     title String
@@ -115,6 +147,7 @@ fn noLinkHead() LinkHead {
         failed = false
         descriptor = 0 - 1
         memory = emptyBlock()
+        retired = emptyBlock()
         width = 0
         height = 0
         title = ""
@@ -171,9 +204,18 @@ fn noLinkBuffer() LinkBuffer {
 // The program sends POINTER with a position in the head's pixels and the
 // buttons held, SCROLL with wheel steps, positive downwards, KEY with a
 // Linux key code and 1 for pressed, CLOSE_REQUEST when its window is
-// closed, DONE, and LAUNCH with the length of the package of an app to
+// closed, DONE, LAUNCH with the length of the package of an app to
 // start in a window of its own, the package following padded to whole
-// words. A program that connects is told about every open
+// words, and INSTALL with the descriptor of an Android package the user
+// chose to install. The machine answers INSTALLED with 1 when the guest
+// installed it and the length of what the guest said, which follows
+// padded to whole words. RESIZE asks for a head to take a new width and
+// height; the machine plugs the head in again at that size and sends OPEN
+// with it, carrying new frames for a drawn head. MICROPHONE says with 1
+// that the guest records and with 0 that it stopped; the program answers
+// ALLOW_MICROPHONE with 1 when the user lets the guest hear the host's
+// microphone, and with 0 when not or no longer. Without a program the
+// microphone stays closed. A program that connects is told about every open
 // head; a new one replaces it.
 //
 // APPS passes a memory file listing the apps the user installed in the
@@ -199,6 +241,9 @@ struct Link {
     appsFile i32
     appsSize u64
     appsCount u32
+    installer own Installer
+    guestRecords bool
+    answers own collections.Queue<bool>
 
     fn Active(self) bool {
         self.listening >= 0
@@ -228,16 +273,12 @@ struct Link {
             self.announce(head)
             return .Some(emptyBlock())
         }
-        const frameSize = u64.From(width) * u64.From(height) * 4
-        const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
-            complain("memfd: " + linux.Describe(error))
+        const frames = newFrames(width, height) else reason {
+            complain(reason)
             return .None
         }
-        const mapped = MapShared(descriptor, frameSize * 2) else code {
-            linux.CloseDescriptor(descriptor)
-            complain("mmap: " + linux.ErrorText(code))
-            return .None
-        }
+        const descriptor = frames.Descriptor
+        const mapped = frames.Memory
         const index = usize.From(head)
         self.CloseHead(head)
         self.heads[index] = LinkHead {
@@ -248,6 +289,7 @@ struct Link {
             failed = false
             descriptor = descriptor
             memory = mapped
+            retired = emptyBlock()
             width = width
             height = height
             title = text.Copy(title)
@@ -311,7 +353,7 @@ struct Link {
         self.sent += 1
     }
 
-    // Hands out the next commit the program completed.
+    // Hands out the next commit the program completed or head it resized.
     fn TakeCompletion(&self) Option<HeadRequest> {
         self.completions.Dequeue()
     }
@@ -337,6 +379,9 @@ struct Link {
         if !self.heads[index].layered {
             Unmap(self.heads[index].memory)
             linux.CloseDescriptor(self.heads[index].descriptor)
+        }
+        if self.heads[index].retired.size > 0 {
+            Unmap(self.heads[index].retired)
         }
         self.heads[index] = noLinkHead()
     }
@@ -365,20 +410,30 @@ struct Link {
         if !self.Active() return
         self.accept()
         while self.client >= 0 {
-            const data = linux.ReadSome(self.client, linkReadSize()) else error {
+            const read = linux.ReadWithDescriptors(self.client, linkReadSize()) else error {
                 if !linux.NothingYet(error) {
                     self.hangUp()
                 }
                 return
             }
-            const size = data.Len() else {
+            var carried = read
+            var passing = true
+            while passing {
+                match carried.Descriptors.Dequeue() {
+                    Some(descriptor): self.installer.Keep(descriptor)
+                    None: {
+                        passing = false
+                    }
+                }
+            }
+            const size = carried.Data.Len() else {
                 return
             }
             if size == 0 {
                 self.hangUp()
                 return
             }
-            self.take(data, size, &devices)
+            self.take(carried.Data, size, &devices)
         }
     }
 
@@ -424,6 +479,22 @@ struct Link {
             head += 1
         }
         self.sendApps()
+        if self.guestRecords {
+            self.send([linkMicrophone(), 0, 1, 0, 0, 0, 0, 0], 0 - 1)
+        }
+    }
+
+    // Tells the program whether the guest records.
+    fn Listening(&self, records bool) void {
+        self.guestRecords = records
+        if self.client < 0 return
+        self.send([linkMicrophone(), 0, 1 if records else 0, 0, 0, 0, 0, 0], 0 - 1)
+    }
+
+    // Hands out the program's next answer on the microphone; a program
+    // that goes away takes its permission with it.
+    fn TakeMicrophoneAnswer(&self) Option<bool> {
+        self.answers.Dequeue()
     }
 
     // Takes what the guest said of its apps: an app, kept until its list
@@ -519,6 +590,8 @@ struct Link {
         linux.CloseDescriptor(self.client)
         self.client = 0 - 1
         self.held = 0
+        self.installer.Close()
+        self.answers.Enqueue(false)
         var head u32 = 1
         while head < displayHeads() {
             self.release(head)
@@ -630,6 +703,38 @@ struct Link {
 
     // Sends OPEN with the frames of head `head`, if it is drawn, then its
     // TITLE.
+    // Gives head `head` a new size, within the bounds a head may take: the
+    // display plugs it in again, the guest's display follows and the
+    // program is told the new size, with new frames for a drawn head.
+    fn ResizeHead(&self, head u32, width u32, height u32) void {
+        if !self.HasHead(head) return
+        const index = usize.From(head)
+        if width < headLeast() || height < headLeast() return
+        if width > headMost() || height > headMost() return
+        if width == self.heads[index].width && height == self.heads[index].height return
+        var pixels u64 = 0
+        var size u64 = 0
+        if !self.heads[index].layered {
+            const frames = newFrames(width, height) else reason {
+                complain(reason)
+                return
+            }
+            if self.heads[index].retired.size > 0 {
+                Unmap(self.heads[index].retired)
+            }
+            self.heads[index].retired = self.heads[index].memory
+            linux.CloseDescriptor(self.heads[index].descriptor)
+            self.heads[index].descriptor = frames.Descriptor
+            self.heads[index].memory = frames.Memory
+            pixels = pointerAddress(frames.Memory.base)
+            size = frames.Memory.size
+        }
+        self.heads[index].width = width
+        self.heads[index].height = height
+        self.completions.Enqueue(headRequest(head, width, height, pixels, size))
+        self.announce(head)
+    }
+
     fn announce(&self, head u32) void {
         const index = usize.From(head)
         const width = self.heads[index].width
@@ -727,10 +832,71 @@ struct Link {
         const kind = self.partial.Peek32(at)
         const head = self.partial.Peek32(at + 4)
         if kind == linkLaunch() return self.launch(at, left)
+        if kind == linkInstall() {
+            self.install()
+            return linkRecord()
+        }
+        if kind == linkAllowMicrophone() {
+            self.answers.Enqueue(self.partial.Peek32(at + 8) == 1)
+            return linkRecord()
+        }
         if self.HasHead(head) {
             self.runHead(at, head, &devices)
         }
         linkRecord()
+    }
+
+    fn install(&self) void {
+        match self.installer.Take() {
+            Ok(size): {
+                say("the program asked to install a package of " + format.U64(size) + " bytes")
+                const length = i32.From(size) else error {
+                    self.installer.Finish()
+                    self.Installed(false, "the package is too large")
+                    return
+                }
+                self.commands.Enqueue(TaskMessage {
+                    Kind = taskInstall()
+                    Task = 0
+                    X = length
+                    Y = 0
+                    Width = 0
+                    Height = 0
+                    Flags = 0
+                    Text = ""
+                })
+            }
+            Err(reason): self.Installed(false, reason)
+        }
+    }
+
+    // Takes the inbox, the memory file of the disk packages go through.
+    fn TakeInbox(&self, descriptor i32, size u64) void {
+        if descriptor < 0 return
+        match MapShared(descriptor, size) {
+            Ok(mapped): {
+                self.installer.inbox = mapped
+            }
+            Err(code): complain("inbox: " + linux.ErrorText(code))
+        }
+    }
+
+    // Tells the program how the install it asked for went.
+    fn Installed(&self, done bool, said String) void {
+        self.installer.Finish()
+        const length = u64.From(len(said))
+        const padded = (length + 3) / 4 * 4
+        const record = NewBlock(linkRecord() + padded)
+        record.Poke32(0, linkInstalled())
+        record.Poke32(8, 1 if done else 0)
+        record.Poke32(12, narrow32(length))
+        var at u64 = 0
+        while at < length {
+            record.Poke8(linkRecord() + at, textByte(said, at))
+            at += 1
+        }
+        self.write(record, 0 - 1)
+        FreeBlock(record)
     }
 
     fn launch(&self, at u64, left u64) u64 {
@@ -793,10 +959,32 @@ struct Link {
             self.AskCloseHead(head)
             return
         }
+        if kind == linkResize() {
+            self.ResizeHead(head, self.partial.Peek32(at + 8), self.partial.Peek32(at + 12))
+            return
+        }
         if kind == linkDone() && self.heads[index].sequence == self.partial.Peek32(at + 8) {
             self.release(head)
         }
     }
+}
+
+// The two frames of a drawn head, one after the other in a memory file.
+struct Frames {
+    Descriptor i32
+    Memory Block
+}
+
+fn newFrames(width u32, height u32) Result<Frames, String> {
+    const frameSize = u64.From(width) * u64.From(height) * 4
+    const descriptor = linux.MemoryFile("sinty-virtualization", frameSize * 2) else error {
+        return .Err("memfd: " + linux.Describe(error))
+    }
+    const mapped = MapShared(descriptor, frameSize * 2) else code {
+        linux.CloseDescriptor(descriptor)
+        return .Err("mmap: " + linux.ErrorText(code))
+    }
+    .Ok(Frames { Descriptor = descriptor Memory = mapped })
 }
 
 // A link that shows no head.
@@ -837,6 +1025,9 @@ fn NoLink() own Link {
         appsFile = 0 - 1
         appsSize = 0
         appsCount = 0
+        installer = NewInstaller()
+        guestRecords = false
+        answers = collections.NewQueue<bool>()
     }
 }
 

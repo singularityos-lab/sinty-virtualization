@@ -1,0 +1,46 @@
+package virtualization
+
+fn testAudio() SintyAudio {
+    const machine = Machine { system = -1 vm = -1 runSize = 0 arm = false }
+    NewSintyAudio(machine, testRam(), 18)
+}
+
+test "what the microphone heard fills the guest's periods, then silence" {
+    var audio = testAudio()
+    audio.listening = true
+    audio.Hear(testBytes([1, 2, 3, 4, 5, 6]))
+    const period = NewBlock(8)
+    period.Poke64(0, 18446744073709551615)
+    audio.takeHeard(period)
+    expect(period.Peek8(0) == 1)
+    expect(period.Peek8(5) == 6)
+    expect(period.Peek8(6) == 0)
+    expect(period.Peek8(7) == 0)
+    expect(audio.heardLength == 0)
+    FreeBlock(period)
+}
+
+test "the microphone keeps the newest second and wraps around" {
+    var audio = testAudio()
+    audio.listening = true
+    audio.heardStart = audio.heard.size - 2
+    audio.Hear(testBytes([7, 8, 9, 10]))
+    expect(audio.heard.Peek8(audio.heard.size - 1) == 8)
+    expect(audio.heard.Peek8(0) == 9)
+    const period = NewBlock(4)
+    audio.takeHeard(period)
+    expect(period.Peek8(0) == 7)
+    expect(period.Peek8(3) == 10)
+    expect(audio.heardStart == 2)
+    FreeBlock(period)
+}
+
+test "nothing is kept while the guest does not record" {
+    var audio = testAudio()
+    audio.Hear(testBytes([1, 2]))
+    expect(audio.heardLength == 0)
+    match audio.TakeListening() {
+        Some(state): expect(false)
+        None: {}
+    }
+}

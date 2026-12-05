@@ -215,6 +215,24 @@ struct Screen {
         }
     }
 
+    // Takes the size the head has now, keeping the planes and buffers;
+    // the next commit sets the new mode.
+    fn Remode(&self) Result<void, String> {
+        const output = findOutput(self.card, self.head) else error {
+            return .Err(error)
+        }
+        const blob = drm.ModeBlob(self.card, output.mode) else error {
+            return .Err("cannot store the mode: " + format.I32(error))
+        }
+        if self.blob != 0 {
+            drm.DestroyBlob(self.card, self.blob)
+        }
+        self.blob = blob
+        self.mode = output.mode
+        self.configured = false
+        .Ok
+    }
+
     // Lets go of every framebuffer made, for a head that was unplugged.
     fn ForgetAll(&self) void {
         var entry u64 = 0

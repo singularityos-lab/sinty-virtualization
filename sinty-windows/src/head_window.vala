@@ -15,6 +15,7 @@ namespace Sinty.Windows {
             display.hexpand = true;
             display.vexpand = true;
             display.fit = true;
+            display.resize_remote = true;
             Singularity.Widgets.apply_bubble_inset (display, Singularity.Widgets.BUBBLE_BAND_HEIGHT, 0);
             set_content (display);
             add_bubble_icon ("go-previous-symbolic", _("Back"), () => back ());

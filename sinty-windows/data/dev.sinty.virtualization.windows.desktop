@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Android Apps
+Comment=Install Android apps
+Exec=sinty-windows --install %f
+Icon=application-x-executable
+MimeType=application/vnd.android.package-archive;
+NoDisplay=true
+Terminal=false

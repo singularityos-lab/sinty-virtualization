@@ -126,6 +126,10 @@ fn Run($config own Config) i32 {
     const second = openNamespace(parsed.Data, true) else reason {
         return fail(reason)
     }
+    const inbox = openInbox(parsed.Heads != "") else reason {
+        return fail(reason)
+    }
+    window.TakeInbox(inbox.Descriptor, inboxSize())
     const Channel {
         sender as busSender
         receiver as busReceiver
@@ -141,6 +145,15 @@ fn Run($config own Config) i32 {
     const Channel {
         sender as playedSender
         receiver as playedReceiver
+    } = channel<own bytes.Bytes>(64)
+    const Channel {
+        sender as listeningSender
+        receiver as listeningReceiver
+    } = channel<u32>(64)
+    const micAnswers = listeningSender.clone()
+    const Channel {
+        sender as heardSender
+        receiver as heardReceiver
     } = channel<own bytes.Bytes>(64)
     const Channel {
         sender as frameSender
@@ -166,19 +179,28 @@ fn Run($config own Config) i32 {
     if parsed.Control != "" {
         recording = parsed.Control + "/playback.raw"
     }
-    const pool = worker.NewPool(u64.From(processors) + 4)
+    const pool = worker.NewPool(u64.From(processors) + 5)
     pool.Start(spawn tickAudio($tickSender))
     pool.Start(spawn playAudio($recording, parsed.Sound, $playedReceiver))
+    pool.Start(spawn recordAudio(
+            parsed.Sound,
+            $listeningReceiver,
+            $heardSender,
+            guestTaskSender.clone()
+        ))
     pool.Start(spawn runPci(
             machine,
             ram.Layout(),
             first,
             second,
+            inbox,
             parsed.Input,
             $busReceiver,
             $inputReceiver,
             $tickReceiver,
             $playedSender,
+            $listeningSender,
+            $heardReceiver,
             ScreenShape {
         Pixels = pointerAddress(framebuffer.base)
         Size = framebuffer.size
@@ -226,7 +248,8 @@ fn Run($config own Config) i32 {
         $guestTaskReceiver,
         $hostTaskSender,
         $headSender,
-        $appReceiver
+        $appReceiver,
+        $micAnswers
     )
     const code = $driving.wait()
     leave(code)
@@ -422,7 +445,8 @@ task drive(
     $guestTasks Receiver<TaskMessage>,
     $hostTasks Sender<TaskMessage>,
     $heads Sender<HeadRequest>,
-    $guestApps Receiver<own bytes.Bytes>
+    $guestApps Receiver<own bytes.Bytes>,
+    $microphone Sender<u32>
 ) i32 {
     var shown = window
     var driver = control
@@ -516,7 +540,9 @@ task drive(
             passing = false
             match nextPlug(&driver, &shown) {
                 Some(plug): {
-                    discard heads.send(plug.Request)
+                    if plug.Request.Head != 0 {
+                        discard heads.send(plug.Request)
+                    }
                     if plug.Tell {
                         discard hostTasks.send(copyTaskMessage(plug.Command))
                     }
@@ -531,6 +557,13 @@ task drive(
                 }
                 None: {}
             }
+            match shown.TakeMicrophoneAnswer() {
+                Some(allowed): {
+                    discard microphone.send(micAnswer(allowed))
+                    passing = true
+                }
+                None: {}
+            }
         }
         devices.Signal(machine)
     }
@@ -538,8 +571,18 @@ task drive(
 }
 
 // Asks for the head the guest left without tasks to be closed, as if its
-// window had been.
+// window had been; passes on how an install went and whether the guest
+// records.
 fn headLeft(&shown Window, message TaskMessage) void {
+    if message.Kind == taskMicrophone() {
+        shown.Listening(message.X == 1)
+        return
+    }
+    if message.Kind == taskInstalled() {
+        say("the guest installed a package: " + message.Text)
+        shown.Installed(message.Flags == 1, message.Text)
+        return
+    }
     if message.Kind == taskShownOn() {
         say("task " + format.U32(message.Task) + " shows on head " + format.I32(message.X))
         return
@@ -625,8 +668,9 @@ fn nextCommand(&driver Control, &shown Window) Option<TaskMessage> {
 }
 
 // What the display and the guest's tasks are told next: a commit the
-// link's program completed, or a head plugged in or out for a command,
-// which goes on to the guest when Tell is set.
+// link's program completed, a head plugged in or out for a command, or a
+// command for no head, such as an install; the command goes on to the
+// guest when Tell is set, the request to the display when it names a head.
 struct Plug {
     Request HeadRequest
     Command TaskMessage
@@ -645,6 +689,10 @@ fn nextPlug(&driver Control, &shown Window) Option<Plug> {
         match nextCommand(&driver, &shown) {
             Some(asked): {
                 var command = asked
+                if command.Kind != taskLaunch() && command.Kind != taskCloseHead() {
+                    const none = headRequest(0, 0, 0, 0, 0)
+                    return .Some(Plug { Request = none Command = command Tell = true })
+                }
                 const request = headFor(&shown, &command)
                 if request.Head != 0 {
                     const tell = request.Width != 0
@@ -730,6 +778,21 @@ fn openNamespace(path String, writable bool) Result<Namespace, String> {
         }
     }
     .Ok(Namespace { Descriptor = descriptor Blocks = size / 512 Writable = writable })
+}
+
+// The disk the host puts a file in for the guest: a memory file that takes
+// memory only for what is written to it, which the guest only reads.
+// There is one only when the host shows the guest's apps.
+fn openInbox(wanted bool) Result<Namespace, String> {
+    if !wanted return .Ok(NoNamespace())
+    const descriptor = linux.MemoryFile("sinty-inbox", inboxSize()) else error {
+        return .Err("inbox: " + linux.Describe(error))
+    }
+    .Ok(Namespace { Descriptor = descriptor Blocks = inboxSize() / 512 Writable = false })
+}
+
+fn inboxSize() u64 {
+    1073741824
 }
 
 fn dataSize() u64 {

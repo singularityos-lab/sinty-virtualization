@@ -223,3 +223,137 @@ fn testDone(partial Block, head u32, sequence u32) void {
     partial.Poke32(4, head)
     partial.Poke32(8, sequence)
 }
+
+test "a program resizes a layered head within the bounds a head takes" {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    const stand = linux.OpenToRead("/dev/null") else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.maker = stand
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    match link.OpenHead(3, "Maps", "app.maps", 480, 640) {
+        Some(memory): {}
+        None: expect(false)
+    }
+    var passed u64 = 0
+    FreeBlock(testLinkRead(client, &passed))
+    FreeBlock(testLinkRead(client, &passed))
+    link.ResizeHead(3, 100, 640)
+    link.ResizeHead(3, 480, 640)
+    expect(link.heads[3].width == 480)
+    link.ResizeHead(3, 800, 600)
+    expect(link.heads[3].width == 800)
+    expect(link.heads[3].height == 600)
+    match link.TakeCompletion() {
+        Some(request): {
+            expect(!request.Done)
+            expect(request.Head == 3)
+            expect(request.Width == 800)
+            expect(request.Height == 600)
+            expect(request.Size == 0)
+        }
+        None: expect(false)
+    }
+    match link.TakeCompletion() {
+        Some(request): expect(false)
+        None: {}
+    }
+    const opened = testLinkRead(client, &passed)
+    expect(opened.Peek32(0) == linkOpen())
+    expect(opened.Peek32(4) == 3)
+    expect(opened.Peek32(8) == 800)
+    expect(opened.Peek32(12) == 600)
+    FreeBlock(opened)
+    linux.CloseDescriptor(client)
+    link.Close()
+}
+
+test "a drawn head gets new frames when it is resized" {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    var first u64 = 0
+    match link.OpenHead(2, "Notes", "app.notes", 320, 240) {
+        Some(memory): {
+            first = memory.size
+        }
+        None: expect(false)
+    }
+    expect(first == 320 * 240 * 8)
+    var passed u64 = 0
+    FreeBlock(testLinkRead(client, &passed))
+    FreeBlock(testLinkRead(client, &passed))
+    link.ResizeHead(2, 400, 300)
+    expect(link.heads[2].retired.size == first)
+    expect(link.heads[2].memory.size == 400 * 300 * 8)
+    match link.TakeCompletion() {
+        Some(request): {
+            expect(request.Width == 400)
+            expect(request.Size == 400 * 300 * 8)
+            expect(request.Pixels != 0)
+        }
+        None: expect(false)
+    }
+    const opened = testLinkRead(client, &passed)
+    expect(passed == 1)
+    expect(opened.Peek32(0) == linkOpen())
+    expect(opened.Peek32(8) == 400)
+    expect(opened.Peek32(16) == 1600)
+    FreeBlock(opened)
+    linux.CloseDescriptor(client)
+    link.Close()
+}
+
+test "the program is told the guest records and answers for the microphone" {
+    const made = OpenLink(testLinkPath(), testNoRam()) else reason {
+        expect(false)
+        return
+    }
+    var link = made
+    link.Listening(true)
+    const client = linux.ConnectLocal(testLinkPath(), 1000) else error {
+        expect(false)
+        link.Close()
+        return
+    }
+    link.accept()
+    var passed u64 = 0
+    const told = testLinkRead(client, &passed)
+    expect(told.Peek32(0) == linkMicrophone())
+    expect(told.Peek32(8) == 1)
+    FreeBlock(told)
+    link.partial.Poke32(0, linkAllowMicrophone())
+    link.partial.Poke32(8, 1)
+    var devices = NewDevices(false)
+    discard link.run(0, 32, &devices)
+    match link.TakeMicrophoneAnswer() {
+        Some(allowed): expect(allowed)
+        None: expect(false)
+    }
+    linux.CloseDescriptor(client)
+    link.hangUp()
+    match link.TakeMicrophoneAnswer() {
+        Some(allowed): expect(!allowed)
+        None: expect(false)
+    }
+    link.Close()
+}

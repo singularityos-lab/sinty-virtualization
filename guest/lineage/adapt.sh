@@ -76,6 +76,7 @@ dump vendor /etc/selinux/vendor_file_contexts "$work/contexts"
 append "$work/contexts" "/dev/block/nvme0n1p[1-7]	u:object_r:system_block_device:s0"
 append "$work/contexts" "/dev/block/nvme0n2p1	u:object_r:metadata_block_device:s0"
 append "$work/contexts" "/dev/block/nvme0n2p2	u:object_r:userdata_block_device:s0"
+append "$work/contexts" "/dev/block/nvme0n3	u:object_r:sinty_inbox_block_device:s0"
 replace vendor /etc/selinux vendor_file_contexts "$work/contexts" u:object_r:vendor_configs_file:s0 0100644
 
 dump vendor /etc/init/dlkm_loader_mainline.rc "$work/dlkm.rc"
@@ -146,7 +147,7 @@ if [ -n "$tasks" ]; then
     dump system_ext /etc/selinux/system_ext_sepolicy.cil "$work/policy.cil"
     dump system_ext /etc/selinux/system_ext_file_contexts "$work/ext_contexts"
     dump system_ext "/etc/selinux/mapping/$(cat "$work/version").cil" "$work/mapping.cil"
-    grep -v 'sinty_tasks' "$work/policy.cil" > "$work/policy.base"
+    grep -v 'sinty_' "$work/policy.cil" > "$work/policy.base"
     cat "$work/policy.base" "$here/tasks/sinty-tasks.cil" > "$work/policy.cil"
     while read -r line; do
         append "$work/ext_contexts" "$line"

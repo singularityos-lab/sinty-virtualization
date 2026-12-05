@@ -37,15 +37,27 @@ fn run(&process binder.Process, &listener Listener, handle u32, words [String]) 
         Log("cannot open /dev/null: " + linux.Describe(error))
         return .None
     }
+    runWith(&process, &listener, handle, words, sink)
+}
+
+// Runs the shell command `words` of the service `handle` reading from
+// `input`, which it closes, and returns what it wrote.
+fn runWith(
+    &process binder.Process,
+    &listener Listener,
+    handle u32,
+    words [String],
+    input i32
+) Option<String> {
     const ends = linux.Pipe() else error {
-        linux.CloseDescriptor(sink)
+        linux.CloseDescriptor(input)
         Log("cannot make a pipe: " + linux.Describe(error))
         return .None
     }
-    const parcel = binder.ShellCommandParcel(sink, ends.Writer, ends.Writer, words)
+    const parcel = binder.ShellCommandParcel(input, ends.Writer, ends.Writer, words)
     const done = invoke(&process, &listener, handle, binder.ShellCommandCall(), parcel, words[0])
     linux.CloseDescriptor(ends.Writer)
-    linux.CloseDescriptor(sink)
+    linux.CloseDescriptor(input)
     const output = drain(ends.Reader)
     linux.CloseDescriptor(ends.Reader)
     if !done return .None

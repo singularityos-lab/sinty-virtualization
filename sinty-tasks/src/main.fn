@@ -262,9 +262,14 @@ fn connect(&process binder.Process, &listener Listener) Result<u32, String> {
     .Err("ActivityTaskManager did not take the listener")
 }
 
-// Carries out a command of the monitor; a head whose app cannot start
-// is given back at once, so its window does not stay empty.
+// Carries out a command of the monitor: installs a package, or starts an
+// app; a head whose app cannot start is given back at once, so its window
+// does not stay empty.
 fn obey(&process binder.Process, &listener Listener, command Message) void {
+    if command.Kind == installPackage() {
+        Install(&process, &listener, command.X)
+        return
+    }
     if command.Kind != launchApp() return
     const head = u32.From(command.X) else error {
         return

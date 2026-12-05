@@ -1,0 +1,119 @@
+package virtualization
+
+import linux
+import std.collections
+
+fn taskInstall() u32 {
+    2
+}
+
+fn taskInstalled() u32 {
+    5
+}
+
+// The most bytes one read takes from a package.
+fn installChunk() u64 {
+    4194304
+}
+
+fn removePages() i32 {
+    9
+}
+
+// Passes Android packages the program asks to install to the guest: each
+// is copied into the inbox, the disk the guest only reads, and the guest
+// is told its size; one at a time, until the guest says how it went.
+struct Installer {
+    inbox Block
+    busy bool
+    descriptors own collections.Queue<i32>
+
+    // Keeps a descriptor that came with the program's records.
+    fn Keep(&self, descriptor i32) void {
+        if self.descriptors.Len() >= 16 {
+            linux.CloseDescriptor(descriptor)
+            return
+        }
+        self.descriptors.Enqueue(descriptor)
+    }
+
+    // Copies the package whose descriptor came with the last INSTALL into
+    // the inbox, returning its size, or why it cannot be installed.
+    fn Take(&self) Result<u64, String> {
+        var descriptor = 0 - 1
+        match self.descriptors.Dequeue() {
+            Some(found): {
+                descriptor = found
+            }
+            None: {
+                return .Err("no package came with the request")
+            }
+        }
+        const copied = self.copy(descriptor)
+        linux.CloseDescriptor(descriptor)
+        match copied {
+            Ok(size): {
+                self.busy = true
+                .Ok(size)
+            }
+            Err(reason): .Err(reason)
+        }
+    }
+
+    fn copy(self, descriptor i32) Result<u64, String> {
+        if self.busy return .Err("another app is being installed")
+        if self.inbox.size == 0 return .Err("this machine takes no packages")
+        const size = linux.DescriptorSize(descriptor) else error {
+            return .Err(linux.Describe(error))
+        }
+        if size == 0 || size > self.inbox.size return .Err("the package is too large")
+        var at u64 = 0
+        while at < size {
+            const chunk = linux.ReadSome(descriptor, installChunk()) else error {
+                return .Err(linux.Describe(error))
+            }
+            const length = chunk.Len() else {
+                return .Err("cannot read the package")
+            }
+            if length == 0 || at + length > size return .Err("the package changed while read")
+            match chunk.CopyToRaw(self.inbox.At(at, length), length) {
+                Ok: {}
+                Err(error): {
+                    return .Err("cannot copy the package")
+                }
+            }
+            at += length
+        }
+        .Ok(size)
+    }
+
+    // Ends an install, giving the inbox's memory back.
+    fn Finish(&self) void {
+        self.busy = false
+        if self.inbox.size == 0 return
+        // SAFETY: the inbox is a shared mapping of a memory file made here.
+        unsafe {
+            discard syscall("madvise", self.inbox.base, self.inbox.size, removePages())
+        }
+    }
+
+    fn Close(&self) void {
+        var open = true
+        while open {
+            match self.descriptors.Dequeue() {
+                Some(descriptor): linux.CloseDescriptor(descriptor)
+                None: {
+                    open = false
+                }
+            }
+        }
+    }
+}
+
+fn NewInstaller() own Installer {
+    own Installer {
+        inbox = emptyBlock()
+        busy = false
+        descriptors = collections.NewQueue<i32>()
+    }
+}

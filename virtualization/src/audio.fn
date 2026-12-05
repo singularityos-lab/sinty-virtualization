@@ -96,6 +96,11 @@ struct SintyAudio {
     status u32
     asserted bool
     played own collections.Queue<own bytes.Bytes>
+    heard Block
+    heardStart u64
+    heardLength u64
+    listening bool
+    news bool
 
     fn Read(&self, offset u64) u32 {
         if offset == 0 return 1
@@ -148,11 +153,15 @@ struct SintyAudio {
             count -= 1
         }
         count = self.recording.due(now)
+        if count > 0 || self.listening != self.recording.running {
+            self.listening = self.recording.running
+            self.news = true
+        }
         while count > 0 {
             const size = u64.From(self.recording.period)
             const at = self.recording.ring + u64.From(self.recording.position)
             match self.ram.Span(at, size) {
-                Some(span): clearBlock(span)
+                Some(span): self.takeHeard(span)
                 None: {}
             }
             self.recording.step()
@@ -160,6 +169,55 @@ struct SintyAudio {
             count -= 1
         }
         self.Signal()
+    }
+
+    // Tells, once per change and once per period recorded, whether the
+    // guest records: the host's microphone is open only while it does.
+    fn TakeListening(&self) Option<bool> {
+        if !self.news return .None
+        self.news = false
+        .Some(self.listening)
+    }
+
+    // Keeps samples the host's microphone heard for the guest's next
+    // periods, dropping the oldest past a second.
+    fn Hear(&self, chunk bytes.Bytes) void {
+        const size = chunk.Len() else {
+            return
+        }
+        const room = self.heard.size
+        if size == 0 || size > room return
+        if !self.listening {
+            self.heardLength = 0
+            return
+        }
+        if self.heardLength + size > room {
+            const over = self.heardLength + size - room
+            self.heardStart = (self.heardStart + over) % room
+            self.heardLength -= over
+        }
+        const tail = (self.heardStart + self.heardLength) % room
+        const first = smaller64u(size, room - tail)
+        putHeard(self.heard, tail, chunk, 0, first)
+        putHeard(self.heard, 0, chunk, first, size - first)
+        self.heardLength += size
+    }
+
+    // Fills a period of the guest's capture ring with what the host
+    // heard, and silence where it heard nothing yet.
+    fn takeHeard(&self, span Block) void {
+        const room = self.heard.size
+        const taken = smaller64u(self.heardLength, span.size)
+        const first = smaller64u(taken, room - self.heardStart)
+        span.CopyFrom(0, self.heard, self.heardStart, first)
+        span.CopyFrom(first, self.heard, 0, taken - first)
+        self.heardStart = (self.heardStart + taken) % room
+        self.heardLength -= taken
+        var at = taken
+        while at < span.size {
+            span.Poke8(at, 0)
+            at += 1
+        }
     }
 
     fn TakePlayed(&self) Option<own bytes.Bytes> {
@@ -208,6 +266,165 @@ fn NewSintyAudio(machine Machine, ram Ram, line u32) SintyAudio {
         status = 0
         asserted = false
         played = collections.NewQueue<own bytes.Bytes>()
+        heard = NewBlock(audioBytesPerSecond())
+        heardStart = 0
+        heardLength = 0
+        listening = false
+        news = false
+    }
+}
+
+fn putHeard(heard Block, at u64, chunk bytes.Bytes, from u64, length u64) void {
+    if length == 0 return
+    const piece = chunk.Slice(from, from + length) else error {
+        return
+    }
+    match piece.CopyToRaw(heard.At(at, length), length) {
+        Ok: {}
+        Err(error): {}
+    }
+}
+
+// What the recorder is told: the guest recorded a period or stopped,
+// and whether the user lets it hear the host's microphone.
+fn micStopped() u32 {
+    0
+}
+
+fn micRecords() u32 {
+    1
+}
+
+fn micAllowed() u32 {
+    2
+}
+
+fn micDenied() u32 {
+    3
+}
+
+fn micAllowance(allowed bool, event u32) bool {
+    if event == micAllowed() return true
+    if event == micDenied() return false
+    allowed
+}
+
+fn micAnswer(allowed bool) u32 {
+    if allowed return micAllowed()
+    micDenied()
+}
+
+fn micState(records bool) u32 {
+    if records return micRecords()
+    micStopped()
+}
+
+// Takes what the microphone heard since the last call.
+fn drainMicrophone(
+    &client pulse.Client,
+    stream pulse.Stream
+) Result<own collections.Queue<own bytes.Bytes>, pulse.Error> {
+    const polled = client.Poll() else error {
+        return .Err(error)
+    }
+    discard polled
+    var pieces = collections.NewQueue<own bytes.Bytes>()
+    var more = true
+    while more {
+        match client.TakeRecorded() {
+            Some(piece): {
+                const pulse.Recorded { Channel as channel Samples as samples } = piece
+                if channel == stream.Channel {
+                    pieces.Enqueue($samples)
+                }
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+    .Ok(pieces)
+}
+
+fn micNotice(records bool) TaskMessage {
+    TaskMessage {
+        Kind = taskMicrophone()
+        Task = 0
+        X = 1 if records else 0
+        Y = 0
+        Width = 0
+        Height = 0
+        Flags = 0
+        Text = ""
+    }
+}
+
+// Opens the host's microphone while the guest records and the user allows
+// it, passing what it hears in pieces, and tells `tasks` when the guest
+// starts and stops recording so the user can be asked. The events come
+// at every period the guest records, when it stops, and when the answer
+// changes; a denial or a stop closes the microphone at once.
+task recordAudio(
+    sound bool,
+    $events Receiver<u32>,
+    $heard Sender<own bytes.Bytes>,
+    $tasks Sender<TaskMessage>
+) void {
+    var allowed = false
+    var records = false
+    var retryAt u64 = 0
+    while true {
+        const event = events.receive() else error {
+            return
+        }
+        allowed = micAllowance(allowed, event)
+        if (event == micRecords()) != records && event <= micRecords() {
+            records = event == micRecords()
+            discard tasks.send(micNotice(records))
+        }
+        if !records || !allowed || !sound || monotonicMicroseconds() < retryAt continue
+        retryAt = monotonicMicroseconds() + 2000000
+        const reached = pulse.Connect("Sinty Virtualization") else error {
+            continue
+        }
+        var client = reached
+        const spec = pulse.Spec { Rate = 48000 Channels = 2 }
+        const stream = client.Record(spec, "Virtual machine microphone", 3840) else error {
+            continue
+        }
+        var open = true
+        while open {
+            const next = events.receive() else error {
+                return
+            }
+            allowed = micAllowance(allowed, next)
+            if next == micStopped() {
+                records = false
+                discard tasks.send(micNotice(false))
+            }
+            if next == micStopped() || !allowed {
+                discard client.StopRecording(stream)
+                open = false
+                continue
+            }
+            if next != micRecords() continue
+            const drained = drainMicrophone(&client, stream) else error {
+                open = false
+                continue
+            }
+            var pieces = drained
+            var more = true
+            while more {
+                match pieces.Dequeue() {
+                    Some(piece): {
+                        discard heard.send($piece)
+                    }
+                    None: {
+                        more = false
+                    }
+                }
+            }
+        }
     }
 }
 

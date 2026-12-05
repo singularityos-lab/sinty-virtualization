@@ -221,8 +221,9 @@ struct Composer implements binder.Service {
     }
 
     // Looks at every head after the card announced a change: plugs in the
-    // displays of new heads, unplugs those of heads gone, and plugs again
-    // a display whose head changed size.
+    // displays of new heads, unplugs those of heads gone, and reports again
+    // a display whose head changed size, which SurfaceFlinger takes as the
+    // same display with new modes, so its apps stay on it and are resized.
     fn Rescan(&self, &process binder.Process) void {
         const card = self.card.Descriptor()
         var head u32 = 1
@@ -230,7 +231,18 @@ struct Composer implements binder.Service {
             const slot = usize.From(head)
             const plugged = HeadPlugged(card, head)
             const active = self.displays[slot].active
-            if active && (!plugged || self.resized(slot, head)) {
+            if active && plugged && self.resized(slot, head) {
+                match self.displays[slot].screen.Remode() {
+                    Ok: {
+                        Log("display " + format.U32(head) + " is now " +
+                            format.U32(self.displays[slot].screen.Width()) + "x" +
+                            format.U32(self.displays[slot].screen.Height()))
+                        self.hotplug(&process, u64.From(head), true)
+                    }
+                    Err(error): Log(error)
+                }
+            }
+            if active && !plugged {
                 self.displays[slot].active = false
                 self.hotplug(&process, u64.From(head), false)
                 self.displays[slot].Reset()

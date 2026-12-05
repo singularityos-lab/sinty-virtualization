@@ -53,6 +53,7 @@ struct Nvme {
     line u32
     first Namespace
     second Namespace
+    third Namespace
     vector Block
     guest Block
     page Block
@@ -337,12 +338,17 @@ struct Nvme {
         }
         if after < 2 && self.second.Descriptor >= 0 {
             self.page.Poke32(at, 2)
+            at += 4
+        }
+        if after < 3 && self.third.Descriptor >= 0 {
+            self.page.Poke32(at, 3)
         }
     }
 
     fn namespaceOf(self, id u32) Option<Namespace> {
         if id == 1 && self.first.Descriptor >= 0 return .Some(self.first)
         if id == 2 && self.second.Descriptor >= 0 return .Some(self.second)
+        if id == 3 && self.third.Descriptor >= 0 return .Some(self.third)
         .None
     }
 
@@ -563,13 +569,14 @@ struct Nvme {
     }
 }
 
-fn NewNvme(machine Machine, ram Ram, first Namespace, second Namespace) Nvme {
+fn NewNvme(machine Machine, ram Ram, first Namespace, second Namespace, third Namespace) Nvme {
     Nvme {
         ram = ram
         machine = machine
         line = 16
         first = first
         second = second
+        third = third
         vector = NewBlock(1024)
         guest = NewBlock(512)
         page = NewBlock(4096)

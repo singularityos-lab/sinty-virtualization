@@ -28,6 +28,12 @@ fn taskCloseHead() u32 {
     5
 }
 
+// Never sent by the guest: the guest started recording, X 1, or stopped,
+// X 0, as the audio device saw it.
+fn taskMicrophone() u32 {
+    6
+}
+
 // Asks the display to plug a head in, drawn into the Size bytes at
 // Pixels or layered when Size is 0, or to unplug it when Width is 0; or,
 // when Done is set, to complete the head's commits up to Sequence.
@@ -66,9 +72,12 @@ fn headDone(head u32, sequence u32) HeadRequest {
 // guest's task bridge and the windows that show the heads.
 //
 // From the guest: 1 task Task came to the front on head X (Text holds
-// package/activity), 2 head X has no task left.
+// package/activity), 2 head X has no task left, 3 and 4 the apps (see
+// AppPieces), 5 an install ended, Flags 1 when the package was installed
+// and Text what the guest said.
 //
-// From the host: 1 start the app whose package is Text on head X.
+// From the host: 1 start the app whose package is Text on head X, 2
+// install the package of X bytes at the start of the inbox.
 struct TaskMessage {
     Kind u32
     Task u32

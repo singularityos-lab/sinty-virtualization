@@ -220,11 +220,14 @@ task runPci(
     layout RamLayout,
     first Namespace,
     second Namespace,
+    inbox Namespace,
     inputPresent bool,
     $requests Receiver<Exit>,
     $inputs Receiver<InputReport>,
     $ticks Receiver<void>,
     $played Sender<own bytes.Bytes>,
+    $listening Sender<u32>,
+    $heard Receiver<own bytes.Bytes>,
     screen ScreenShape,
     $frames Sender<DisplayFrame>,
     $guestTasks Sender<TaskMessage>,
@@ -238,7 +241,7 @@ task runPci(
     if screen.Size > 0 {
         display.Resize(pixels, screen.Width, screen.Height)
     }
-    var disk = NewNvme(machine, RamAt(layout), first, second)
+    var disk = NewNvme(machine, RamAt(layout), first, second, inbox)
     var input = NewSintyInput(machine, RamAt(layout), 17)
     var clock = NewPl031()
     var audio = NewSintyAudio(machine, RamAt(layout), 18)
@@ -312,24 +315,21 @@ task runPci(
                 const answer = Answer { Value = access.Value Rbx = 0 Rcx = 0 Rdx = 0 }
                 const answered = reply.send(answer)
                 discard answered
-                if bus.BusMaster() {
-                    disk.Process()
-                }
-                disk.Signal()
+                serveDisk(&bus, &disk)
             }
             const command = hostTasks.receive(): {
                 discard display.SendTask(command)
             }
             const asked = heads.receive(): plugHead(&display, asked)
-            const report = inputs.receive(): {
-                if bus.InputMaster() {
-                    input.Report(report)
-                }
-            }
+            const report = inputs.receive(): takeReport(&bus, &input, report)
+            const chunk = heard.receive(): audio.Hear(chunk)
             ticks.receive(): {
-                display.Tick(monotonicMicroseconds())
-                if bus.AudioMaster() {
-                    audio.Advance()
+                tick(&bus, &display, &audio)
+                match audio.TakeListening() {
+                    Some(state): {
+                        discard listening.send(micState(state))
+                    }
+                    None: {}
                 }
                 var more = true
                 while more {
@@ -349,6 +349,27 @@ task runPci(
                 return
             }
         }
+    }
+}
+
+fn serveDisk(&bus Pci, &disk Nvme) void {
+    if bus.BusMaster() {
+        disk.Process()
+    }
+    disk.Signal()
+}
+
+fn takeReport(&bus Pci, &input SintyInput, report InputReport) void {
+    if bus.InputMaster() {
+        input.Report(report)
+    }
+}
+
+// Raises the display's vertical blank and moves the audio streams on.
+fn tick(&bus Pci, &display SintyDisplay, &audio SintyAudio) void {
+    display.Tick(monotonicMicroseconds())
+    if bus.AudioMaster() {
+        audio.Advance()
     }
 }
 
