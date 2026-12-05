@@ -1,0 +1,10 @@
+format foundation.lock/v1
+root sinty.gpu 0.1.0
+target linux
+package androidlog 0.1.0 sha256:619fadafab0b59bbe0ef6c22f8d4469ebdd5a6f213327b36fec0ce52f824a79b registry foundation
+package linux 0.2.3 sha256:ae323bd81ab1fd85622be648391e1d5c337015aefcea26d5fc11347dc3585752 registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
+edge androidlog linux
+edge linux texts
+edge sinty.gpu androidlog
+edge sinty.gpu linux

@@ -1,0 +1,3 @@
+on early-init
+    setprop vendor.mesa.vn.debug vtest
+    setprop vendor.mesa.vtest.socket.name /dev/socket/sinty_gpu

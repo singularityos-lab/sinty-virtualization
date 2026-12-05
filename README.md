@@ -138,6 +138,18 @@ monitor opens a window for each head; with `--heads` it passes the heads to
 `sinty-windows`. Both guest binaries are linked statically, since the guest
 has no glibc.
 
+`--graphics SOCKET` adds the Sinty pipe, a PCI device whose sixteen channels
+reach the Vulkan renderer listening on the Unix socket SOCKET, such as
+virglrenderer's `virgl_test_server --venus`. Memory the renderer hands out is
+placed in the device's second BAR and reaches guest programs as dma-bufs, so
+it is never copied. The guest kernel needs `CONFIG_SINTY_PIPE`. `sinty-gpu`
+is the guest's end: it listens on `/dev/socket/sinty_gpu`, where Mesa's
+Venus driver connects with its vtest transport, and carries each client over
+a channel of its own. Given its binary with `--gpu`, `adapt.sh` installs it
+with its SELinux policy and points Mesa at the socket. `sinty-gpu --probe`
+checks the whole path from inside the guest: it creates a renderer, a Venus
+context and a mappable blob, then writes the blob and reads it back.
+
 An app's head shows that app alone, without the status bar or the taskbar.
 The composer reports every head as a built-in panel, and Android keeps a
 built-in panel to its own content once the framework is told that local

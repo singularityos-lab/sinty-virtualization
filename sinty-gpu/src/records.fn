@@ -1,0 +1,108 @@
+package sinty.gpu
+
+import std.bytes
+
+fn recordData() u32 {
+    1
+}
+
+fn recordBlob() u32 {
+    2
+}
+
+fn recordHungUp() u32 {
+    3
+}
+
+// One record the host sent on a channel: bytes for the client, a blob
+// placed in the pipe's window, or the end of the channel.
+struct Record {
+    Kind u32
+    Data own bytes.Bytes
+    Offset u64
+    Size u64
+}
+
+// Cuts what the pipe gives into records. A read returns whatever the ring
+// held, so a record can arrive in pieces.
+struct Records {
+    held own bytes.Bytes
+
+    // Adds the bytes of one read.
+    fn Add(&self, data bytes.Bytes) void {
+        const kept = lengthOf(self.held)
+        const added = lengthOf(data)
+        const made = bytes.NewBuilder(kept + added) else error {
+            return
+        }
+        var builder = made
+        discard builder.Write(self.held)
+        discard builder.Write(data)
+        match builder.Finish() {
+            Ok(joined): {
+                self.held = $joined
+            }
+            Err(error): {}
+        }
+    }
+
+    // Takes the next whole record, if one has arrived.
+    fn Next(&self) Option<own Record> {
+        const total = lengthOf(self.held)
+        if total < 8 return .None
+        const kind = wordAt(self.held, 0)
+        const length = u64.From(wordAt(self.held, 4))
+        const padded = (length + 7) / 8 * 8
+        if total < 8 + padded return .None
+        const data = self.held.Slice(8, 8 + length) else error {
+            return .None
+        }
+        const rest = self.held.Slice(8 + padded, total) else error {
+            return .None
+        }
+        self.held = $rest
+        var record = own Record { Kind = kind Data = $data Offset = 0 Size = 0 }
+        if kind == recordBlob() && length >= 16 {
+            record.Offset = longAt(record.Data, 0)
+            record.Size = longAt(record.Data, 8)
+        }
+        .Some($record)
+    }
+}
+
+fn NewRecords() own Records {
+    own Records { held = bytes.FromText("") }
+}
+
+fn wordAt(data bytes.Bytes, at u64) u32 {
+    var value u64 = 0
+    var index u64 = 4
+    while index > 0 {
+        index -= 1
+        match data.At(at + index) {
+            Ok(part): {
+                value = value * 256 + part
+            }
+            Err(error): {}
+        }
+    }
+    narrow32(value)
+}
+
+fn longAt(data bytes.Bytes, at u64) u64 {
+    u64.From(wordAt(data, at)) + u64.From(wordAt(data, at + 4)) * 4294967296
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    match data.Len() {
+        Ok(length): length
+        Err(error): 0
+    }
+}
+
+fn narrow32(value u64) u32 {
+    match u32.From(value & 4294967295) {
+        Ok(found): found
+        Err(error): 0
+    }
+}

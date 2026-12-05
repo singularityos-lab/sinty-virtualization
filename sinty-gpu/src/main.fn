@@ -1,0 +1,69 @@
+package sinty.gpu
+
+import foundation.worker
+import linux
+import std.text
+
+fn socketVariable() String {
+    "ANDROID_SOCKET_sinty_gpu="
+}
+
+fn channelCount() u64 {
+    16
+}
+
+// Accepts the clients of the socket init made for the service and carries
+// each over its own channel of the Sinty pipe to the host's renderer.
+fn main(args [String]) i32 {
+    if len(args) > 0 && args[0] == "--probe" return Probe()
+    const listening = initSocket()
+    if listening < 0 {
+        Log("init gave no socket")
+        return 1
+    }
+    linux.Listen(listening) else error {
+        Log("listen: " + linux.Describe(error))
+        return 1
+    }
+    const pool = worker.NewPool(channelCount())
+    Log("listening")
+    while true {
+        const accepted = linux.Accept(listening) else error {
+            if linux.NothingYet(error) continue
+            Log("accept: " + linux.Describe(error))
+            return 2
+        }
+        pool.Start(spawn relay(accepted.Descriptor))
+    }
+    0
+}
+
+// Finds the descriptor init passed in ANDROID_SOCKET_sinty_gpu.
+fn initSocket() i32 {
+    const environment = linux.Environment()
+    var index u64 = 0
+    match text.Find(environment, socketVariable()) {
+        Some(at): {
+            index = at + text.ByteLen(socketVariable())
+        }
+        None: {
+            return 0 - 1
+        }
+    }
+    var value u64 = 0
+    var digits = 0
+    while true {
+        const byte = text.ByteAt(environment, index) else error {
+            break
+        }
+        if byte < 48 || byte > 57 break
+        value = value * 10 + byte - 48
+        digits += 1
+        index += 1
+    }
+    if digits == 0 || value > 2147483647 return 0 - 1
+    match i32.From(value) {
+        Ok(descriptor): descriptor
+        Err(error): 0 - 1
+    }
+}

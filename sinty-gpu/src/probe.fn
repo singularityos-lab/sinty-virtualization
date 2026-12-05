@@ -1,0 +1,161 @@
+package sinty.gpu
+
+import linux
+import std.bytes
+import std.format
+
+fn socketPath() String {
+    "/dev/socket/sinty_gpu"
+}
+
+fn createRenderer() u64 {
+    8
+}
+
+fn pingProtocolVersion() u64 {
+    10
+}
+
+fn protocolVersion() u64 {
+    11
+}
+
+fn contextInit() u64 {
+    17
+}
+
+fn createBlob() u64 {
+    18
+}
+
+fn venusCapset() u64 {
+    4
+}
+
+fn probeBlobSize() u64 {
+    65536
+}
+
+// Talks to the renderer of the host through the service's own socket the
+// way a Vulkan driver does, and checks that a blob it hands out can be
+// written and read back. Prints what it found and returns 0 when every
+// step worked.
+fn Probe() i32 {
+    const client = linux.ConnectLocal(socketPath(), 2000) else error {
+        say("connect: " + linux.Describe(error))
+        return 1
+    }
+    const result = probeSteps(client)
+    linux.CloseDescriptor(client)
+    if result != "" {
+        say(result)
+        return 1
+    }
+    say("probe passed")
+    0
+}
+
+fn probeSteps(client i32) String {
+    var renderer [2]u64 = [6, createRenderer()]
+    if !writeWords(client, renderer) return "cannot send"
+    if !sendBytes(client, bytes.FromText("probe\0")) return "cannot send"
+    var ping [2]u64 = [0, pingProtocolVersion()]
+    if !writeWords(client, ping) return "cannot send"
+    const pong = readWords(client, 2)
+    if wordAt(pong, 4) != narrow32(pingProtocolVersion()) return "no answer to the ping"
+    var version [3]u64 = [1, protocolVersion(), 4]
+    if !writeWords(client, version) return "cannot send"
+    const spoken = readWords(client, 3)
+    say("protocol version " + format.U32(wordAt(spoken, 8)))
+    var context [3]u64 = [1, contextInit(), venusCapset()]
+    if !writeWords(client, context) return "cannot send"
+    var blob [8]u64 = [6, createBlob(), 1, 1, probeBlobSize(), 0, 0, 0]
+    if !writeWords(client, blob) return "cannot send"
+    const reply = readWords(client, 3)
+    if wordAt(reply, 4) != narrow32(createBlob()) return "no blob"
+    say("blob resource " + format.U32(wordAt(reply, 8)))
+    const carried = linux.ReadWithDescriptors(client, 1) else error {
+        return "no blob descriptor: " + linux.Describe(error)
+    }
+    const linux.Carried { Data as data Descriptors as handed } = carried
+    discard data
+    var passed = handed
+    match passed.Dequeue() {
+        Some(blob): {
+            const checked = checkBlob(blob)
+            linux.CloseDescriptor(blob)
+            return checked
+        }
+        None: {
+            return "the blob came without a descriptor"
+        }
+    }
+}
+
+fn checkBlob(blob i32) String {
+    const mapped = linux.Map(blob, 0, probeBlobSize(), .ReadWrite) else error {
+        return "cannot map the blob: " + linux.Describe(error)
+    }
+    const pattern = bytes.FromText("sinty pipe blob")
+    mapped.Write(4096, pattern) else error {
+        return "cannot write the blob"
+    }
+    const back = mapped.Read(4096, lengthOf(pattern)) else error {
+        return "cannot read the blob"
+    }
+    if !bytes.ConstantTimeEqual(back, pattern) return "the blob did not keep what was written"
+    ""
+}
+
+fn writeWords(client i32, words [u64]) bool {
+    const made = bytes.NewBuilder(u64.From(len(words)) * 4) else error {
+        return false
+    }
+    var builder = made
+    var index usize = 0
+    while index < len(words) {
+        var left = words[index]
+        var count = 0
+        while count < 4 {
+            builder.WriteByte(left % 256) else error {
+                return false
+            }
+            left = left / 256
+            count += 1
+        }
+        index += 1
+    }
+    const data = builder.Finish() else error {
+        return false
+    }
+    sendBytes(client, data)
+}
+
+fn sendBytes(client i32, data bytes.Bytes) bool {
+    match linux.WriteAll(client, data) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+// Reads exactly `count` words, or fewer when the other end goes away.
+fn readWords(client i32, count u64) own bytes.Bytes {
+    var records = NewRecords()
+    var wanted = count * 4
+    while wanted > 0 {
+        const read = linux.ReadSome(client, wanted) else error {
+            break
+        }
+        const length = lengthOf(read)
+        if length == 0 break
+        records.Add(read)
+        wanted -= length
+    }
+    const Records { held as held } = records
+    held
+}
+
+fn say(message String) void {
+    Log(message)
+    discard linux.WriteAll(1, bytes.FromText(message + "\n"))
+}

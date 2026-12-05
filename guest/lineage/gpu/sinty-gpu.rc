@@ -1,0 +1,5 @@
+service sinty-gpu /system_ext/bin/sinty-gpu
+    class main
+    user system
+    group system graphics
+    socket sinty_gpu stream 0666 system graphics

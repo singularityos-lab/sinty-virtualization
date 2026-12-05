@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 usage() {
-    echo "usage: adapt.sh IMAGES [--composer FILE] [--tasks FILE] [--overlay TOOL --key FILE]" >&2
+    echo "usage: adapt.sh IMAGES [--composer FILE] [--tasks FILE] [--gpu FILE] [--overlay TOOL --key FILE]" >&2
     exit 2
 }
 [ $# -ge 1 ] || usage
@@ -9,12 +9,14 @@ disk=$1/system.disk
 shift
 composer=
 tasks=
+gpu=
 overlay=
 key=
 while [ $# -gt 0 ]; do
     case $1 in
         --composer) [ $# -ge 2 ] || usage; composer=$2; shift 2 ;;
         --tasks) [ $# -ge 2 ] || usage; tasks=$2; shift 2 ;;
+        --gpu) [ $# -ge 2 ] || usage; gpu=$2; shift 2 ;;
         --overlay) [ $# -ge 2 ] || usage; overlay=$2; shift 2 ;;
         --key) [ $# -ge 2 ] || usage; key=$2; shift 2 ;;
         *) usage ;;
@@ -80,10 +82,13 @@ done
 append "$work/contexts" "/dev/block/by-name/metadata	u:object_r:metadata_block_device:s0"
 append "$work/contexts" "/dev/block/by-name/userdata	u:object_r:userdata_block_device:s0"
 append "$work/contexts" "/dev/block/by-name/sinty_inbox	u:object_r:sinty_inbox_block_device:s0"
+append "$work/contexts" "/dev/sinty-pipe	u:object_r:sinty_pipe_device:s0"
+append "$work/contexts" "/dev/socket/sinty_gpu	u:object_r:sinty_gpu_socket:s0"
 replace vendor /etc/selinux vendor_file_contexts "$work/contexts" u:object_r:vendor_configs_file:s0 0100644
 
 dump vendor /etc/ueventd.rc "$work/ueventd.rc"
 append "$work/ueventd.rc" "/dev/block/by-name/sinty_inbox 0440 root system"
+append "$work/ueventd.rc" "/dev/sinty-pipe 0660 system graphics"
 replace vendor /etc ueventd.rc "$work/ueventd.rc" u:object_r:vendor_configs_file:s0 0100644
 
 dump vendor /etc/init/dlkm_loader_mainline.rc "$work/dlkm.rc"
@@ -147,24 +152,37 @@ if [ -n "$overlay" ]; then
     replace vendor /overlay SintyHeads.apk "$work/heads.apk" u:object_r:vendor_overlay_file:s0 0100644
 fi
 
+if [ -n "$gpu" ]; then
+    replace vendor /etc/init sinty-gpu.rc "$here/gpu/sinty-gpu-vendor.rc" u:object_r:vendor_configs_file:s0 0100644
+fi
+
 dump vendor /etc/selinux/plat_sepolicy_vers.txt "$work/version"
 check vendor
 
-if [ -n "$tasks" ]; then
+if [ -n "$tasks" ] || [ -n "$gpu" ]; then
     dump system_ext /etc/selinux/system_ext_sepolicy.cil "$work/policy.cil"
     dump system_ext /etc/selinux/system_ext_file_contexts "$work/ext_contexts"
     dump system_ext "/etc/selinux/mapping/$(cat "$work/version").cil" "$work/mapping.cil"
     grep -v 'sinty_' "$work/policy.cil" > "$work/policy.base"
-    cat "$work/policy.base" "$here/tasks/sinty-tasks.cil" > "$work/policy.cil"
-    while read -r line; do
-        append "$work/ext_contexts" "$line"
-    done < "$here/tasks/file_contexts"
+    cp "$work/policy.base" "$work/policy.cil"
+    for part in ${tasks:+tasks/sinty-tasks} ${gpu:+gpu/sinty-gpu}; do
+        cat "$here/$part.cil" >> "$work/policy.cil"
+        while read -r line; do
+            append "$work/ext_contexts" "$line"
+        done < "$here/$(dirname "$part")/file_contexts"
+    done
     cat "$work/policy.cil" "$work/mapping.cil" | sha256sum | cut -d' ' -f1 > "$work/hash"
-    replace system_ext /bin sinty-tasks "$tasks" u:object_r:sinty_tasks_exec:s0 0100755 2000
-    replace system_ext /etc/init sinty-tasks.rc "$here/tasks/sinty-tasks.rc" u:object_r:system_file:s0 0100644
+    if [ -n "$tasks" ]; then
+        replace system_ext /bin sinty-tasks "$tasks" u:object_r:sinty_tasks_exec:s0 0100755 2000
+        replace system_ext /etc/init sinty-tasks.rc "$here/tasks/sinty-tasks.rc" u:object_r:system_file:s0 0100644
+        discard system_ext /priv-app/LineageSetupWizard
+    fi
+    if [ -n "$gpu" ]; then
+        replace system_ext /bin sinty-gpu "$gpu" u:object_r:sinty_gpu_exec:s0 0100755 2000
+        replace system_ext /etc/init sinty-gpu.rc "$here/gpu/sinty-gpu.rc" u:object_r:system_file:s0 0100644
+    fi
     replace system_ext /etc/selinux system_ext_sepolicy.cil "$work/policy.cil" u:object_r:system_file:s0 0100644
     replace system_ext /etc/selinux system_ext_file_contexts "$work/ext_contexts" u:object_r:file_contexts_file:s0 0100644
     replace system_ext /etc/selinux system_ext_sepolicy_and_mapping.sha256 "$work/hash" u:object_r:system_file:s0 0100644
-    discard system_ext /priv-app/LineageSetupWizard
     check system_ext
 fi
