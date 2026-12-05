@@ -23,26 +23,27 @@ fn pipeFirstSlot() u32 {
     16
 }
 
-// Tells the reader to watch a channel's socket, or, with no descriptor,
-// to stop and close it.
-struct PipeSocket {
-    Channel u32
-    Descriptor i32
-}
-
 // What a channel's socket gave: bytes, a descriptor that came with the
-// bytes after it, or that the service hung up.
+// bytes after it, that the service hung up, or that an order of the
+// given kind is done.
 struct PipeArrival {
     Channel u32
     Data own bytes.Bytes
     Descriptor i32
     HungUp bool
+    Finished u32
 }
 
-// Reads the sockets of the open channels and passes what comes to the
-// device. Each message on `sockets` comes with one byte on the pipe
-// `wake` reads, so the reader wakes up for it.
-task readPipes(wake i32, $sockets Receiver<PipeSocket>, $arrivals Sender<own PipeArrival>) void {
+// Owns the sockets of the open channels: connects them, writes what the
+// guest sent without ever waiting for a slow service, and passes what
+// comes back to the device. Each order comes with one byte on the pipe
+// `wake` reads, so the task wakes up for it.
+task servePipeSockets(
+    wake i32,
+    $graphics String,
+    $orders Receiver<own PipeOrder>,
+    $arrivals Sender<own PipeArrival>
+) void {
     const made = linux.NewPoller() else error {
         complain("pipe: " + linux.Describe(error))
         return
@@ -50,59 +51,255 @@ task readPipes(wake i32, $sockets Receiver<PipeSocket>, $arrivals Sender<own Pip
     var poller = made
     discard poller.Watch(wake, pipeWakeToken())
     var watched [16]i32 = noPipeSockets()
+    var unsent = collections.NewQueue<own PipeOrder>()
     while true {
         const ready = poller.Wait(0 - 1) else error {
             return
         }
+        var out = collections.NewQueue<own PipeArrival>()
         if ready.Token == pipeWakeToken() {
             discard linux.ReadSome(wake, 1)
-            const socket = sockets.receive() else error {
+            const order = orders.receive() else error {
                 return
             }
-            watchPipe(&poller, &watched, socket)
-            continue
+            out = obeyPipe(&poller, &watched, &unsent, graphics, $order)
         }
-        const channel = narrow32(ready.Token)
-        if channel >= pipeChannelCount() continue
-        const descriptor = watched[usize.From(channel)]
-        if descriptor < 0 continue
-        match linux.ReadWithDescriptors(descriptor, pipeReadLimit()) {
-            Ok(carried): {
-                const linux.Carried { Data as data Descriptors as passed } = carried
-                var length u64 = 0
-                match data.Len() {
-                    Ok(found): {
-                        length = found
+        if ready.Token < u64.From(pipeChannelCount()) && ready.Writable {
+            out = flushPipe(&poller, &watched, &unsent, narrow32(ready.Token))
+        }
+        if ready.Token < u64.From(pipeChannelCount()) && !ready.Writable {
+            out = readPipe(&poller, &watched, narrow32(ready.Token))
+        }
+        var more = true
+        while more {
+            match out.Dequeue() {
+                Some(arrival): {
+                    discard arrivals.send($arrival)
+                }
+                None: {
+                    more = false
+                }
+            }
+        }
+    }
+}
+
+fn obeyPipe(
+    &poller linux.Poller,
+    &watched [i32],
+    &unsent collections.Queue<own PipeOrder>,
+    graphics String,
+    $order own PipeOrder
+) own collections.Queue<own PipeArrival> {
+    var out = collections.NewQueue<own PipeArrival>()
+    const PipeOrder { Kind as kind Channel as channel Data as data } = order
+    if channel >= pipeChannelCount() return out
+    if kind == pipeDoorbell() return sendPipe(&poller, &watched, &unsent, channel, $data)
+    closePipe(&poller, &watched, &unsent, channel)
+    if kind == pipeOpen() {
+        const connected = linux.ConnectLocal(graphics, 1000) else error {
+            complain("pipe: " + graphics + ": " + linux.Describe(error))
+            out.Enqueue(pipeEnd(channel))
+            out.Enqueue(pipeDone(channel, kind))
+            return out
+        }
+        discard linux.DoNotWait(connected)
+        watched[usize.From(channel)] = connected
+        discard poller.Watch(connected, u64.From(channel))
+    }
+    out.Enqueue(pipeDone(channel, kind))
+    out
+}
+
+// Writes what the socket takes now and keeps the rest until it can take
+// more; the order is done once every byte went.
+fn sendPipe(
+    &poller linux.Poller,
+    &watched [i32],
+    &unsent collections.Queue<own PipeOrder>,
+    channel u32,
+    $data own bytes.Bytes
+) own collections.Queue<own PipeArrival> {
+    var out = collections.NewQueue<own PipeArrival>()
+    const descriptor = watched[usize.From(channel)]
+    if descriptor < 0 {
+        out.Enqueue(pipeDone(channel, pipeDoorbell()))
+        return out
+    }
+    match writeNow(descriptor, $data) {
+        Ok(rest): {
+            if isEmptyBytes(rest) {
+                out.Enqueue(pipeDone(channel, pipeDoorbell()))
+                return out
+            }
+            unsent.Enqueue(own PipeOrder {
+                Kind = pipeDoorbell()
+                Channel = channel
+                Data = $rest
+            })
+            discard poller.WatchWritable(descriptor, u64.From(channel), true)
+        }
+        Err(error): {
+            closePipe(&poller, &watched, &unsent, channel)
+            out.Enqueue(pipeEnd(channel))
+            out.Enqueue(pipeDone(channel, pipeDoorbell()))
+        }
+    }
+    out
+}
+
+// Goes on writing what a socket could not take before.
+fn flushPipe(
+    &poller linux.Poller,
+    &watched [i32],
+    &unsent collections.Queue<own PipeOrder>,
+    channel u32
+) own collections.Queue<own PipeArrival> {
+    const descriptor = watched[usize.From(channel)]
+    if descriptor >= 0 {
+        discard poller.WatchWritable(descriptor, u64.From(channel), false)
+    }
+    var found = false
+    var left = bytes.FromText("")
+    var count = unsent.Len()
+    while count > 0 {
+        count -= 1
+        match unsent.Dequeue() {
+            Some(waiting): {
+                if found || waiting.Channel != channel {
+                    unsent.Enqueue($waiting)
+                    continue
+                }
+                const PipeOrder { Kind as kind Channel as at Data as data } = waiting
+                discard kind
+                discard at
+                left = data
+                found = true
+            }
+            None: {}
+        }
+    }
+    if !found return collections.NewQueue<own PipeArrival>()
+    sendPipe(&poller, &watched, &unsent, channel, $left)
+}
+
+// Writes as much as the socket takes without waiting and returns the
+// rest.
+fn writeNow(descriptor i32, $data own bytes.Bytes) Result<own bytes.Bytes, linux.Error> {
+    var left = data
+    while true {
+        const size = left.Len() else {
+            return .Ok($left)
+        }
+        if size == 0 return .Ok($left)
+        match linux.WriteSome(descriptor, left) {
+            Ok(count): {
+                if count >= size return .Ok(bytes.FromText(""))
+                match left.Slice(count, size) {
+                    Ok(rest): {
+                        left = rest
                     }
-                    Err(error): {}
-                }
-                const ended = length == 0 && passed.Len() == 0
-                if ended {
-                    discard poller.Forget(descriptor)
-                }
-                var ordered = arrivalsOf(channel, $data, $passed, ended)
-                var more = true
-                while more {
-                    match ordered.Dequeue() {
-                        Some(arrival): {
-                            discard arrivals.send($arrival)
-                        }
-                        None: {
-                            more = false
-                        }
+                    Err(error): {
+                        return .Err(.Invalid)
                     }
                 }
             }
             Err(error): {
-                discard poller.Forget(descriptor)
-                discard arrivals.send(own PipeArrival {
-                    Channel = channel
-                    Data = bytes.FromText("")
-                    Descriptor = 0 - 1
-                    HungUp = true
-                })
+                if linux.NothingYet(error) return .Ok($left)
+                return .Err(error)
             }
         }
+    }
+    .Ok($left)
+}
+
+fn isEmptyBytes(data bytes.Bytes) bool {
+    match data.Len() {
+        Ok(length): length == 0
+        Err(error): true
+    }
+}
+
+// Reads what a socket has and puts it in the order the guest must see it.
+fn readPipe(
+    &poller linux.Poller,
+    &watched [i32],
+    channel u32
+) own collections.Queue<own PipeArrival> {
+    const descriptor = watched[usize.From(channel)]
+    if descriptor < 0 return collections.NewQueue<own PipeArrival>()
+    match linux.ReadWithDescriptors(descriptor, pipeReadLimit()) {
+        Ok(carried): {
+            const linux.Carried { Data as data Descriptors as passed } = carried
+            var length u64 = 0
+            match data.Len() {
+                Ok(found): {
+                    length = found
+                }
+                Err(error): {}
+            }
+            const ended = length == 0 && passed.Len() == 0
+            if ended {
+                discard poller.Forget(descriptor)
+            }
+            return arrivalsOf(channel, $data, $passed, ended)
+        }
+        Err(error): {
+            var out = collections.NewQueue<own PipeArrival>()
+            if linux.NothingYet(error) return out
+            discard poller.Forget(descriptor)
+            out.Enqueue(pipeEnd(channel))
+            return out
+        }
+    }
+}
+
+fn closePipe(
+    &poller linux.Poller,
+    &watched [i32],
+    &unsent collections.Queue<own PipeOrder>,
+    channel u32
+) void {
+    const index = usize.From(channel)
+    const old = watched[index]
+    if old >= 0 {
+        discard poller.Forget(old)
+        linux.CloseDescriptor(old)
+        watched[index] = 0 - 1
+    }
+    var count = unsent.Len()
+    while count > 0 {
+        count -= 1
+        match unsent.Dequeue() {
+            Some(waiting): {
+                if waiting.Channel != channel {
+                    unsent.Enqueue($waiting)
+                    continue
+                }
+                discard $waiting
+            }
+            None: {}
+        }
+    }
+}
+
+fn pipeEnd(channel u32) own PipeArrival {
+    own PipeArrival {
+        Channel = channel
+        Data = bytes.FromText("")
+        Descriptor = 0 - 1
+        HungUp = true
+        Finished = 0
+    }
+}
+
+fn pipeDone(channel u32, kind u32) own PipeArrival {
+    own PipeArrival {
+        Channel = channel
+        Data = bytes.FromText("")
+        Descriptor = 0 - 1
+        HungUp = false
+        Finished = kind
     }
 }
 
@@ -140,6 +337,7 @@ fn arrivalsOf(
                     Data = bytes.FromText("")
                     Descriptor = handed
                     HungUp = false
+                    Finished = 0
                 })
             }
             None: {
@@ -159,21 +357,13 @@ fn arrivalsOf(
 }
 
 fn pipeBytes(channel u32, $data own bytes.Bytes, ended bool) own PipeArrival {
-    own PipeArrival { Channel = channel Data = $data Descriptor = 0 - 1 HungUp = ended }
-}
-
-fn watchPipe(&poller linux.Poller, &watched [i32], socket PipeSocket) void {
-    if socket.Channel >= pipeChannelCount() return
-    const index = usize.From(socket.Channel)
-    const old = watched[index]
-    if old >= 0 {
-        discard poller.Forget(old)
-        linux.CloseDescriptor(old)
-        watched[index] = 0 - 1
+    own PipeArrival {
+        Channel = channel
+        Data = $data
+        Descriptor = 0 - 1
+        HungUp = ended
+        Finished = 0
     }
-    if socket.Descriptor < 0 return
-    watched[index] = socket.Descriptor
-    discard poller.Watch(socket.Descriptor, u64.From(socket.Channel))
 }
 
 fn noPipeSockets() [16]i32 {
@@ -364,65 +554,80 @@ fn pipeWindowBase() u64 {
     274877906944
 }
 
-// What a request leaves for the reader: a socket to watch or forget, or
-// nothing.
-fn pipeNothing() i32 {
-    0 - 2
+// Acts on every request the guest left with the device.
+fn servePipeRequests(
+    &pipe SintyPipe,
+    &window PipeWindow,
+    &link PipeLink,
+    machine Machine,
+    graphics String
+) void {
+    while true {
+        match pipe.TakeRequest() {
+            Some(request): servePipe(&pipe, &window, &link, machine, graphics, $request)
+            None: {
+                return
+            }
+        }
+    }
 }
 
-// Does what the device asked of the host for one channel, returning what
-// the reader must be told.
+// Acts on what the guest asked of a channel: the device's window takes
+// care of blobs, the link orders the channel's socket about.
 fn servePipe(
     &pipe SintyPipe,
     &window PipeWindow,
+    &link PipeLink,
     machine Machine,
-    &connections [i32],
     graphics String,
-    request PipeRequest
-) PipeSocket {
-    const channel = request.Channel
-    const index = usize.From(channel)
-    const nothing = PipeSocket { Channel = channel Descriptor = pipeNothing() }
-    if request.Kind == pipeOpen() {
-        if request.Service != pipeServiceVtest() || graphics == "" {
+    $request own PipeRequest
+) void {
+    const PipeRequest {
+        Kind as kind
+        Channel as channel
+        Service as target
+        Offset as offset
+        Data as data
+    } = request
+    if kind == pipeOpen() {
+        if target != pipeServiceVtest() || graphics == "" {
             pipe.HungUp(channel)
-            return nothing
+            return
         }
-        const connected = linux.ConnectLocal(graphics, 1000) else error {
-            complain("pipe: " + graphics + ": " + linux.Describe(error))
-            pipe.HungUp(channel)
-            return nothing
-        }
-        connections[index] = connected
-        return PipeSocket { Channel = channel Descriptor = connected }
+        link.Open(channel)
+        return
     }
-    if request.Kind == pipeDoorbell() {
-        const descriptor = connections[index]
-        if descriptor < 0 return nothing
-        match linux.WriteAll(descriptor, request.Data) {
-            Ok: {}
-            Err(error): pipe.HungUp(channel)
-        }
-        return nothing
+    if kind == pipeDoorbell() {
+        link.Send(&pipe, channel, $data)
+        return
     }
-    if request.Kind == pipeFree() {
-        window.Free(machine, request.Offset)
-        return nothing
+    if kind == pipeFree() {
+        window.Free(machine, offset)
+        return
     }
-    if request.Kind == pipeClaim() {
-        window.Claim(request.Offset)
-        return nothing
+    if kind == pipeClaim() {
+        window.Claim(offset)
+        return
     }
-    if request.Kind != pipeClose() return nothing
-    connections[index] = 0 - 1
+    if kind != pipeClose() return
     window.FreeChannel(machine, channel)
-    PipeSocket { Channel = channel Descriptor = 0 - 1 }
+    link.Close(channel)
 }
 
 // Hands what a service sent to the device, mapping the blobs that came
 // with it into the window first.
-fn takeArrival(&pipe SintyPipe, &window PipeWindow, machine Machine, arrival PipeArrival) void {
+fn takeArrival(
+    &pipe SintyPipe,
+    &window PipeWindow,
+    &link PipeLink,
+    machine Machine,
+    arrival PipeArrival
+) void {
     const channel = arrival.Channel
+    if arrival.Finished != 0 {
+        link.Finished(channel, arrival.Finished)
+        return
+    }
     if arrival.Descriptor >= 0 {
         match window.Place(machine, channel, arrival.Descriptor) {
             Some(blob): pipe.Blob(channel, blob.Offset, blob.Memory.size)
@@ -438,11 +643,12 @@ fn takeArrival(&pipe SintyPipe, &window PipeWindow, machine Machine, arrival Pip
         Err(error): {}
     }
     if arrival.HungUp {
+        link.Forget(channel)
         pipe.HungUp(channel)
     }
 }
 
-// Wakes the reader for the message just sent to it.
+// Wakes the socket task for the order just sent to it.
 fn wakePipes(wake i32) void {
     discard linux.WriteAll(wake, bytes.FromText("w"))
 }

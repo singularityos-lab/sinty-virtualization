@@ -1,0 +1,170 @@
+package virtualization
+
+import linux
+import std.bytes
+import std.collections
+
+fn orderText(order PipeOrder) String {
+    match order.Data.Text() {
+        Ok(found): found
+        Err(error): "?"
+    }
+}
+
+fn zeroBytes(size u64) own bytes.Bytes {
+    const block = NewBlock(size)
+    const made = bytes.CopyFromRaw(block.At(0, size), size) else error {
+        panic("cannot copy")
+    }
+    FreeBlock(block)
+    made
+}
+
+test "a channel has one order of bytes out and the rest goes as one" {
+    const ram = testPipeRam()
+    var pipe = testPipe(ram)
+    var link = NewPipeLink()
+    link.Send(&pipe, 3, bytes.FromText("ab"))
+    link.Send(&pipe, 3, bytes.FromText("cd"))
+    link.Send(&pipe, 5, bytes.FromText("xy"))
+    link.Send(&pipe, 3, bytes.FromText("ef"))
+    match link.Next() {
+        Some(order): {
+            expect(order.Kind == pipeDoorbell() && order.Channel == 3)
+            expect(orderText(order) == "ab")
+        }
+        None: expect(false)
+    }
+    match link.Next() {
+        Some(order): expect(order.Channel == 5 && orderText(order) == "xy")
+        None: expect(false)
+    }
+    match link.Next() {
+        Some(order): expect(false)
+        None: {}
+    }
+    link.Finished(3, pipeDoorbell())
+    match link.Next() {
+        Some(order): expect(order.Channel == 3 && orderText(order) == "cdef")
+        None: expect(false)
+    }
+    FreeBlock(ram.low)
+}
+
+test "orders wait while the socket task holds its credit" {
+    var link = NewPipeLink()
+    var index u32 = 0
+    while index < 40 {
+        link.Open(index % 16)
+        index += 1
+    }
+    var given u32 = 0
+    var more = true
+    while more {
+        match link.Next() {
+            Some(order): {
+                given += 1
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+    expect(given == pipeOrderCredit())
+    link.Finished(0, pipeOpen())
+    match link.Next() {
+        Some(order): expect(order.Kind == pipeOpen())
+        None: expect(false)
+    }
+}
+
+test "a channel whose service reads nothing is hung up past the limit" {
+    const ram = testPipeRam()
+    var pipe = testPipe(ram)
+    testOpenPipe(&pipe, 1)
+    discard pipe.TakeRequest()
+    var link = NewPipeLink()
+    link.Send(&pipe, 1, bytes.FromText("first"))
+    link.Send(&pipe, 1, zeroBytes(6291456))
+    link.Send(&pipe, 1, zeroBytes(6291456))
+    expect(pipe.Read(64) == 1)
+    link.Send(&pipe, 1, zeroBytes(6291456))
+    expect(pipe.Read(64) == 3)
+    match link.Next() {
+        Some(order): expect(order.Kind == pipeDoorbell() && orderText(order) == "first")
+        None: expect(false)
+    }
+    match link.Next() {
+        Some(order): expect(order.Kind == pipeClose() && order.Channel == 1)
+        None: expect(false)
+    }
+    link.Finished(1, pipeDoorbell())
+    match link.Next() {
+        Some(order): expect(false)
+        None: {}
+    }
+    FreeBlock(ram.low)
+}
+
+test "a socket that takes no more keeps the rest until it can" {
+    const name = "@sinty-pipe-link-test"
+    const listener = linux.ListenLocal(name) else error {
+        panic("cannot listen")
+    }
+    const client = linux.ConnectLocal(name, 1000) else error {
+        panic("cannot connect")
+    }
+    const accepted = linux.Accept(listener) else error {
+        panic("cannot accept")
+    }
+    linux.DoNotWait(client) else error {
+        panic("cannot stop waiting")
+    }
+    const opened = linux.NewPoller() else error {
+        panic("no poller")
+    }
+    var poller = opened
+    var watched [16]i32 = noPipeSockets()
+    watched[2] = client
+    poller.Watch(client, 2) else error {
+        panic("cannot watch")
+    }
+    var unsent = collections.NewQueue<own PipeOrder>()
+    const size u64 = 4194304
+    var out = sendPipe(&poller, &watched, &unsent, 2, zeroBytes(size))
+    expect(out.Len() == 0)
+    expect(unsent.Len() == 1)
+    var total u64 = 0
+    var finished = false
+    while total < size {
+        const chunk = linux.ReadSome(accepted.Descriptor, 262144) else error {
+            panic("cannot read")
+        }
+        match chunk.Len() {
+            Ok(length): {
+                total += length
+            }
+            Err(error): panic("no length")
+        }
+        const ready = poller.Wait(0) else error {
+            panic("cannot wait")
+        }
+        if ready.Token == 2 && ready.Writable {
+            var done = flushPipe(&poller, &watched, &unsent, 2)
+            match done.Dequeue() {
+                Some(arrival): {
+                    expect(arrival.Finished == pipeDoorbell() && arrival.Channel == 2)
+                    finished = true
+                }
+                None: {}
+            }
+        }
+    }
+    expect(total == size)
+    expect(finished)
+    expect(unsent.Len() == 0)
+    discard poller.Forget(client)
+    linux.CloseDescriptor(client)
+    linux.CloseDescriptor(accepted.Descriptor)
+    linux.CloseDescriptor(listener)
+}

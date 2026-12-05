@@ -220,3 +220,18 @@ test "a passed descriptor goes just before the last byte read with it" {
     }
     FreeBlock(block)
 }
+
+test "closing a channel drops the records waiting for it" {
+    const ram = testPipeRam()
+    var pipe = testPipe(ram)
+    testOpenPipe(&pipe, 1)
+    discard pipe.TakeRequest()
+    var index = 0
+    while index < 8 {
+        pipe.Receive(1, bytes.FromText("0123456789abcdef0123456789abcdef"))
+        index += 1
+    }
+    pipe.Write(56, pipeClose())
+    expect(pipe.Read(64) == 0)
+    FreeBlock(ram.low)
+}

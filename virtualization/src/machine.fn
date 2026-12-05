@@ -179,9 +179,9 @@ fn Run($config own Config) i32 {
         receiver as headReceiver
     } = channel<HeadRequest>(16)
     const Channel {
-        sender as pipeSocketSender
-        receiver as pipeSocketReceiver
-    } = channel<PipeSocket>(64)
+        sender as pipeOrderSender
+        receiver as pipeOrderReceiver
+    } = channel<own PipeOrder>(64)
     const Channel {
         sender as pipeArrivalSender
         receiver as pipeArrivalReceiver
@@ -195,7 +195,13 @@ fn Run($config own Config) i32 {
         recording = parsed.Control + "/playback.raw"
     }
     const pool = worker.NewPool(u64.From(processors) + 6)
-    pool.Start(spawn readPipes(wakeEnds.Reader, $pipeSocketReceiver, $pipeArrivalSender))
+    var socketGraphics = text.Copy(parsed.Graphics)
+    pool.Start(spawn servePipeSockets(
+            wakeEnds.Reader,
+            $socketGraphics,
+            $pipeOrderReceiver,
+            $pipeArrivalSender
+        ))
     pool.Start(spawn tickAudio($tickSender))
     pool.Start(spawn playAudio($recording, parsed.Sound, $playedReceiver))
     pool.Start(spawn recordAudio(
@@ -231,7 +237,7 @@ fn Run($config own Config) i32 {
             $appSender,
             $graphics,
             wakeEnds.Writer,
-            $pipeSocketSender,
+            $pipeOrderSender,
             $pipeArrivalReceiver
         ))
     var vcpus = collections.NewQueue<Vcpu>()

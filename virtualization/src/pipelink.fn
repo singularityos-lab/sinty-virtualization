@@ -1,0 +1,168 @@
+package virtualization
+
+import std.bytes
+import std.collections
+
+// The orders the socket task may hold at once, below the capacity of the
+// channel to it, so sending one never waits.
+fn pipeOrderCredit() u32 {
+    32
+}
+
+// The bytes a channel may leave waiting for a service that does not read
+// them before the channel is hung up.
+fn pipeHeldLimit() u64 {
+    16777216
+}
+
+// What the device asks of a channel's socket: to connect it to the
+// service, to send bytes the guest wrote, or to close it.
+struct PipeOrder {
+    Kind u32
+    Channel u32
+    Data own bytes.Bytes
+}
+
+// Hands the socket task its orders without ever waiting on it. Each
+// channel has at most one order of bytes out at a time; what the guest
+// sends meanwhile waits here and goes out as one order when the socket
+// took the last.
+struct PipeLink {
+    ready own collections.Queue<own PipeOrder>
+    waiting own collections.Queue<own PipeOrder>
+    out u32
+    sending u32
+    held [16]u64
+
+    // Asks for a channel's socket to connect to its service.
+    fn Open(&self, channel u32) void {
+        self.ready.Enqueue(pipeOrder(pipeOpen(), channel))
+    }
+
+    // Asks for a channel's socket to close, dropping what still waits.
+    fn Close(&self, channel u32) void {
+        self.Forget(channel)
+        self.ready.Enqueue(pipeOrder(pipeClose(), channel))
+    }
+
+    // Passes bytes the guest sent on, or keeps them while the channel has
+    // bytes out. A channel holding more than `pipeHeldLimit` bytes is hung
+    // up and closed.
+    fn Send(&self, &pipe SintyPipe, channel u32, $data own bytes.Bytes) void {
+        if channel >= pipeChannelCount() return
+        if (self.sending & pipeBit(channel)) == 0 {
+            self.dispatch(channel, $data)
+            return
+        }
+        var size u64 = 0
+        match data.Len() {
+            Ok(length): {
+                size = length
+            }
+            Err(error): {}
+        }
+        const index = usize.From(channel)
+        if self.held[index] + size > pipeHeldLimit() {
+            pipe.HungUp(channel)
+            self.Close(channel)
+            return
+        }
+        self.held[index] = self.held[index] + size
+        self.waiting.Enqueue(own PipeOrder {
+            Kind = pipeDoorbell()
+            Channel = channel
+            Data = $data
+        })
+    }
+
+    // Takes back an order the socket task finished. When it was bytes,
+    // what waited for the channel goes out as the next order.
+    fn Finished(&self, channel u32, kind u32) void {
+        if self.out > 0 {
+            self.out -= 1
+        }
+        if kind != pipeDoorbell() || channel >= pipeChannelCount() return
+        self.sending = self.sending - (self.sending & pipeBit(channel))
+        const held = self.held[usize.From(channel)]
+        if held == 0 return
+        const made = bytes.NewBuilder(held) else error {
+            return
+        }
+        var joined = made
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            match self.waiting.Dequeue() {
+                Some(waiting): {
+                    if waiting.Channel != channel {
+                        self.waiting.Enqueue($waiting)
+                        continue
+                    }
+                    discard joined.Write(waiting.Data)
+                }
+                None: {}
+            }
+        }
+        self.held[usize.From(channel)] = 0
+        match joined.Finish() {
+            Ok(data): self.dispatch(channel, $data)
+            Err(error): {}
+        }
+    }
+
+    fn dispatch(&self, channel u32, $data own bytes.Bytes) void {
+        self.sending = self.sending | pipeBit(channel)
+        self.ready.Enqueue(own PipeOrder {
+            Kind = pipeDoorbell()
+            Channel = channel
+            Data = $data
+        })
+    }
+
+    // Drops what waits for a channel, as when it closes.
+    fn Forget(&self, channel u32) void {
+        if channel >= pipeChannelCount() return
+        self.sending = self.sending - (self.sending & pipeBit(channel))
+        self.held[usize.From(channel)] = 0
+        var count = self.waiting.Len()
+        while count > 0 {
+            count -= 1
+            match self.waiting.Dequeue() {
+                Some(waiting): {
+                    if waiting.Channel != channel {
+                        self.waiting.Enqueue($waiting)
+                        continue
+                    }
+                    discard $waiting
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Hands out the next order while the socket task has room for it.
+    fn Next(&self) Option<own PipeOrder> {
+        if self.out >= pipeOrderCredit() return .None
+        match self.ready.Dequeue() {
+            Some(order): {
+                self.out += 1
+                .Some($order)
+            }
+            None: .None
+        }
+    }
+}
+
+fn NewPipeLink() own PipeLink {
+    own PipeLink {
+        ready = collections.NewQueue<own PipeOrder>()
+        waiting = collections.NewQueue<own PipeOrder>()
+        out = 0
+        sending = 0
+        held = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+fn pipeOrder(kind u32, channel u32) own PipeOrder {
+    own PipeOrder { Kind = kind Channel = channel Data = bytes.FromText("") }
+}

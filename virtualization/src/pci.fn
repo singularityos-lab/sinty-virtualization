@@ -303,7 +303,7 @@ task runPci(
     $guestApps Sender<own bytes.Bytes>,
     $graphics String,
     pipeWake i32,
-    $pipeSockets Sender<PipeSocket>,
+    $pipeOrders Sender<own PipeOrder>,
     $pipeArrivals Receiver<own PipeArrival>
 ) void {
     var bus = NewPci(
@@ -317,7 +317,7 @@ task runPci(
     )
     var pipe = NewSintyPipe(machine, RamAt(layout), 20)
     var window = NewPipeWindow(pipeWindowBase())
-    var connections [16]i32 = noPipeSockets()
+    var link = NewPipeLink()
     var display = NewSintyDisplay(machine, RamAt(layout), 19, screen.Order)
     const pixels = Block { base = pointerAt(screen.Pixels) size = screen.Size }
     if screen.Size > 0 {
@@ -399,30 +399,11 @@ task runPci(
                 const answered = reply.send(answer)
                 discard answered
                 serveDisk(&bus, &disk)
-                var asking = true
-                while asking {
-                    match pipe.TakeRequest() {
-                        Some(request): {
-                            const socket = servePipe(
-                                &pipe,
-                                &window,
-                                machine,
-                                &connections,
-                                graphics,
-                                request
-                            )
-                            if socket.Descriptor != pipeNothing() {
-                                discard pipeSockets.send(socket)
-                                wakePipes(pipeWake)
-                            }
-                        }
-                        None: {
-                            asking = false
-                        }
-                    }
-                }
+                servePipeRequests(&pipe, &window, &link, machine, graphics)
             }
-            const arrival = pipeArrivals.receive(): takeArrival(&pipe, &window, machine, arrival)
+            const arrival = pipeArrivals.receive(): {
+                takeArrival(&pipe, &window, &link, machine, arrival)
+            }
             const command = hostTasks.receive(): {
                 discard display.SendTask(command)
             }
@@ -453,6 +434,18 @@ task runPci(
             else error: {
                 discard error
                 return
+            }
+        }
+        var ordering = true
+        while ordering {
+            match link.Next() {
+                Some(order): {
+                    discard pipeOrders.send($order)
+                    wakePipes(pipeWake)
+                }
+                None: {
+                    ordering = false
+                }
             }
         }
     }

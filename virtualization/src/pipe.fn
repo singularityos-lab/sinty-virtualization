@@ -435,7 +435,9 @@ struct SintyPipe {
                 Some(waiting): {
                     if waiting.Channel != channel {
                         self.incoming.Enqueue($waiting)
+                        continue
                     }
+                    discard $waiting
                 }
                 None: {}
             }
