@@ -1,5 +1,7 @@
 package virtualization
 
+import std.collections
+
 // The bytes kept free at each end of the inbox for its partition table;
 // the file goes between them.
 fn inboxMargin() u64 {
@@ -23,19 +25,66 @@ fn tableSectors() u64 {
     tableEntries() * tableEntrySize() / sectorSize()
 }
 
+struct tablePart {
+    name String
+    first u64
+    last u64
+}
+
 // Writes a GUID partition table with one partition, sinty_inbox, between
 // the margins of `disk`, so the guest finds the inbox by name whatever
 // order its namespaces were found in.
 fn writeInboxTable(disk Block) void {
+    var parts = collections.NewQueue<tablePart>()
+    parts.Enqueue(tablePart {
+        name = "sinty_inbox"
+        first = inboxMargin() / sectorSize()
+        last = (disk.size - inboxMargin()) / sectorSize() - 1
+    })
+    writeTable(disk, &parts)
+}
+
+// The bytes of the metadata partition of a new data disk; the userdata
+// partition takes the rest.
+fn metadataSize() u64 {
+    33554432
+}
+
+// Writes the partition table of a new data disk: metadata, then userdata
+// up to the margin at the end. The guest formats both on its first boot.
+fn writeDataTable(disk Block) void {
+    const metadataFirst = inboxMargin() / sectorSize()
+    const userdataFirst = metadataFirst + metadataSize() / sectorSize()
+    var parts = collections.NewQueue<tablePart>()
+    parts.Enqueue(tablePart { name = "metadata" first = metadataFirst last = userdataFirst - 1 })
+    parts.Enqueue(tablePart {
+        name = "userdata"
+        first = userdataFirst
+        last = (disk.size - inboxMargin()) / sectorSize() - 1
+    })
+    writeTable(disk, &parts)
+}
+
+fn writeTable(disk Block, &parts collections.Queue<tablePart>) void {
     const sectors = disk.size / sectorSize()
     const last = sectors - 1
     writeProtectiveRecord(disk, sectors)
     const entries = NewBlock(tableEntries() * tableEntrySize())
-    putGuid(entries, 0, 264650159, 33923, 18290, 36473, 67524809424356)
-    putGuid(entries, 16, 1397313108, 22601, 20034, 20312, 88241484351822)
-    entries.Poke64(32, inboxMargin() / sectorSize())
-    entries.Poke64(40, (disk.size - inboxMargin()) / sectorSize() - 1)
-    putName(entries, 56, "sinty_inbox")
+    var index u64 = 0
+    while parts.Len() > 0 {
+        match parts.Dequeue() {
+            Some(part): {
+                const at = index * tableEntrySize()
+                putGuid(entries, at, 264650159, 33923, 18290, 36473, 67524809424356)
+                putGuid(entries, at + 16, 1397313108, 22601, 20034, 20312, 88241484351822 + index)
+                entries.Poke64(at + 32, part.first)
+                entries.Poke64(at + 40, part.last)
+                putName(entries, at + 56, part.name)
+                index += 1
+            }
+            None: {}
+        }
+    }
     const table = crcTable()
     const entriesCrc = crcOf(table, entries, 0, entries.size)
     copyBlock(entries, disk, 2 * sectorSize())

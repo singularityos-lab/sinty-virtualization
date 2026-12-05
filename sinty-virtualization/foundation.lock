@@ -5,7 +5,7 @@ package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2
 package pulse 0.1.1 sha256:87fde8545c0994cacfac97712a5974307247659a3995626e7b59be6f982f1db8 registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
-package virtualization 0.1.0 sha256:6d582e67f1b1d4b435957b5d7a939a571c1b45dfcd55047c66e913fbc2a90865 path ../virtualization
+package virtualization 0.1.0 sha256:a125c5019e4311e3a4451a376791ad38a4bd0487e5f4064943c175c8134dba8a path ../virtualization
 package wayland 0.1.3 sha256:8d5a678afca1494bba8cf7734a33ec4a43a7d9f5240501c575d1c81001fe3008 registry foundation
 edge linux texts
 edge pulse linux

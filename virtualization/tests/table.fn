@@ -1,0 +1,65 @@
+package virtualization
+
+import linux
+
+fn testDataDiskSize() u64 {
+    134217728
+}
+
+fn partName(disk Block, entry u64) String {
+    var name = ""
+    var at u64 = 0
+    while at < 36 {
+        const code = disk.Peek8(entry + 56 + at * 2)
+        if code == 0 return name
+        name += textOfByte(code)
+        at += 1
+    }
+    name
+}
+
+fn textOfByte(code u8) String {
+    if code == 97 return "a"
+    if code == 100 return "d"
+    if code == 101 return "e"
+    if code == 109 return "m"
+    if code == 114 return "r"
+    if code == 115 return "s"
+    if code == 116 return "t"
+    if code == 117 return "u"
+    "?"
+}
+
+test "a new data disk gets metadata and userdata partitions the guest finds by name" {
+    const file = linux.MemoryFile("test-data", testDataDiskSize()) else error {
+        expect(false)
+        return
+    }
+    const disk = MapShared(file, testDataDiskSize()) else code {
+        expect(false)
+        linux.CloseDescriptor(file)
+        return
+    }
+    writeDataTable(disk)
+    const sectors = testDataDiskSize() / 512
+    expect(disk.Peek8(510) == 85 && disk.Peek8(511) == 170)
+    expect(disk.Peek64(512) == 6075990659671082565)
+    expect(disk.Peek64(512 + 32) == sectors - 1)
+    expect(disk.Peek64((sectors - 1) * 512) == 6075990659671082565)
+    const first u64 = 1024
+    expect(partName(disk, first) == "metadata")
+    expect(disk.Peek64(first + 32) == 2048)
+    expect(disk.Peek64(first + 40) == 2048 + 65536 - 1)
+    const second = first + 128
+    expect(partName(disk, second) == "userdata")
+    expect(disk.Peek64(second + 32) == 2048 + 65536)
+    expect(disk.Peek64(second + 40) == sectors - 2048 - 1)
+    const firstId = disk.Peek64(first + 24)
+    const secondId = disk.Peek64(second + 24)
+    expect(firstId != secondId)
+    const table = crcTable()
+    expect(disk.Peek32(512 + 88) == crcOf(table, disk, 1024, 16384))
+    FreeBlock(table)
+    Unmap(disk)
+    linux.CloseDescriptor(file)
+}

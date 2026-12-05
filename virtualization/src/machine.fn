@@ -36,8 +36,8 @@ struct Config {
     Heads String
     // Names the disk image of the system, or nothing.
     Disk String
-    // Names the image of the data partition, created when missing, or
-    // nothing.
+    // Names the data disk, created with its metadata and userdata
+    // partitions when missing, or nothing.
     Data String
     // Names the socket of a vtest server the Sinty pipe connects the
     // guest's graphics channels to, or nothing.
@@ -788,11 +788,21 @@ fn openNamespace(path String, writable bool) Result<Namespace, String> {
         return .Err(path + ": " + linux.Describe(error))
     }
     var size = found
-    if writable && size < dataSize() {
+    if writable && size == 0 {
         size = dataSize()
         growFile(descriptor, size) else reason {
             linux.CloseDescriptor(descriptor)
             return .Err(path + ": " + reason)
+        }
+        match MapShared(descriptor, size) {
+            Ok(mapped): {
+                writeDataTable(mapped)
+                Unmap(mapped)
+            }
+            Err(code): {
+                linux.CloseDescriptor(descriptor)
+                return .Err(path + ": " + linux.ErrorText(code))
+            }
         }
     }
     .Ok(Namespace { Descriptor = descriptor Blocks = size / 512 Writable = writable })
