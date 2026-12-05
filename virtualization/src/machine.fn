@@ -122,7 +122,7 @@ fn Run($config own Config) i32 {
     const Channel {
         sender as resumeSender
         receiver as resumeReceiver
-    } = channel<bool>(1)
+    } = channel<void>(1)
     const first = openNamespace(parsed.Disk, false) else reason {
         return fail(reason)
     }
@@ -136,6 +136,10 @@ fn Run($config own Config) i32 {
     const Channel {
         sender as busSender
         receiver as busReceiver
+    } = channel<Exit>(64)
+    const Channel {
+        sender as serialSender
+        receiver as serialReceiver
     } = channel<Exit>(64)
     const Channel {
         sender as inputSender
@@ -194,7 +198,7 @@ fn Run($config own Config) i32 {
     if parsed.Control != "" {
         recording = parsed.Control + "/playback.raw"
     }
-    const pool = worker.NewPool(u64.From(processors) + 6)
+    const pool = worker.NewPool(u64.From(processors) + 7)
     var socketGraphics = text.Copy(parsed.Graphics)
     pool.Start(spawn servePipeSockets(
             wakeEnds.Reader,
@@ -202,6 +206,7 @@ fn Run($config own Config) i32 {
             $pipeOrderReceiver,
             $pipeArrivalSender
         ))
+    pool.Start(spawn runSerial(machine, $serialReceiver))
     pool.Start(spawn tickAudio($tickSender))
     pool.Start(spawn playAudio($recording, parsed.Sound, $playedReceiver))
     pool.Start(spawn recordAudio(
@@ -254,7 +259,10 @@ fn Run($config own Config) i32 {
     }
     while vcpus.Len() > 0 {
         match vcpus.Dequeue() {
-            Some(vcpu): pool.Start(spawn runVcpu(vcpu, exitSender.clone(), busSender.clone()))
+            Some(vcpu): {
+                const serials = serialSender.clone()
+                pool.Start(spawn runVcpu(vcpu, exitSender.clone(), busSender.clone(), $serials))
+            }
             None: {}
         }
     }
@@ -340,22 +348,18 @@ fn leave(code i32) i32 {
     code
 }
 
-// Waits on the compositor connection and standard input from a thread of
-// its own, waking the machine task when either has something to read.
-task watch(descriptor i32, $wakes Sender<void>, $resumes Receiver<bool>) void {
-    const slots = NewBlock(16)
-    var input = true
+// Waits on the compositor connection from a thread of its own, waking
+// the machine task when it has something to read.
+task watch(descriptor i32, $wakes Sender<void>, $resumes Receiver<void>) void {
+    const slots = NewBlock(8)
     while true {
         slots.Poke32(0, descriptorWord(descriptor))
         slots.Poke16(4, 1)
         slots.Poke16(6, 0)
-        slots.Poke32(8, descriptorWord(0 if input else -1))
-        slots.Poke16(12, 1)
-        slots.Poke16(14, 0)
         var ready isize = 0
-        // SAFETY: the block holds two struct pollfd.
+        // SAFETY: the block holds one struct pollfd.
         unsafe {
-            ready = syscall("ppoll", slots.base, 2, 0, 0, 8)
+            ready = syscall("ppoll", slots.base, 1, 0, 0, 8)
         }
         if ready < 0 && ready != -4 {
             FreeBlock(slots)
@@ -375,9 +379,7 @@ task watch(descriptor i32, $wakes Sender<void>, $resumes Receiver<bool>) void {
         }
         const resumed = resumes.receive()
         match resumed {
-            Ok(open): {
-                input = open
-            }
+            Ok: {}
             Err(error): {
                 discard error
                 FreeBlock(slots)
@@ -466,7 +468,7 @@ task drive(
     $inputs Sender<InputReport>,
     $exits Receiver<Exit>,
     $wakes Receiver<void>,
-    $resumes Sender<bool>,
+    $resumes Sender<void>,
     $frames Receiver<DisplayFrame>,
     $guestTasks Receiver<TaskMessage>,
     $hostTasks Sender<TaskMessage>,
@@ -477,13 +479,11 @@ task drive(
     var shown = window
     var driver = control
     var devices = prepared
-    var stdinOpen = true
     var lastReport u64 = 0
     var bitmap = emptyBlock()
     if framebuffer.size > 0 {
         bitmap = NewBlock((framebuffer.size / 4096 + 63) / 64 * 8)
     }
-    const scratch = NewBlock(4096)
     var composed = frameDamage { first = 0 last = 0 any = false }
     while true {
         select {
@@ -527,11 +527,8 @@ task drive(
                 }
             }
             wakes.receive(): {
-                if stdinOpen {
-                    stdinOpen = pumpInput(&devices, scratch)
-                }
                 shown.Dispatch(&devices)
-                const resumed = resumes.send(stdinOpen)
+                const resumed = resumes.send()
                 discard resumed
             }
             const frame = frames.receive(): {
@@ -550,7 +547,6 @@ task drive(
                 return 1
             }
         }
-        devices.serial.Flush()
         shown.PollLink(&devices)
         if shown.Closed() {
             say("window closed " + shown.failure)
@@ -622,8 +618,6 @@ fn headLeft(&shown Window, message TaskMessage) void {
     shown.AskCloseHead(head)
 }
 
-// Returns the next command for the guest's tasks: one of the control
-// directory's first, then one of the windows.
 // Shows a frame of a head in its window, or adds the rows a frame of the
 // screen changed to those still to show.
 fn takeFrame(&shown Window, composed frameDamage, frame DisplayFrame) frameDamage {
@@ -770,10 +764,8 @@ fn answerPort(&devices Devices, access portExit) Answer {
     portAnswer(&devices, access.Write, access.Port, access.Size, access.Value)
 }
 
-// Flushes the console and says why the machine stops; returns its exit
-// code.
+// Says why the machine stops; returns its exit code.
 fn stopped(&devices Devices, reason String) i32 {
-    devices.serial.Flush()
     say(reason)
     if reason == "guest asked for a reset" return 0
     stopCode(reason)
@@ -896,23 +888,6 @@ fn report(window Window) void {
     const count = format.U64(window.Shown())
     const released = format.U64(window.Released())
     say("display showed " + count + " frames, " + released + " buffers returned")
-}
-
-fn pumpInput(&devices Devices, scratch Block) bool {
-    if !readable(0) return true
-    var got isize = 0
-    // SAFETY: the scratch block holds 4096 bytes.
-    unsafe {
-        got = syscall("read", 0, scratch.base, 4096)
-    }
-    if got == -4 || got == -11 return true
-    if got <= 0 return false
-    var at u64 = 0
-    while at < wordOf(got) {
-        devices.serial.Receive(scratch.Peek8(at))
-        at += 1
-    }
-    true
 }
 
 fn storeSized(area Block, at u64, size u64, value u32) void {

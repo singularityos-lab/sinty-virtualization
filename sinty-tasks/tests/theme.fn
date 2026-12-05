@@ -1,0 +1,12 @@
+package sinty.tasks
+
+test "the palette names the color as six hex digits" {
+    expect(hexOf(3507428) == "3584e4")
+    expect(hexOf(255) == "0000ff")
+    expect(paletteSetting(3507428) == "{\"android.theme.customization.system_palette\":\"3584e4\",\"android.theme.customization.accent_color\":\"3584e4\",\"android.theme.customization.color_source\":\"preset\",\"android.theme.customization.theme_style\":\"TONAL_SPOT\"}")
+}
+
+test "the scheme changes what was applied" {
+    expect(themeKey(3507428, true) != themeKey(3507428, false))
+    expect(themeKey(0, false) != 0)
+}

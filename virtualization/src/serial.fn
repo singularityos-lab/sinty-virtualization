@@ -1,7 +1,19 @@
 package virtualization
 
-// A 16550A UART. What the guest sends is collected for the host's
+// A 16750 UART. What the guest sends is collected for the host's
 // standard output; what the host types is queued for the guest.
+//
+// The line moves one byte every `serialByteMicroseconds()`, whatever
+// divisor the guest sets, and stays busy after a burst at least as long
+// as the guest took to write it. As on the chip, the holding register is
+// empty when the guest asks for the transmitter-empty interrupt and after
+// a byte written to an idle line; after more bytes the interrupt comes
+// only once the line is idle again, so a guest that keeps the UART busy
+// spends at most half its processor feeding it. The line status always shows an empty
+// transmitter, so a console that polls it is not slowed. As on the
+// chip, the 64-byte FIFO is chosen only while the divisor latch is open,
+// which is how a driver tells it from a 16550A and fills 64 bytes at a
+// time.
 struct Serial {
     ier u8
     lcr u8
@@ -11,6 +23,10 @@ struct Serial {
     dlm u8
     fcr u8
     thrPending bool
+    sending bool
+    burstStart u64
+    burstBytes u64
+    drained u64
     input Block
     inHead u64
     inCount u64
@@ -37,14 +53,14 @@ struct Serial {
         self.scratch
     }
 
-    fn Write(&self, offset u64, value u8) void {
+    fn Write(&self, offset u64, value u8, now u64) void {
         const latch = (self.lcr & 128) != 0
         if offset == 0 {
             if latch {
                 self.dll = value
                 return
             }
-            self.send(value)
+            self.transmit(value, now)
             return
         }
         if offset == 1 {
@@ -59,7 +75,8 @@ struct Serial {
             return
         }
         if offset == 2 {
-            self.fcr = value & 193
+            const deep u8 = value & 32 if latch else self.fcr & 32
+            self.fcr = (value & 193) | deep
             if (value & 2) != 0 {
                 self.inCount = 0
             }
@@ -78,6 +95,21 @@ struct Serial {
         }
     }
 
+    // Lets the time pass for the bytes on the line: once the last has
+    // left, the transmitter is empty again.
+    fn Pass(&self, now u64) void {
+        if !self.sending || now < self.drained return
+        self.sending = false
+        self.thrPending = true
+    }
+
+    // Tells how many microseconds from `now` the line still needs, 0 when
+    // it is idle.
+    fn Busy(self, now u64) u64 {
+        if !self.sending || now >= self.drained return 0
+        self.drained - now
+    }
+
     // Tells whether the interrupt line should be raised.
     fn Pending(self) bool {
         if (self.ier & 1) != 0 && self.inCount > 0 return true
@@ -85,7 +117,7 @@ struct Serial {
     }
 
     fn identify(&self) u8 {
-        const fifo u8 = 192 if (self.fcr & 1) != 0 else 0
+        const fifo u8 = (192 | (self.fcr & 32)) if (self.fcr & 1) != 0 else 0
         if (self.ier & 1) != 0 && self.inCount > 0 return fifo | 4
         if (self.ier & 2) != 0 && self.thrPending {
             self.thrPending = false
@@ -120,8 +152,17 @@ struct Serial {
         value
     }
 
-    fn send(&self, value u8) void {
-        self.thrPending = true
+    fn transmit(&self, value u8, now u64) void {
+        if !self.sending {
+            self.burstStart = now
+            self.burstBytes = 0
+        }
+        self.burstBytes += 1
+        const line = self.burstStart + self.burstBytes * serialByteMicroseconds()
+        const quiet = now + (now - self.burstStart)
+        self.drained = line if line > quiet else quiet
+        self.thrPending = !self.sending
+        self.sending = true
         if (self.mcr & 16) != 0 {
             self.Receive(value)
             return
@@ -161,6 +202,100 @@ struct Serial {
     }
 }
 
+// Serves the UART from a thread of its own, so the guest's console never
+// waits on the display, and hands it what the host types. The interrupt
+// line follows an access before the vCPU is answered, as a probe that
+// looks for it right after expects.
+task runSerial(machine Machine, $exits Receiver<Exit>) void {
+    var serial = NewSerial()
+    var line = false
+    var reading = true
+    var pumped = monotonicMicroseconds()
+    const scratch = NewBlock(4096)
+    while true {
+        const now = monotonicMicroseconds()
+        serial.Pass(now)
+        if now - pumped >= 16000 {
+            serial.Flush()
+            if reading {
+                reading = takeTyped(&serial, scratch)
+            }
+            pumped = now
+        }
+        const wanted = serial.Pending()
+        if wanted != line {
+            line = wanted
+            machine.Line(4, wanted)
+        }
+        select {
+            const exit = exits.receive(): {
+                const Exit {
+                    Stopped
+                    Reason
+                    Write as writing
+                    Port as port
+                    Size
+                    Value as value
+                    Mmio
+                    Address
+                    Backdoor
+                    Rax
+                    Rbx
+                    Rcx
+                    Rdx
+                    Answer as reply
+                } = exit
+                const offset = u64.From(port) - 1016
+                var answer = Answer { Value = 0 Rbx = 0 Rcx = 0 Rdx = 0 }
+                if writing {
+                    serial.Write(offset, narrow8(value), monotonicMicroseconds())
+                } else {
+                    answer.Value = u64.From(serial.Read(offset))
+                }
+                if serial.Pending() != line {
+                    line = serial.Pending()
+                    machine.Line(4, line)
+                }
+                const answered = reply.send(answer)
+                discard answered
+            }
+            timeout serialWait(serial.Busy(monotonicMicroseconds())): {}
+            else error: {
+                discard error
+                serial.Flush()
+                FreeBlock(scratch)
+                return
+            }
+        }
+    }
+}
+
+fn serialByteMicroseconds() u64 {
+    16
+}
+
+fn serialWait(busy u64) u64 {
+    if busy == 0 || busy > 16000 return 16000000
+    busy * 1000
+}
+
+fn takeTyped(&serial Serial, scratch Block) bool {
+    if !readable(0) return true
+    var got isize = 0
+    // SAFETY: the scratch block holds 4096 bytes.
+    unsafe {
+        got = syscall("read", 0, scratch.base, 4096)
+    }
+    if got == -4 || got == -11 return true
+    if got <= 0 return false
+    var at u64 = 0
+    while at < wordOf(got) {
+        serial.Receive(scratch.Peek8(at))
+        at += 1
+    }
+    true
+}
+
 fn NewSerial() Serial {
     Serial {
         ier = 0
@@ -171,6 +306,10 @@ fn NewSerial() Serial {
         dlm = 0
         fcr = 0
         thrPending = false
+        sending = false
+        burstStart = 0
+        burstBytes = 0
+        drained = 0
         input = NewBlock(65536)
         inHead = 0
         inCount = 0

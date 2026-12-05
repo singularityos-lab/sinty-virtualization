@@ -44,3 +44,6 @@
 (allow sinty_tasks block_device (lnk_file (read)))
 (allow sinty_tasks sinty_inbox_block_device (blk_file (open read getattr)))
 (allow system_server sinty_inbox_block_device (blk_file (read getattr)))
+(allow sinty_tasks input_service (service_manager (find)))
+(allow sinty_tasks uimode_service (service_manager (find)))
+(allow sinty_tasks overlay_service (service_manager (find)))

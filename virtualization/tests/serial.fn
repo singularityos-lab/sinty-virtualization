@@ -1,0 +1,77 @@
+package virtualization
+
+test "the transmitter is empty again only once the bytes have left" {
+    var serial = NewSerial()
+    serial.Write(1, 2, 0)
+    expect(serial.Pending())
+    expect(serial.Read(2) == 2)
+    expect(!serial.Pending())
+    serial.Write(0, 65, 100)
+    serial.Write(0, 66, 100)
+    expect(serial.Busy(100) == 2 * serialByteMicroseconds())
+    serial.Pass(100 + serialByteMicroseconds())
+    expect(!serial.Pending())
+    serial.Pass(100 + 2 * serialByteMicroseconds())
+    expect(serial.Pending())
+    expect(serial.Busy(100 + 2 * serialByteMicroseconds()) == 0)
+}
+
+test "a byte written to an idle line empties the holding register at once" {
+    var serial = NewSerial()
+    serial.Write(1, 2, 0)
+    expect(serial.Read(2) == 2)
+    serial.Write(0, 65, 10)
+    expect(serial.Pending())
+}
+
+test "asking for the interrupt answers at once, the holding register being empty" {
+    var serial = NewSerial()
+    serial.Write(0, 65, 0)
+    serial.Write(0, 66, 0)
+    serial.Write(1, 2, 1)
+    expect(serial.Pending())
+}
+
+test "bytes written after the interrupt wait for the line to be idle" {
+    var serial = NewSerial()
+    serial.Write(1, 2, 0)
+    expect(serial.Read(2) == 2)
+    serial.Write(0, 65, 0)
+    serial.Write(0, 66, 0)
+    expect(!serial.Pending())
+    serial.Pass(2 * serialByteMicroseconds())
+    expect(serial.Pending())
+}
+
+test "a burst the guest wrote slowly keeps the line busy as long again" {
+    var serial = NewSerial()
+    serial.Write(1, 2, 0)
+    expect(serial.Read(2) == 2)
+    serial.Write(0, 65, 0)
+    serial.Write(0, 66, 1000)
+    expect(serial.Busy(1000) == 1000)
+    serial.Pass(1999)
+    expect(!serial.Pending())
+    serial.Pass(2000)
+    expect(serial.Pending())
+}
+
+test "the 64-byte FIFO is chosen only with the divisor latch open" {
+    var serial = NewSerial()
+    serial.Write(3, 0, 0)
+    serial.Write(2, 33, 0)
+    expect((serial.Read(2) & 224) == 192)
+    serial.Write(2, 0, 0)
+    serial.Write(3, 128, 0)
+    serial.Write(2, 33, 0)
+    expect((serial.Read(2) & 224) == 224)
+    serial.Write(2, 1, 0)
+    serial.Write(3, 0, 0)
+    expect((serial.Read(2) & 224) == 192)
+    serial.Write(3, 131, 0)
+    serial.Write(2, 161, 0)
+    serial.Write(3, 3, 0)
+    expect((serial.Read(2) & 224) == 224)
+    serial.Write(2, 161, 0)
+    expect((serial.Read(2) & 224) == 224)
+}

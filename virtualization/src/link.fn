@@ -85,6 +85,10 @@ fn linkAllowMicrophone() u32 {
     24
 }
 
+fn linkTheme() u32 {
+    25
+}
+
 // The smallest and the largest side a program may ask a head to take.
 fn headLeast() u32 {
     240
@@ -202,9 +206,9 @@ fn noLinkBuffer() LinkBuffer {
 // then the guest keeps every buffer of the earlier scene.
 //
 // The program sends POINTER with a position in the head's pixels and the
-// buttons held, SCROLL with wheel steps, positive downwards, KEY with a
-// Linux key code and 1 for pressed, CLOSE_REQUEST when its window is
-// closed, DONE, LAUNCH with the length of the package of an app to
+// buttons held, left, middle and right in bits 0 to 2, SCROLL with wheel
+// steps, positive downwards, KEY with a Linux key code and 1 for pressed,
+// CLOSE_REQUEST when its window is closed, DONE, LAUNCH with the length of the package of an app to
 // start in a window of its own, the package following padded to whole
 // words, and INSTALL with the descriptor of an Android package the user
 // chose to install. The machine answers INSTALLED with 1 when the guest
@@ -840,6 +844,19 @@ struct Link {
             self.answers.Enqueue(self.partial.Peek32(at + 8) == 1)
             return linkRecord()
         }
+        if kind == linkTheme() {
+            self.commands.Enqueue(TaskMessage {
+                Kind = taskTheme()
+                Task = 0
+                X = signed32Of(self.partial.Peek32(at + 8) & 16777215)
+                Y = 1 if self.partial.Peek32(at + 12) == 1 else 0
+                Width = 0
+                Height = 0
+                Flags = 0
+                Text = ""
+            })
+            return linkRecord()
+        }
         if self.HasHead(head) {
             self.runHead(at, head, &devices)
         }
@@ -932,24 +949,35 @@ struct Link {
         size
     }
 
+    fn placeOn(self, head u32, x u32, y u32) PointerPlace {
+        const index = usize.From(head)
+        PointerPlace {
+            Head = head
+            X = x
+            Y = y
+            Width = self.heads[index].width
+            Height = self.heads[index].height
+        }
+    }
+
     fn runHead(&self, at u64, head u32, &devices Devices) void {
         const kind = self.partial.Peek32(at)
         const index = usize.From(head)
         if kind == linkPointer() {
             const x = screenScaled(u64.From(self.partial.Peek32(at + 8)), self.heads[index].width)
             const y = screenScaled(u64.From(self.partial.Peek32(at + 12)), self.heads[index].height)
-            const buttons = self.partial.Peek32(at + 16)
+            const buttons = machineButtons(self.partial.Peek32(at + 16))
             self.heads[index].x = x
             self.heads[index].y = y
             self.heads[index].buttons = buttons
-            devices.Pointer(head, x, y, 0, 0, buttons, 0)
+            devices.Pointer(self.placeOn(head, x, y), 0, 0, buttons, 0)
             return
         }
         if kind == linkScroll() {
             const steps = signed32Of(self.partial.Peek32(at + 8))
             const x = self.heads[index].x
             const y = self.heads[index].y
-            devices.Pointer(head, x, y, 0, 0, self.heads[index].buttons, steps)
+            devices.Pointer(self.placeOn(head, x, y), 0, 0, self.heads[index].buttons, steps)
             return
         }
         if kind == linkKey() {
@@ -1085,4 +1113,10 @@ fn sameBlock(a Block, b Block, size u64) bool {
 
 fn complain(message String) void {
     discard io.WriteStderrText("sinty-virtualization: " + message + "\n")
+}
+
+// The buttons of a POINTER, left, middle and right in bits 0 to 2, in the
+// machine's order: left, right and middle.
+fn machineButtons(held u32) u32 {
+    (held & 1) | (held & 2) * 2 | (held & 4) / 2
 }

@@ -115,6 +115,12 @@ replace vendor /etc/permissions sinty-microvm.xml "$work/features.xml" u:object_
 } > "$work/ports.xml"
 replace vendor /etc input-port-associations.xml "$work/ports.xml" u:object_r:vendor_configs_file:s0 0100644
 
+cat > "$work/graphics.rc" <<EOF
+on early-init && property:ro.boot.gpu=vkms
+    setprop ro.vendor.graphics \${ro.boot.graphics:-swiftshader}
+EOF
+replace vendor /etc/init sinty-graphics.rc "$work/graphics.rc" u:object_r:vendor_configs_file:s0 0100644
+
 if [ -n "$composer" ]; then
     service=android.hardware.composer.hwc3-service.sinty
     replace vendor /bin/hw $service "$composer" u:object_r:hal_graphics_composer_default_exec:s0 0100755 2000

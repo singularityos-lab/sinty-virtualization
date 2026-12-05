@@ -232,3 +232,15 @@ fn deliver(card i32, data bytes.Bytes) bool {
     }
     false
 }
+
+fn dumpService() u32 {
+    7
+}
+
+fn dumpPiece() u32 {
+    8
+}
+
+fn dumpEnd() u32 {
+    9
+}

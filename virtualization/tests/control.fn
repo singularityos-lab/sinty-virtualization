@@ -1,0 +1,83 @@
+package virtualization
+
+import linux
+import std.collections
+import std.fs
+import std.text
+
+fn controlAt(directory String) Control {
+    match fs.RemoveTree(directory, 16, 4) {
+        Ok: {}
+        Err(problem): {}
+    }
+    match linux.MakeDirectory("testdata", 448) {
+        Ok: {}
+        Err(error): {}
+    }
+    linux.MakeDirectory(directory, 448) else {
+        panic("cannot make the directory")
+    }
+    Control {
+        directory = text.Copy(directory)
+        width = 0
+        height = 0
+        order = PixelOrder.Xrgb
+        checked = 0
+        script = ""
+        at = 0
+        commands = collections.NewQueue<TaskMessage>()
+    }
+}
+
+fn dumpMessageOf(kind u32, said String) TaskMessage {
+    TaskMessage {
+        Kind = kind
+        Task = 0
+        X = 0
+        Y = 0
+        Width = 0
+        Height = 0
+        Flags = 0
+        Text = text.Copy(said)
+    }
+}
+
+test "a dump asks the guest for the service and its words" {
+    var control = controlAt("testdata/control-ask")
+    control.command("dump input --verbose")
+    match control.TakeCommand() {
+        Some(message): {
+            expect(message.Kind == taskDump())
+            expect(message.Text == "input --verbose")
+        }
+        None: expect(false)
+    }
+}
+
+test "the pieces of a dump are written whole once it ends" {
+    const control = controlAt("testdata/control-dump")
+    control.Record(dumpMessageOf(taskDumpPiece(), "INPUT MANAGER"))
+    match linux.Status("testdata/control-dump/dump.txt") {
+        Ok(found): expect(false)
+        Err(error): {}
+    }
+    control.Record(dumpMessageOf(taskDumpPiece(), " (dumpsys input)\n"))
+    control.Record(dumpMessageOf(taskDumpEnd(), ""))
+    const read = fs.ReadTextSync("testdata/control-dump/dump.txt", 4096) else {
+        panic("no dump")
+    }
+    expect(read == "INPUT MANAGER (dumpsys input)\n")
+}
+
+test "a theme passes the color and the scheme to the guest" {
+    var control = controlAt("testdata/control-ask")
+    control.command("theme 3507428 1")
+    match control.TakeCommand() {
+        Some(message): {
+            expect(message.Kind == taskTheme())
+            expect(message.X == 3507428)
+            expect(message.Y == 1)
+        }
+        None: expect(false)
+    }
+}

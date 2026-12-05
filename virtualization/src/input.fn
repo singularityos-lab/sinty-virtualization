@@ -1,13 +1,19 @@
 package virtualization
 
-// Input from the host for the Sinty input device: a contact on the
-// screen or on head `Head`, with `X` and `Y` from 0 to 65535, or a key by
-// its Linux code.
+// Input from the host for the Sinty input device: the pointer over the
+// screen or over head `Head`, `Width` by `Height` pixels, with `X` and `Y`
+// from 0 to 65535, the buttons held in `Buttons` (left, right and middle
+// in bits 0 to 2) and the wheel turned by `Wheel` notches, positive
+// towards the user; or a key by its Linux code.
 struct InputReport {
-    Touch bool
+    Pointer bool
     Head u32
     X u32
     Y u32
+    Width u32
+    Height u32
+    Buttons u32
+    Wheel i32
     Down bool
     Key u32
 }
@@ -18,6 +24,18 @@ fn inputDeviceTouch() u64 {
 
 fn inputDeviceKeyboard() u64 {
     1
+}
+
+fn inputDeviceMouse() u64 {
+    9
+}
+
+fn inputFeatureMouse() u32 {
+    8
+}
+
+fn inputFarAway() u32 {
+    4294901761
 }
 
 // The device a contact on head `head` comes from.
@@ -31,18 +49,25 @@ fn inputBacklogLimit() u64 {
 }
 
 // The Sinty input device, the same on every architecture: a direct
-// multi-touch screen, a keyboard and a direct multi-touch screen for
-// every head of the display but the first. The driver gives it a ring of
-// 8-byte entries in guest memory; each entry holds the device, the Linux
-// event type, code and value, so the driver hands it to its input layer
-// as is. Device 0 is the screen's touchscreen, 1 the keyboard, 1 + n the
-// touchscreen of head n.
+// multi-touch screen, a keyboard, a direct multi-touch screen for every
+// head of the display but the first and a mouse for every head. The
+// driver gives it a ring of 8-byte entries in guest memory; each entry
+// holds the device, the Linux event type, code and value, so the driver
+// hands it to its input layer as is. Device 0 is the screen's
+// touchscreen, 1 the keyboard, 1 + n the touchscreen of head n and 9 + n
+// the mouse of head n.
 //
 // Registers, 32 bits each: 0 version, 4 features (bit 0 touchscreen,
-// bit 1 keyboard, bit 2 touchscreens for the heads), 8 and 12 ring
-// address, 16 ring entries, 20 control (bit 0 enabled), 24 producer, 28
-// consumer, 32 status (bit 0 events written, cleared by reading), 36
-// touch slots, 40 heads with a touchscreen, the screen included.
+// bit 1 keyboard, bit 2 touchscreens for the heads, bit 3 mice for the
+// heads), 8 and 12 ring address, 16 ring entries, 20 control (bit 0
+// enabled), 24 producer, 28 consumer, 32 status (bit 0 events written,
+// cleared by reading), 36 touch slots, 40 heads with a touchscreen, the
+// screen included, 44 the features the driver took up.
+//
+// A driver that took up the mice gets the pointer as a mouse: it first
+// goes far up and left, where the guest stops it in the corner, then
+// moves by whole pixels, so the guest's pointer lands where the host's
+// is. Any other driver gets a contact while the left button is held.
 struct SintyInput {
     ram Ram
     machine Machine
@@ -55,7 +80,14 @@ struct SintyInput {
     status u32
     asserted bool
     touching [8]bool
+    touchHead u32
     contact u32
+    accepted u32
+    placed [8]bool
+    mouseX [8]i64
+    mouseY [8]i64
+    mouseButtons [8]u32
+    mouseSize [8]u64
     backlog Block
     first u64
     count u64
@@ -63,7 +95,7 @@ struct SintyInput {
     fn Read(&self, offset u64, size u64) u64 {
         discard size
         if offset == 0 return 1
-        if offset == 4 return 7
+        if offset == 4 return 15
         if offset == 8 return u64.From(lowHalf(self.ring))
         if offset == 12 return u64.From(highHalf(self.ring))
         if offset == 16 return u64.From(self.entries)
@@ -72,6 +104,7 @@ struct SintyInput {
         if offset == 28 return u64.From(self.consumer)
         if offset == 36 return 10
         if offset == 40 return u64.From(displayHeads())
+        if offset == 44 return u64.From(self.accepted)
         if offset != 32 return 0
         const value = u64.From(self.status)
         self.status = 0
@@ -101,6 +134,10 @@ struct SintyInput {
         if offset == 28 {
             self.consumer = word
             self.Flush()
+            return
+        }
+        if offset == 44 {
+            self.accepted = word & 15
         }
     }
 
@@ -109,42 +146,104 @@ struct SintyInput {
         self.producer = 0
         self.consumer = 0
         self.status = 0
+        self.placed = [false, false, false, false, false, false, false, false]
         self.Signal()
     }
 
-    // Turns a report into events: a contact becomes slot 0 with a new
-    // tracking id when it starts, its position while it lasts and -1 when
-    // it ends; a key becomes a press and a release.
+    // Turns a report into events: a key becomes a press and a release,
+    // the pointer a mouse or a contact.
     fn Report(&self, report InputReport) void {
-        if !report.Touch {
+        if !report.Pointer {
             self.push(inputDeviceKeyboard(), 1, report.Key, 1 if report.Down else 0)
             self.push(inputDeviceKeyboard(), 0, 0, 0)
             self.Flush()
             return
         }
         if report.Head >= displayHeads() return
+        if (self.accepted & inputFeatureMouse()) != 0 {
+            self.mouse(report)
+            return
+        }
+        const down = (report.Buttons & 1) != 0
+        if !down && !self.touching[usize.From(self.touchHead)] return
+        if !self.touching[usize.From(self.touchHead)] {
+            self.touchHead = report.Head
+        }
+        self.touch(self.touchHead, report.X, report.Y, down)
+    }
+
+    // Moves the mouse of the report's head to the report's pixel, then
+    // presses or releases the buttons that changed and turns the wheel.
+    fn mouse(&self, report InputReport) void {
         const head = usize.From(report.Head)
-        if !self.touching[head] && !report.Down return
-        const touch = touchDeviceOf(report.Head)
-        if report.Down && !self.touching[head] {
+        const device = inputDeviceMouse() + u64.From(report.Head)
+        const size = u64.From(report.Width) * 65536 + u64.From(report.Height)
+        if !self.placed[head] || self.mouseSize[head] != size {
+            self.push(device, 2, 0, inputFarAway())
+            self.push(device, 2, 1, inputFarAway())
+            self.push(device, 0, 0, 0)
+            self.placed[head] = true
+            self.mouseSize[head] = size
+            self.mouseX[head] = 0
+            self.mouseY[head] = 0
+        }
+        const before = self.count
+        const x = pixelOf(report.X, report.Width)
+        const y = pixelOf(report.Y, report.Height)
+        if x != self.mouseX[head] {
+            self.push(device, 2, 0, wordOfSigned(x - self.mouseX[head]))
+        }
+        if y != self.mouseY[head] {
+            self.push(device, 2, 1, wordOfSigned(y - self.mouseY[head]))
+        }
+        self.mouseX[head] = x
+        self.mouseY[head] = y
+        const changed = (report.Buttons ^ self.mouseButtons[head]) & 7
+        var button u32 = 0
+        while button < 3 {
+            const bit u32 = 1 << button
+            if (changed & bit) != 0 {
+                self.push(device, 1, 272 + button, 1 if (report.Buttons & bit) != 0 else 0)
+            }
+            button += 1
+        }
+        self.mouseButtons[head] = report.Buttons & 7
+        if report.Wheel != 0 {
+            const notches = i64.From(0 - report.Wheel)
+            self.push(device, 2, 8, wordOfSigned(notches))
+            self.push(device, 2, 11, wordOfSigned(notches * 120))
+        }
+        if self.count != before {
+            self.push(device, 0, 0, 0)
+        }
+        self.Flush()
+    }
+
+    // A contact becomes slot 0 with a new tracking id when it starts, its
+    // position while it lasts and -1 when it ends.
+    fn touch(&self, at u32, x u32, y u32, down bool) void {
+        const head = usize.From(at)
+        if !self.touching[head] && !down return
+        const touch = touchDeviceOf(at)
+        if down && !self.touching[head] {
             self.contact = (self.contact + 1) % 65536
             self.push(touch, 3, 47, 0)
             self.push(touch, 3, 57, self.contact)
             self.push(touch, 1, 330, 1)
         }
-        if report.Down {
-            self.push(touch, 3, 53, report.X)
-            self.push(touch, 3, 54, report.Y)
-            self.push(touch, 3, 0, report.X)
-            self.push(touch, 3, 1, report.Y)
+        if down {
+            self.push(touch, 3, 53, x)
+            self.push(touch, 3, 54, y)
+            self.push(touch, 3, 0, x)
+            self.push(touch, 3, 1, y)
         }
-        if !report.Down {
+        if !down {
             self.push(touch, 3, 47, 0)
             self.push(touch, 3, 57, 4294967295)
             self.push(touch, 1, 330, 0)
         }
         self.push(touch, 0, 0, 0)
-        self.touching[head] = report.Down
+        self.touching[head] = down
         self.Flush()
     }
 
@@ -188,6 +287,23 @@ struct SintyInput {
     }
 }
 
+// The pixel at `position`, from 0 to 65535, across `size` pixels.
+fn pixelOf(position u32, size u32) i64 {
+    if size < 2 return 0
+    const pixel = i64.From((u64.From(position) * u64.From(size - 1) + 32767) / 65535) else {
+        return 0
+    }
+    pixel
+}
+
+// The 32 bits of a signed value as the ring stores it.
+fn wordOfSigned(value i64) u32 {
+    const shifted = u64.From(value + 4294967296) else {
+        return 0
+    }
+    narrow32(shifted % 4294967296)
+}
+
 // How many ring entries the driver has not consumed yet, with both
 // counters wrapping at 32 bits.
 fn inputInFlight(producer u32, consumer u32) u64 {
@@ -207,7 +323,14 @@ fn NewSintyInput(machine Machine, ram Ram, line u32) SintyInput {
         status = 0
         asserted = false
         touching = [false, false, false, false, false, false, false, false]
+        touchHead = 0
         contact = 0
+        accepted = 0
+        placed = [false, false, false, false, false, false, false, false]
+        mouseX = [0, 0, 0, 0, 0, 0, 0, 0]
+        mouseY = [0, 0, 0, 0, 0, 0, 0, 0]
+        mouseButtons = [0, 0, 0, 0, 0, 0, 0, 0]
+        mouseSize = [0, 0, 0, 0, 0, 0, 0, 0]
         backlog = NewBlock(inputBacklogLimit() * 8)
         first = 0
         count = 0

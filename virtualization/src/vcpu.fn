@@ -67,10 +67,10 @@ fn stopReason(reason u32, area Block) String {
 }
 
 // Runs one vCPU on the thread of its task. Accesses to the PCI bus,
-// through its configuration ports or memory, go to `buses`; other port
-// accesses go to the device model through `exits`. Each waits for its
-// answer; everything else stays in the kernel.
-task runVcpu(vcpu Vcpu, $exits Sender<Exit>, $buses Sender<Exit>) void {
+// through its configuration ports or memory, go to `buses`, those to the
+// UART to `serials`; other port accesses go to the device model through
+// `exits`. Each waits for its answer; everything else stays in the kernel.
+task runVcpu(vcpu Vcpu, $exits Sender<Exit>, $buses Sender<Exit>, $serials Sender<Exit>) void {
     const Channel {
         sender as answers
         receiver as replies
@@ -129,6 +129,9 @@ task runVcpu(vcpu Vcpu, $exits Sender<Exit>, $buses Sender<Exit>) void {
             var target = exits.clone()
             if access.bus {
                 target = buses.clone()
+            }
+            if !access.mmio && access.port >= 1016 && access.port <= 1023 {
+                target = serials.clone()
             }
             const sent = target.send($exit)
             match sent {

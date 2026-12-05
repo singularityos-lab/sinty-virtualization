@@ -406,7 +406,8 @@ fn takesDisplay(code u32) bool {
 }
 
 fn answersZero(code u32) bool {
-    code == 6 || code == 10 || code == 18 || code == 20 || code == 25 || code == 48
+    code == 6 || code == 10 || code == 18 || code == 20 || code == 21 || code == 25 ||
+        code == 48
 }
 
 fn isSetter(code u32) bool {

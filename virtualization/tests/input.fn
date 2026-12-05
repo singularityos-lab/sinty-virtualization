@@ -1,0 +1,97 @@
+package virtualization
+
+fn testInput(ram Ram, features u64) SintyInput {
+    const machine = Machine { system = -1 vm = -1 runSize = 0 arm = false }
+    var input = NewSintyInput(machine, ram, 17)
+    input.Write(44, 4, features)
+    input.Write(8, 4, 4096)
+    input.Write(12, 4, 0)
+    input.Write(16, 4, 64)
+    input.Write(20, 4, 1)
+    input
+}
+
+fn inputRam() Ram {
+    Ram { low = NewBlock(1048576) high = emptyBlock() highStart = 4294967296 descriptor = 0 - 1 }
+}
+
+fn pointerReport(head u32, x u32, y u32, buttons u32, wheel i32) InputReport {
+    InputReport {
+        Pointer = true
+        Head = head
+        X = x
+        Y = y
+        Width = 101
+        Height = 51
+        Buttons = buttons
+        Wheel = wheel
+        Down = false
+        Key = 0
+    }
+}
+
+// Returns entry `index` of the ring as device, type, code and value.
+fn entryOf(ram Ram, index u64) [4]u64 {
+    const entry = ram.Read64(4096 + index * 8)
+    [entry % 256, entry / 256 % 256, entry / 65536 % 65536, entry / 4294967296]
+}
+
+fn expectEntry(ram Ram, index u64, device u64, kind u64, code u64, value u64) void {
+    const entry = entryOf(ram, index)
+    expect(entry[0] == device)
+    expect(entry[1] == kind)
+    expect(entry[2] == code)
+    expect(entry[3] == value)
+}
+
+test "a driver without mice gets a contact while the left button is held" {
+    const ram = inputRam()
+    var input = testInput(ram, 7)
+    input.Report(pointerReport(0, 100, 200, 0, 0))
+    expect(input.Read(24, 4) == 0)
+    input.Report(pointerReport(0, 100, 200, 1, 0))
+    expectEntry(ram, 0, 0, 3, 47, 0)
+    expectEntry(ram, 2, 0, 1, 330, 1)
+    expectEntry(ram, 3, 0, 3, 53, 100)
+    input.Report(pointerReport(2, 300, 200, 0, 0))
+    expectEntry(ram, 8, 0, 3, 47, 0)
+    expectEntry(ram, 9, 0, 3, 57, 4294967295)
+}
+
+test "the mouse goes to the corner first, then moves by whole pixels" {
+    const ram = inputRam()
+    var input = testInput(ram, 15)
+    input.Report(pointerReport(1, 32768, 65535, 0, 0))
+    expectEntry(ram, 0, 10, 2, 0, 4294901761)
+    expectEntry(ram, 1, 10, 2, 1, 4294901761)
+    expectEntry(ram, 2, 10, 0, 0, 0)
+    expectEntry(ram, 3, 10, 2, 0, 50)
+    expectEntry(ram, 4, 10, 2, 1, 50)
+    expectEntry(ram, 5, 10, 0, 0, 0)
+    input.Report(pointerReport(1, 0, 65535, 0, 0))
+    expectEntry(ram, 6, 10, 2, 0, 4294967246)
+    expectEntry(ram, 7, 10, 0, 0, 0)
+    expect(input.Read(24, 4) == 8)
+}
+
+test "mouse buttons and the wheel come as they change" {
+    const ram = inputRam()
+    var input = testInput(ram, 15)
+    input.Report(pointerReport(0, 0, 0, 0, 0))
+    input.Report(pointerReport(0, 0, 0, 3, 0))
+    expectEntry(ram, 3, 9, 1, 272, 1)
+    expectEntry(ram, 4, 9, 1, 273, 1)
+    expectEntry(ram, 5, 9, 0, 0, 0)
+    input.Report(pointerReport(0, 0, 0, 2, 1))
+    expectEntry(ram, 6, 9, 1, 272, 0)
+    expectEntry(ram, 7, 9, 2, 8, 4294967295)
+    expectEntry(ram, 8, 9, 2, 11, 4294967176)
+    expectEntry(ram, 9, 9, 0, 0, 0)
+}
+
+test "a link pointer's middle and right buttons swap into the machine's order" {
+    expect(machineButtons(1) == 1)
+    expect(machineButtons(2) == 4)
+    expect(machineButtons(4) == 2)
+    expect(machineButtons(7) == 7)
+}

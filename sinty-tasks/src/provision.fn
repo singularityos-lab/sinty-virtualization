@@ -89,16 +89,56 @@ fn dismissKeyguard(&process binder.Process, &listener Listener) bool {
     }
 }
 
+fn setWindowingModeCall() u32 {
+    101
+}
+
+fn fullscreen() i32 {
+    1
+}
+
+// Shows the guest's own display full screen, whatever an earlier start
+// left in the window manager's saved settings: every app gets a display
+// of its own, so the first one only holds the home screen.
+fn fullscreenHome(&process binder.Process, &listener Listener) bool {
+    match awaitService(&process, &listener, "window") {
+        Some(window): {
+            var parcel = binder.NewParcel()
+            parcel.InterfaceToken(windowDescriptor())
+            parcel.Int32(0)
+            parcel.Int32(fullscreen())
+            const what = "setWindowingMode"
+            const done = invoke(&process, &listener, window, setWindowingModeCall(), parcel, what)
+            discard process.Forget(window)
+            done
+        }
+        None: false
+    }
+}
+
+// Makes the guest's mouse move by exactly the pixels it is given: no
+// acceleration and the lowest speed, whose gain is one. The host's
+// pointer is the one that accelerates; the guest's only follows it.
+fn followHostPointer(&process binder.Process, &listener Listener) bool {
+    const flat = ["put", "system", "mouse_pointer_acceleration_enabled", "0"]
+    const speed = ["put", "system", "pointer_speed", "-7"]
+    const unaccelerated = whenReady(&process, &listener, "settings", flat)
+    const slowest = whenReady(&process, &listener, "settings", speed)
+    unaccelerated && slowest
+}
+
 // Marks the guest as set up and turns its own lock screen off: it has no
 // first-run setup and no lock of its own, the host does both.
 fn provision(&process binder.Process, &listener Listener) void {
+    const home = fullscreenHome(&process, &listener)
     const global = ["put", "global", "device_provisioned", "1"]
     const secure = ["put", "secure", "user_setup_complete", "1"]
     const provisioned = whenReady(&process, &listener, "settings", global)
     const completed = whenReady(&process, &listener, "settings", secure)
     const unlocked = disableLockScreen(&process, &listener)
     const dismissed = dismissKeyguard(&process, &listener)
-    if provisioned && completed && unlocked && dismissed {
+    const following = followHostPointer(&process, &listener)
+    if home && provisioned && completed && unlocked && dismissed && following {
         Log("the guest is set up")
     }
 }

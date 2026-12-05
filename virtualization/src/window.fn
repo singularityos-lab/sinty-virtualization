@@ -537,7 +537,8 @@ struct Window {
         }
         const x = scaledPosition(f64.From(opened.x) + self.lastX, width)
         const y = scaledPosition(f64.From(opened.y) + self.lastY, height)
-        devices.Pointer(opened.head, x, y, dx, dy, self.buttons, wheel)
+        const place = PointerPlace { Head = opened.head X = x Y = y Width = width Height = height }
+        devices.Pointer(place, dx, dy, self.buttons, wheel)
     }
 
     fn keyboardEvent(&self, event wayland.Event, &devices Devices) void {

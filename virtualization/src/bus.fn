@@ -2,20 +2,15 @@ package virtualization
 
 // The legacy port space of a PC and the devices on it.
 struct Devices {
-    serial Serial
     ps2 Ps2
     rtc Rtc
-    serialLine bool
     pointer VmMouse
     sintyInput bool
-    touching bool
-    touchHead u32
     reports Block
     firstReport u64
     reportCount u64
 
     fn In(&self, port u64, size u64) u32 {
-        if port >= 1016 && port <= 1023 return u32.From(self.serial.Read(port - 1016))
         if port == 96 || port == 100 return u32.From(self.ps2.Read(port))
         if port == 112 || port == 113 return u32.From(self.rtc.Read(port))
         if port == 146 return 2
@@ -24,10 +19,6 @@ struct Devices {
 
     fn Out(&self, port u64, size u64, value u32) void {
         const low = narrow8(u64.From(value))
-        if port >= 1016 && port <= 1023 {
-            self.serial.Write(port - 1016, low)
-            return
-        }
         if port == 96 || port == 100 {
             self.ps2.Write(port, low)
             return
@@ -38,26 +29,24 @@ struct Devices {
         }
     }
 
-    // Moves the pointer: to `x` and `y`, from 0 to 65535 across the
-    // screen, when the guest reads absolute positions, or else by `dx`
-    // and `dy` pixels. `buttons` holds left, right and middle in bits 0 to
-    // 2. With the Sinty input device the left button is a contact on the
-    // touchscreen of head `head`, 0 being the screen; a contact stays on
-    // the head it started on.
-    fn Pointer(&self, head u32, x u32, y u32, dx i32, dy i32, buttons u32, wheel i32) void {
+    // Moves the pointer: to `place`, from 0 to 65535 across the screen or
+    // the head it names, when the guest reads absolute positions, or else
+    // by `dx` and `dy` pixels. `buttons` holds left, right and middle in
+    // bits 0 to 2.
+    fn Pointer(&self, place PointerPlace, dx i32, dy i32, buttons u32, wheel i32) void {
+        const x = place.X
+        const y = place.Y
         if self.sintyInput {
-            const down = (buttons & 1) != 0
-            if !down && !self.touching return
-            if !self.touching {
-                self.touchHead = head
-            }
-            self.touching = down
             self.queue(InputReport {
-                Touch = true
-                Head = self.touchHead
+                Pointer = true
+                Head = place.Head
                 X = x
                 Y = y
-                Down = down
+                Width = place.Width
+                Height = place.Height
+                Buttons = buttons
+                Wheel = wheel
+                Down = false
                 Key = 0
             })
             return
@@ -85,12 +74,16 @@ struct Devices {
             self.reportCount -= 1
         }
         const at = (self.firstReport + self.reportCount) % reportLimit() * reportBytes()
-        self.reports.Poke32(at + 20, report.Head)
-        self.reports.Poke32(at, 1 if report.Touch else 0)
+        self.reports.Poke32(at, 1 if report.Pointer else 0)
         self.reports.Poke32(at + 4, report.X)
         self.reports.Poke32(at + 8, report.Y)
         self.reports.Poke32(at + 12, 1 if report.Down else 0)
         self.reports.Poke32(at + 16, report.Key)
+        self.reports.Poke32(at + 20, report.Head)
+        self.reports.Poke32(at + 24, report.Width)
+        self.reports.Poke32(at + 28, report.Height)
+        self.reports.Poke32(at + 32, report.Buttons)
+        self.reports.Poke32(at + 36, wordOfSigned(i64.From(report.Wheel)))
         self.reportCount += 1
     }
 
@@ -101,10 +94,14 @@ struct Devices {
         self.firstReport = (self.firstReport + 1) % reportLimit()
         self.reportCount -= 1
         .Some(InputReport {
-            Touch = self.reports.Peek32(at) != 0
+            Pointer = self.reports.Peek32(at) != 0
             Head = self.reports.Peek32(at + 20)
             X = self.reports.Peek32(at + 4)
             Y = self.reports.Peek32(at + 8)
+            Width = self.reports.Peek32(at + 24)
+            Height = self.reports.Peek32(at + 28)
+            Buttons = self.reports.Peek32(at + 32)
+            Wheel = signed32Of(self.reports.Peek32(at + 36))
             Down = self.reports.Peek32(at + 12) != 0
             Key = self.reports.Peek32(at + 16)
         })
@@ -113,7 +110,18 @@ struct Devices {
     // Presses or releases a key by its Linux input code.
     fn Key(&self, key u32, pressed bool) void {
         if self.sintyInput {
-            self.queue(InputReport { Touch = false Head = 0 X = 0 Y = 0 Down = pressed Key = key })
+            self.queue(InputReport {
+                Pointer = false
+                Head = 0
+                X = 0
+                Y = 0
+                Width = 0
+                Height = 0
+                Buttons = 0
+                Wheel = 0
+                Down = pressed
+                Key = key
+            })
             return
         }
         const scan = ScanCodeOf(key)
@@ -125,11 +133,6 @@ struct Devices {
     fn Signal(&self, machine Machine) void {
         if self.pointer.Deliver() {
             self.ps2.Motion(0, 0, 0, 0)
-        }
-        const serialWants = self.serial.Pending()
-        if serialWants != self.serialLine {
-            self.serialLine = serialWants
-            machine.Line(4, serialWants)
         }
         const lines = self.ps2.TakeLines()
         if (lines & 1) != 0 {
@@ -154,19 +157,25 @@ fn reportLimit() u64 {
 }
 
 fn reportBytes() u64 {
-    24
+    40
+}
+
+// Where the pointer is: on head `Head`, `Width` by `Height` pixels, 0
+// being the screen, at `X` and `Y` from 0 to 65535.
+struct PointerPlace {
+    Head u32
+    X u32
+    Y u32
+    Width u32
+    Height u32
 }
 
 fn NewDevices(sintyInput bool) Devices {
     Devices {
-        serial = NewSerial()
         ps2 = NewPs2()
         rtc = Rtc { index = 0 nmi = 0 }
-        serialLine = false
         pointer = NewVmMouse()
         sintyInput = sintyInput
-        touching = false
-        touchHead = 0
         reports = NewBlock(reportLimit() * reportBytes())
         firstReport = 0
         reportCount = 0

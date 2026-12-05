@@ -29,6 +29,7 @@ namespace Sinty.Windows {
             });
             ((Gtk.Widget) this).realize.connect (name_surface);
             session.notify["app-id"].connect (name_surface);
+            session.notify["top-color"].connect (() => band_color = session.top_color);
             display.grab_focus ();
         }
 

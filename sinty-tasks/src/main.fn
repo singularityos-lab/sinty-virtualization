@@ -78,6 +78,7 @@ struct Listener implements binder.Service {
     card i32
     manager u32
     heads Heads
+    theme u32
 
     fn Transact(
         &self,
@@ -270,12 +271,22 @@ fn obey(&process binder.Process, &listener Listener, command Message) void {
         Install(&process, &listener, command.X)
         return
     }
+    if command.Kind == dumpService() {
+        Dump(&process, &listener, command.Text)
+        return
+    }
+    if command.Kind == applyTheme() {
+        match u32.From(command.X) {
+            Ok(color): ApplyTheme(&process, &listener, color, command.Y == 1)
+            Err(error): {}
+        }
+        return
+    }
     if command.Kind != launchApp() return
     const head = u32.From(command.X) else error {
         return
     }
     if launch(&process, &listener, command.Text, head) return
-    if listener.heads.Holds(head) return
     listener.tell(headEmptied(), 0, head, "")
 }
 
@@ -354,7 +365,7 @@ fn main(args [String]) i32 {
         return 1
     }
     var process = opened
-    var listener = Listener { card = card manager = 0 heads = NewHeads() }
+    var listener = Listener { card = card manager = 0 heads = NewHeads() theme = 0 }
     const manager = connect(&process, &listener) else error {
         Log(error)
         return 2

@@ -1,0 +1,55 @@
+package sinty.tasks
+
+import binder
+import std.text
+
+fn applyTheme() u32 {
+    10
+}
+
+fn hexDigits() String {
+    "0123456789abcdef"
+}
+
+fn hexOf(color u32) String {
+    var out = ""
+    var shift u32 = 24
+    while shift > 0 {
+        shift -= 4
+        const digit = u64.From((color >> shift) & 15)
+        match text.Slice(hexDigits(), digit, digit + 1) {
+            Ok(one): {
+                out = out + one
+            }
+            Err(error): {}
+        }
+    }
+    out
+}
+
+fn paletteSetting(color u32) String {
+    const hex = hexOf(color)
+    "{\"android.theme.customization.system_palette\":\"" + hex +
+        "\",\"android.theme.customization.accent_color\":\"" + hex +
+        "\",\"android.theme.customization.color_source\":\"preset\"" +
+        ",\"android.theme.customization.theme_style\":\"TONAL_SPOT\"}"
+}
+
+fn themeKey(color u32, dark bool) u32 {
+    (color & 16777215) | (16777216 if dark else 0) | 33554432
+}
+
+fn ApplyTheme(&process binder.Process, &listener Listener, color u32, dark bool) void {
+    const key = themeKey(color, dark)
+    if listener.theme == key return
+    const palette = ["put", "secure", "theme_customization_overlay_packages", paletteSetting(color)]
+    const night = ["night", "yes" if dark else "no"]
+    const painted = whenReady(&process, &listener, "settings", palette)
+    const shaded = whenReady(&process, &listener, "uimode", night)
+    if painted && shaded {
+        listener.theme = key
+        Log("the guest follows the host theme #" + hexOf(color))
+        return
+    }
+    Log("the host theme did not reach the guest")
+}

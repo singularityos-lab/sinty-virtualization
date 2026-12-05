@@ -155,7 +155,7 @@ fn homeComponent(&process binder.Process, &listener Listener) String {
 // The times the bridge looks for the display of a head that was just
 // plugged in, a tenth of a second apart.
 fn displayTries() i32 {
-    50
+    200
 }
 
 // Returns the Android display that shows head `head`, waiting for it to
