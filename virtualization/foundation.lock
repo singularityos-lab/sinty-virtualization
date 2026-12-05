@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root virtualization 0.1.0
+root virtualization 0.1.1
 target linux
 package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
 package pulse 0.1.1 sha256:87fde8545c0994cacfac97712a5974307247659a3995626e7b59be6f982f1db8 registry foundation
