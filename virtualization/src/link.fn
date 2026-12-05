@@ -98,7 +98,7 @@ fn headMost() u32 {
     4096
 }
 
-// The longest package a program may ask to launch.
+// The longest app name a program may ask to launch.
 fn linkLongestName() u64 {
     256
 }
@@ -208,9 +208,9 @@ fn noLinkBuffer() LinkBuffer {
 // The program sends POINTER with a position in the head's pixels and the
 // buttons held, left, middle and right in bits 0 to 2, SCROLL with wheel
 // steps, positive downwards, KEY with a Linux key code and 1 for pressed,
-// CLOSE_REQUEST when its window is closed, DONE, LAUNCH with the length of the package of an app to
-// start in a window of its own, the package following padded to whole
-// words, and INSTALL with the descriptor of an Android package the user
+// CLOSE_REQUEST when its window is closed, DONE, LAUNCH with the length of the name of an app to
+// start in a window of its own, the name following padded to whole
+// words, and INSTALL with the descriptor of a file the user
 // chose to install. The machine answers INSTALLED with 1 when the guest
 // installed it and the length of what the guest said, which follows
 // padded to whole words. RESIZE asks for a head to take a new width and
@@ -224,7 +224,7 @@ fn noLinkBuffer() LinkBuffer {
 //
 // APPS passes a memory file listing the apps the user installed in the
 // guest, with their count and the file's size in two words, low first.
-// Each app takes a word with its length, then its package and its label,
+// Each app takes a word with its length, then its name and its label,
 // each ended by a zero byte, and its icon, padded to whole words. It is
 // sent again when the list changes and to a program that connects.
 struct Link {
@@ -866,10 +866,10 @@ struct Link {
     fn install(&self) void {
         match self.installer.Take() {
             Ok(size): {
-                say("the program asked to install a package of " + format.U64(size) + " bytes")
+                say("the program asked to install a file of " + format.U64(size) + " bytes")
                 const length = i32.From(size) else error {
                     self.installer.Finish()
-                    self.Installed(false, "the package is too large")
+                    self.Installed(false, "the file is too large")
                     return
                 }
                 self.commands.Enqueue(TaskMessage {
@@ -887,7 +887,7 @@ struct Link {
         }
     }
 
-    // Takes the inbox, the memory file of the disk packages go through.
+    // Takes the inbox, the memory file of the disk files go through.
     fn TakeInbox(&self, descriptor i32, size u64) void {
         if descriptor < 0 return
         match MapShared(descriptor, size) {
@@ -932,7 +932,7 @@ struct Link {
         const wanted = name.Text() else error {
             return size
         }
-        if !validPackage(wanted) {
+        if !validAppName(wanted) {
             complain("the program asked to launch " + wanted)
             return size
         }

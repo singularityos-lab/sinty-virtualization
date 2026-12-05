@@ -142,7 +142,7 @@ fn testLaunch(name String) own bytes.Bytes {
     made
 }
 
-test "a program asks for an app by its package" {
+test "a program asks for an app by its name" {
     const made = OpenLink(testLinkPath(), testNoRam()) else reason {
         expect(false)
         return
@@ -164,9 +164,9 @@ test "a program asks for an app by its package" {
         Some(command): expect(false)
         None: {}
     }
-    expect(validPackage("a.b_c.D9"))
-    expect(!validPackage("a..b"))
-    expect(!validPackage(".a"))
-    expect(!validPackage("a b"))
+    expect(validAppName("a.b_c.D9"))
+    expect(!validAppName("a..b"))
+    expect(!validAppName(".a"))
+    expect(!validAppName("a b"))
     link.Close()
 }

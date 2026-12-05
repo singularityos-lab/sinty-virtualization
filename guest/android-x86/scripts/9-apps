@@ -1,7 +1,0 @@
-post_detect()
-{
-	[ -d /mnt/apps ] || return 0
-	mkdir -p data/local/tmp
-	cp /mnt/apps/*.apk data/local/tmp/
-	chmod 644 data/local/tmp/*.apk
-}

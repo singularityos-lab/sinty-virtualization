@@ -1,7 +1,7 @@
 package virtualization
 
 // The bytes kept free at each end of the inbox for its partition table;
-// the package goes between them.
+// the file goes between them.
 fn inboxMargin() u64 {
     1048576
 }

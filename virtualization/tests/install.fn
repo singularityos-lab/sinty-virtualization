@@ -7,7 +7,7 @@ fn testInboxSize() u64 {
     4194304
 }
 
-test "a package the program sends goes into the inbox for the guest" {
+test "a file the program sends goes into the inbox for the guest" {
     const made = OpenLink(testLinkPath(), testNoRam()) else reason {
         expect(false)
         return
@@ -25,12 +25,12 @@ test "a package the program sends goes into the inbox for the guest" {
         return
     }
     link.accept()
-    const apk = linux.MemoryFile("test-package", 5) else error {
+    const sent = linux.MemoryFile("test-file", 5) else error {
         expect(false)
         link.Close()
         return
     }
-    match MapShared(apk, 5) {
+    match MapShared(sent, 5) {
         Ok(written): {
             written.Poke8(0, 80)
             written.Poke8(4, 9)
@@ -45,11 +45,11 @@ test "a package the program sends goes into the inbox for the guest" {
         return
     }
     FreeBlock(record)
-    match linux.WriteWithDescriptor(client, asked, apk) {
+    match linux.WriteWithDescriptor(client, asked, sent) {
         Ok(written): expect(written == 32)
         Err(error): expect(false)
     }
-    linux.CloseDescriptor(apk)
+    linux.CloseDescriptor(sent)
     var devices = NewDevices(false)
     link.Poll(&devices)
     match link.TakeCommand() {
@@ -77,10 +77,10 @@ test "a package the program sends goes into the inbox for the guest" {
     link.Close()
 }
 
-test "a second package waits for the first" {
+test "a second file waits for the first" {
     var installer = NewInstaller()
     installer.busy = true
-    const descriptor = linux.MemoryFile("test-package", 4) else error {
+    const descriptor = linux.MemoryFile("test-file", 4) else error {
         expect(false)
         return
     }
@@ -91,7 +91,7 @@ test "a second package waits for the first" {
     }
     match installer.Take() {
         Ok(size): expect(false)
-        Err(reason): expect(reason == "no package came with the request")
+        Err(reason): expect(reason == "no file came with the request")
     }
 }
 

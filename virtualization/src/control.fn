@@ -13,7 +13,7 @@ import std.text
 // `input` holds lines run one every quarter second:
 // `move X Y`, `press X Y`, `release X Y` in screen pixels, `key CODE`
 // with a Linux input key code, `wait`, and for the guest's tasks `place
-// TASK X Y WIDTH HEIGHT`, `front TASK`, `close TASK`, `launch PACKAGE`
+// TASK X Y WIDTH HEIGHT`, `front TASK`, `close TASK`, `launch APP`
 // and `dump SERVICE [WORDS]`, which writes the service's state, as
 // `dumpsys` shows it, to `dump.txt`. The other messages the guest sends
 // about its tasks are added to `tasks.log`, one a line.

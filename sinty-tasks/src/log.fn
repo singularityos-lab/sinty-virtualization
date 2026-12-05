@@ -1,9 +1,0 @@
-package sinty.tasks
-
-import androidlog
-
-// Writes one line to the Android log, where logcat shows it.
-fn Log(message String) void {
-    var logger = androidlog.NewLogger("sinty-tasks")
-    logger.Info(message)
-}

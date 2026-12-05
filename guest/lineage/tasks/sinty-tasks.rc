@@ -1,4 +1,0 @@
-service sinty-tasks /system_ext/bin/sinty-tasks
-    class main
-    user system
-    group system

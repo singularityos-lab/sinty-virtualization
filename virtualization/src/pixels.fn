@@ -1,7 +1,7 @@
 package virtualization
 
 // The byte order of the guest framebuffer. Xrgb keeps blue in the low byte;
-// Xbgr keeps red there, which is what Android draws.
+// Xbgr keeps red there, which is what most guests draw.
 enum PixelOrder {
     Xrgb
     Xbgr

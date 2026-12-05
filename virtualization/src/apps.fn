@@ -29,7 +29,7 @@ fn appsEnd() u8 {
 // Puts together the apps the guest's tasks describe, each sent in pieces
 // of the task channel: TASK numbers the app within the list, X is the
 // size of its description, Y where the piece goes and FLAGS the round of
-// the list. A description is the package and the label, each ended by a
+// the list. A description is the app's name and label, each ended by a
 // zero byte, then the icon. APPS LISTED ends the round, with TASK apps.
 struct AppPieces {
     pieces Block
@@ -130,9 +130,9 @@ fn byteOf(value bytes.Bytes, index u64) u64 {
     }
 }
 
-// Tells whether `name` can be the package of an Android app: letters,
-// digits and underscores in parts split by dots.
-fn validPackage(name String) bool {
+// Tells whether `name` can name an app of the guest: letters, digits
+// and underscores in parts split by dots.
+fn validAppName(name String) bool {
     const size = text.ByteLen(name)
     if size == 0 || size > linkLongestName() return false
     var index u64 = 0

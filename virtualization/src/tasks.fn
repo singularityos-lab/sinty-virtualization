@@ -91,12 +91,12 @@ fn headDone(head u32, sequence u32) HeadRequest {
 // guest's task bridge and the windows that show the heads.
 //
 // From the guest: 1 task Task came to the front on head X (Text holds
-// package/activity), 2 head X has no task left, 3 and 4 the apps (see
-// AppPieces), 5 an install ended, Flags 1 when the package was installed
+// the app and its view), 2 head X has no task left, 3 and 4 the apps (see
+// AppPieces), 5 an install ended, Flags 1 when the file was installed
 // and Text what the guest said.
 //
-// From the host: 1 start the app whose package is Text on head X, 2
-// install the package of X bytes at the start of the inbox.
+// From the host: 1 start the app named Text on head X, 2 install the
+// file of X bytes at the start of the inbox.
 struct TaskMessage {
     Kind u32
     Task u32

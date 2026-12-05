@@ -9,10 +9,8 @@ screen in a Wayland window. There are no virtio devices.
 In development. Each vCPU runs on its own thread, one per
 host processor unless `--processors` says otherwise. Guest memory is mapped
 without a reservation and filled as the guest touches it, but memory the guest
-frees is not given back to the host yet. The Android-x86 9.0 guest boots to its
-launcher and runs apps with keyboard and pointer input. An arm64 guest boots
+frees is not given back to the host yet. An arm64 guest boots
 with its disk, the Sinty input device and its clock.
-Separate windows for guest apps are not implemented yet.
 
 ## Devices
 
@@ -66,17 +64,6 @@ On arm64 only:
 - `sinty-virtualization-probe/`: a Wayland client that takes screenshots and
   moves the pointer through wlroots protocols, for testing the window on a
   running compositor
-- `sinty-composer/` and `sinty-tasks/`: the guest's display composer and task
-  bridge for LineageOS
-- `androidpackage/`: reads and writes Android packages without the SDK:
-  binary manifests, resource tables and aligned archives
-- `apksign/`: signs Android packages with APK Signature Scheme v2
-- `sinty-overlay/`: builds and signs a static resource overlay
-- `sinty-apk/`: prints the package, label and icon of an Android package
-- `sinty-windows/`: the host program that shows each Android app in a
-  Singularity window
-- `guest/android-x86/`: the patched Android-x86 init and the script that boots
-  Android-x86 in the monitor
 
 ## Usage
 
@@ -93,86 +80,19 @@ drive the guest: a file named `request` in DIR asks for a screen dump in
 second: `move X Y`, `press X Y`, `release X Y`, `key CODE` with a Linux key code,
 and `wait`. With `--control` and no `--window` the guest still gets a screen,
 so screen dumps work on machines without a display. `--pixel-order xbgr`
-describes the framebuffer to the guest with red in the low byte, the order
-Android's composer renders in; the default is `xrgb`.
+describes the framebuffer to the guest with red in the low byte; the default
+is `xrgb`.
 `--heads SOCKET` hands the heads of the display, one per app, to the program
 that connects to the Unix socket SOCKET instead of opening windows for them.
 
-### Android-x86
+### Heads
 
-Extract `kernel`, `initrd.img`, `ramdisk.img` and `system.sfs` from the
-Android-x86 9.0-r2 x86_64 ISO into a directory. APK files in its `apps/`
-subdirectory are copied to `/data/local/tmp` in the guest at boot, ready for
-`pm install`. `system.sfs` is the first disk; DATA is the second, formatted as
-ext4 on first boot and mounted as `/data` with discard.
+`--heads SOCKET` gives each app of the guest a window of its own. The program
+that connects to SOCKET receives every head the guest's display plugs in and
+opens a window for it. Every record is eight little-endian 32-bit words, the
+kind and the head first.
 
-```sh
-guest/android-x86/run.sh build/sinty-virtualization IMAGES DATA
-```
-
-### LineageOS
-
-IMAGES holds `kernel` (a guest kernel built with `board/vm` of the OS
-repository), `initrd.img` and `system.disk`, the partitioned disk with the
-system, system_ext, product, vendor, odm, vendor_dlkm and system_dlkm
-partitions. `guest/lineage/adapt.sh IMAGES` labels the microVM's NVMe block
-devices in the vendor file contexts, stops the vendor module loader, since
-the guest kernel has no modules, and withdraws the Bluetooth features the
-microVM does not provide. Run it once. DATA is the second disk, holding
-metadata and userdata.
-
-`sinty-composer` is the guest's display composer, an
-`android.hardware.graphics.composer3` service. It puts each layer that fits
-on a plane of the Sinty display device, which the monitor blends, and leaves
-the rest to SurfaceFlinger. Given its binary with `--composer`, `adapt.sh`
-installs it in place of the vendor composer.
-
-`sinty-tasks` connects Android's tasks to host windows. It reports each task
-that opens, comes forward or closes over the display's task channel, and
-launches each app the monitor asks for on a display of its own. Given its
-binary with `--tasks`, `adapt.sh` installs it in system_ext with its SELinux
-policy. The Sinty display has a head for every app: the composer shows head n
-as Android display n, plugged in when the app opens and unplugged when its
-last task closes, and each head has its own touchscreen. With `--window` the
-monitor opens a window for each head; with `--heads` it passes the heads to
-`sinty-windows`. Both guest binaries are linked statically, since the guest
-has no glibc.
-
-`--graphics SOCKET` adds the Sinty pipe, a PCI device whose sixteen channels
-reach the Vulkan renderer listening on the Unix socket SOCKET, such as
-virglrenderer's `virgl_test_server --venus`. Memory the renderer hands out is
-placed in the device's second BAR and reaches guest programs as dma-bufs, so
-it is never copied. The guest kernel needs `CONFIG_SINTY_PIPE`. `sinty-gpu`
-is the guest's end: it listens on `/dev/socket/sinty_gpu`, where Mesa's
-Venus driver connects with its vtest transport, and carries each client over
-a channel of its own. Given its binary with `--gpu`, `adapt.sh` installs it
-with its SELinux policy and points Mesa at the socket. `sinty-gpu --probe`
-checks the whole path from inside the guest: it creates a renderer, a Venus
-context and a mappable blob, then writes the blob and reads it back.
-
-An app's head shows that app alone, without the status bar or the taskbar.
-The composer reports every head as a built-in panel, and Android keeps a
-built-in panel to its own content once the framework is told that local
-displays do not mirror the screen. Given
-`sinty-overlay` with `--overlay`, `adapt.sh` builds a static overlay that
-says so and installs it in the vendor partition. `sinty-overlay` signs it
-with the key in the file given with `--key`, making one there the first
-time; keep that file private and reuse it, since Android takes an update of
-a preinstalled package only when the same key signs it.
-
-```sh
-guest/lineage/adapt.sh IMAGES [--composer COMPOSER] [--tasks TASKS]
-    [--overlay build/sinty-overlay --key KEY]
-guest/lineage/run.sh build/sinty-virtualization IMAGES DATA
-```
-
-### App windows
-
-`sinty-windows SOCKET` connects to a monitor started with `--heads SOCKET` and
-opens a Singularity window for every app. Every record is eight little-endian
-32-bit words, the kind and the head first.
-
-When the host has `/dev/udmabuf`, the window shows the app's own buffers:
+When the host has `/dev/udmabuf`, the window shows the guest's own buffers:
 the monitor turns each guest buffer into a dma-buf, sends it once with an id,
 and for every commit sends the planes of the head, bottom first, by id and
 position. The window answers when it shows a commit and no longer reads the
@@ -181,52 +101,27 @@ guest never draws into a buffer the window still shows. Without
 `/dev/udmabuf` the monitor draws each head into a memory file with two
 frames and says which frame to show.
 
-The window sends back pointer, wheel and key input, and asks to close the app
-when it is closed.
+The window sends back pointer, wheel and key input, asks to close the app
+when it is closed and to resize the guest's display when it is resized. The
+program can ask the guest to launch an app by name, to install a file it
+passes, which the monitor copies into a disk the guest can only read, and
+to follow the host's accent color and light or dark scheme. The guest
+hears the host's microphone only after the program allows it.
 
-The guest's task bridge watches the apps the user installs and sends each
-one's package, label and icon; the monitor passes the list to `sinty-windows`
-in a memory file. `sinty-windows` keeps a desktop entry and an icon for every
-app in the user's data directory, removing them when the app goes, so the
-apps start from the launcher like any other. `sinty-windows --launch PACKAGE`
-asks the running instance to start an app in a window of its own.
-
-`sinty-windows --install FILE`, which Android packages open with, reads the
-package's name and icon with `sinty-apk` and asks the user to confirm. The
-monitor copies the package into the partition `sinty_inbox` of a third NVMe
-namespace that the guest can only read, backed by a memory file whose pages
-are given back once the install ends, and the task bridge installs it from there through the package
-manager. The dialog shows Android's error when the install fails.
-
-Resizing a window resizes the guest's display behind it: the guest's display
-driver reads the new size and Android reconnects the display with the new
-mode, keeping the app on it.
-
-The guest hears the host's microphone only after the user allows it. When an
-app starts recording, `sinty-windows` asks once and keeps the answer in the
-permission store, where the Privacy page of Settings shows it and can change
-it at any time; until then, and whenever the program is not running, the
-guest records silence.
+[Sinty Android](https://github.com/singularityos-lab/sinty-android) runs
+Android apps this way.
 
 ## Build
 
-Foundation SDK 1.1.0. The monitor needs `/dev/kvm`.
+Foundation SDK 1.2.1. The monitor needs `/dev/kvm`.
 
 ```sh
 foundation build . -o build
 ```
 
-`sinty-windows` is built with Meson and needs libsingularity.
-
-```sh
-meson setup build/sinty-windows sinty-windows && ninja -C build/sinty-windows
-```
-
 ## License
 
 GPL-3.0-only, see [LICENSE](LICENSE). Contributions under the [CLA](CLA.md).
-`guest/android-x86/init` comes from Android-x86 and keeps its original license
-header.
 
 ## Use of Generative AI
 

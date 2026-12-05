@@ -11,7 +11,7 @@ fn taskInstalled() u32 {
     5
 }
 
-// The most bytes one read takes from a package.
+// The most bytes one read takes from a file.
 fn installChunk() u64 {
     4194304
 }
@@ -20,10 +20,10 @@ fn removePages() i32 {
     9
 }
 
-// Passes Android packages the program asks to install to the guest: each
+// Passes the files the program asks to install to the guest: each
 // is copied into the inbox, the disk the guest only reads, and the guest
 // is told its size. The inbox holds one partition, sinty_inbox, and the
-// package starts where it does; one at a time, until the guest says how it went.
+// file starts where it does; one at a time, until the guest says how it went.
 struct Installer {
     inbox Block
     busy bool
@@ -38,7 +38,7 @@ struct Installer {
         self.descriptors.Enqueue(descriptor)
     }
 
-    // Copies the package whose descriptor came with the last INSTALL into
+    // Copies the file whose descriptor came with the last INSTALL into
     // the inbox, returning its size, or why it cannot be installed.
     fn Take(&self) Result<u64, String> {
         var descriptor = 0 - 1
@@ -47,7 +47,7 @@ struct Installer {
                 descriptor = found
             }
             None: {
-                return .Err("no package came with the request")
+                return .Err("no file came with the request")
             }
         }
         const copied = self.copy(descriptor)
@@ -63,24 +63,24 @@ struct Installer {
 
     fn copy(self, descriptor i32) Result<u64, String> {
         if self.busy return .Err("another app is being installed")
-        if self.inbox.size == 0 return .Err("this machine takes no packages")
+        if self.inbox.size == 0 return .Err("this machine takes no files")
         const size = linux.DescriptorSize(descriptor) else error {
             return .Err(linux.Describe(error))
         }
-        if size == 0 || size > self.capacity() return .Err("the package is too large")
+        if size == 0 || size > self.capacity() return .Err("the file is too large")
         var at u64 = 0
         while at < size {
             const chunk = linux.ReadSome(descriptor, installChunk()) else error {
                 return .Err(linux.Describe(error))
             }
             const length = chunk.Len() else {
-                return .Err("cannot read the package")
+                return .Err("cannot read the file")
             }
-            if length == 0 || at + length > size return .Err("the package changed while read")
+            if length == 0 || at + length > size return .Err("the file changed while read")
             match chunk.CopyToRaw(self.inbox.At(inboxMargin() + at, length), length) {
                 Ok: {}
                 Err(error): {
-                    return .Err("cannot copy the package")
+                    return .Err("cannot copy the file")
                 }
             }
             at += length

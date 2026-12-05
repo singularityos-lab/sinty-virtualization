@@ -231,7 +231,7 @@ struct Window {
         self.link.ShowLayers(frame)
     }
 
-    // Takes the inbox, the memory file of the disk packages go through.
+    // Takes the inbox, the memory file of the disk files go through.
     fn TakeInbox(&self, descriptor i32, size u64) void {
         self.link.TakeInbox(descriptor, size)
     }

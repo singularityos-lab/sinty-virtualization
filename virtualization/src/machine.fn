@@ -601,7 +601,7 @@ fn headLeft(&shown Window, message TaskMessage) void {
         return
     }
     if message.Kind == taskInstalled() {
-        say("the guest installed a package: " + message.Text)
+        say("the guest installed a file: " + message.Text)
         shown.Installed(message.Flags == 1, message.Text)
         return
     }

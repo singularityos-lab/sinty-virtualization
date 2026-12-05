@@ -1,11 +1,4 @@
 format foundation.workspace/v1
 member virtualization virtualization library
-member androidpackage androidpackage library
-member apksign apksign library
 member sinty-virtualization sinty-virtualization
 member sinty-virtualization-probe sinty-virtualization-probe
-member sinty-composer sinty-composer
-member sinty-tasks sinty-tasks
-member sinty-gpu sinty-gpu
-member sinty-overlay sinty-overlay
-member sinty-apk sinty-apk
