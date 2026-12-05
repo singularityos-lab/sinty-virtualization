@@ -1,7 +1,8 @@
 format foundation.package/v1
 name virtualization
 version 0.1.0
-language 1
+sdk ^1.2.0
+target linux
 source src
 test_source tests
 dependency linux ^0.2.3 registry foundation
