@@ -1,0 +1,529 @@
+package virtualization
+
+import std.bytes
+import std.collections
+
+fn pipeChannelCount() u32 {
+    16
+}
+
+fn pipeServiceVtest() u32 {
+    1
+}
+
+fn pipeRecordData() u32 {
+    1
+}
+
+fn pipeRecordBlob() u32 {
+    2
+}
+
+fn pipeRecordHungUp() u32 {
+    3
+}
+
+fn pipeOpen() u32 {
+    1
+}
+
+fn pipeClose() u32 {
+    2
+}
+
+fn pipeDoorbell() u32 {
+    3
+}
+
+fn pipeFree() u32 {
+    4
+}
+
+fn pipeClaim() u32 {
+    5
+}
+
+// A ring in guest memory: the writer moves the head, the reader the tail,
+// both counting bytes without wrapping, so head minus tail is what waits.
+struct PipeRing {
+    address u64
+    size u32
+    head u32
+    tail u32
+
+    fn waiting(self) u32 {
+        self.head - self.tail
+    }
+
+    fn room(self) u32 {
+        self.size - self.waiting()
+    }
+
+    fn usable(self) bool {
+        self.size >= 64 && (self.size & (self.size - 1)) == 0
+    }
+}
+
+fn noPipeRing() PipeRing {
+    PipeRing { address = 0 size = 0 head = 0 tail = 0 }
+}
+
+struct PipeChannel {
+    outward PipeRing
+    inward PipeRing
+    target u32
+    open bool
+    hungUp bool
+
+    fn Read(self, offset u64) u32 {
+        if offset == 16 return narrow32(self.outward.address)
+        if offset == 20 return narrow32(self.outward.address >> 32)
+        if offset == 24 return self.outward.size
+        if offset == 28 return self.outward.head
+        if offset == 32 return self.outward.tail
+        if offset == 36 return narrow32(self.inward.address)
+        if offset == 40 return narrow32(self.inward.address >> 32)
+        if offset == 44 return self.inward.size
+        if offset == 48 return self.inward.head
+        if offset == 52 return self.inward.tail
+        if offset == 60 return self.target
+        if offset == 64 return (1 if self.open else 0) | (2 if self.hungUp else 0)
+        0
+    }
+
+    fn Write(&self, offset u64, value u32) void {
+        if self.open {
+            if offset == 28 {
+                self.outward.head = value
+                return
+            }
+            if offset == 52 {
+                self.inward.tail = value
+            }
+            return
+        }
+        if offset == 16 {
+            self.outward.address = withHalf(self.outward.address, false, value)
+            return
+        }
+        if offset == 20 {
+            self.outward.address = withHalf(self.outward.address, true, value)
+            return
+        }
+        if offset == 24 {
+            self.outward.size = value
+            return
+        }
+        if offset == 36 {
+            self.inward.address = withHalf(self.inward.address, false, value)
+            return
+        }
+        if offset == 40 {
+            self.inward.address = withHalf(self.inward.address, true, value)
+            return
+        }
+        if offset == 44 {
+            self.inward.size = value
+            return
+        }
+        if offset == 60 {
+            self.target = value
+        }
+    }
+}
+
+fn noPipeChannel() PipeChannel {
+    PipeChannel {
+        outward = noPipeRing()
+        inward = noPipeRing()
+        target = 0
+        open = false
+        hungUp = false
+    }
+}
+
+// What the device asks of the host side: open a channel to a service,
+// send it bytes, or close it.
+struct PipeRequest {
+    Kind u32
+    Channel u32
+    Service u32
+    Offset u64
+    Data own bytes.Bytes
+}
+
+// A record waiting for room in a channel's incoming ring.
+struct PipeIncoming {
+    Channel u32
+    Record own bytes.Bytes
+}
+
+// The Sinty pipe: byte channels between the guest and services of the
+// host. Each channel has an outgoing ring the guest writes and rings the
+// doorbell for, and an incoming ring of records the device fills and
+// raises the channel's bit in the interrupt status for.
+struct SintyPipe {
+    ram Ram
+    machine Machine
+    line u32
+    chosen u32
+    status u32
+    asserted bool
+    freeing u64
+    channels [16]PipeChannel
+    requests own collections.Queue<own PipeRequest>
+    incoming own collections.Queue<own PipeIncoming>
+
+    fn Read(&self, offset u64) u32 {
+        if offset == 0 return 1
+        if offset == 4 return pipeChannelCount()
+        if offset == 8 return self.status
+        if offset == 12 return self.chosen
+        if offset >= 16 && offset < 128 return self.channels[usize.From(self.chosen)].Read(offset)
+        0
+    }
+
+    fn Write(&self, offset u64, value u32) void {
+        if offset == 8 {
+            self.status = self.status - (self.status & value)
+            self.Signal()
+            return
+        }
+        if offset == 12 {
+            if value < pipeChannelCount() {
+                self.chosen = value
+            }
+            return
+        }
+        if offset == 56 {
+            self.command(value)
+            return
+        }
+        if offset == 68 {
+            self.freeing = withHalf(self.freeing, false, value)
+            return
+        }
+        if offset == 72 {
+            self.freeing = withHalf(self.freeing, true, value)
+            return
+        }
+        if offset >= 16 && offset < 128 {
+            self.channels[usize.From(self.chosen)].Write(offset, value)
+            if offset == 52 {
+                self.Deliver()
+            }
+        }
+    }
+
+    fn command(&self, value u32) void {
+        const channel = self.chosen
+        if value == pipeOpen() {
+            self.open(channel)
+            return
+        }
+        if value == pipeClose() {
+            self.close(channel)
+            return
+        }
+        if value == pipeDoorbell() {
+            self.send(channel)
+            return
+        }
+        if value == pipeFree() || value == pipeClaim() {
+            self.requests.Enqueue(own PipeRequest {
+                Kind = value
+                Channel = channel
+                Service = 0
+                Offset = self.freeing
+                Data = bytes.FromText("")
+            })
+        }
+    }
+
+    fn open(&self, channel u32) void {
+        const found = self.channels[usize.From(channel)]
+        if found.open || !found.outward.usable() || !found.inward.usable() return
+        self.channels[usize.From(channel)].open = true
+        self.channels[usize.From(channel)].hungUp = false
+        self.channels[usize.From(channel)].outward.head = 0
+        self.channels[usize.From(channel)].outward.tail = 0
+        self.channels[usize.From(channel)].inward.head = 0
+        self.channels[usize.From(channel)].inward.tail = 0
+        self.requests.Enqueue(own PipeRequest {
+            Kind = pipeOpen()
+            Channel = channel
+            Service = found.target
+            Offset = 0
+            Data = bytes.FromText("")
+        })
+    }
+
+    fn close(&self, channel u32) void {
+        if !self.channels[usize.From(channel)].open return
+        self.channels[usize.From(channel)] = noPipeChannel()
+        self.forget(channel)
+        self.requests.Enqueue(own PipeRequest {
+            Kind = pipeClose()
+            Channel = channel
+            Service = 0
+            Offset = 0
+            Data = bytes.FromText("")
+        })
+    }
+
+    // Takes what the guest wrote to a channel's outgoing ring.
+    fn send(&self, channel u32) void {
+        const found = self.channels[usize.From(channel)]
+        const ring = found.outward
+        if !found.open || found.hungUp return
+        const waiting = ring.waiting()
+        if waiting == 0 || waiting > ring.size return
+        match self.copyOut(ring, waiting) {
+            Some(data): {
+                self.channels[usize.From(channel)].outward.tail = ring.head
+                self.requests.Enqueue(own PipeRequest {
+                    Kind = pipeDoorbell()
+                    Channel = channel
+                    Service = 0
+                    Offset = 0
+                    Data = $data
+                })
+            }
+            None: {}
+        }
+    }
+
+    fn copyOut(self, ring PipeRing, length u32) Option<own bytes.Bytes> {
+        var span = emptyBlock()
+        match self.ram.Span(ring.address, u64.From(ring.size)) {
+            Some(found): {
+                span = found
+            }
+            None: {
+                return .None
+            }
+        }
+        const start = ring.tail & (ring.size - 1)
+        const first = min32(length, ring.size - start)
+        const block = NewBlock(u64.From(length))
+        copyBetween(span, u64.From(start), block, 0, u64.From(first))
+        copyBetween(span, 0, block, u64.From(first), u64.From(length - first))
+        const copied = bytes.CopyFromRaw(block.At(0, block.size), block.size) else error {
+            FreeBlock(block)
+            return .None
+        }
+        FreeBlock(block)
+        .Some($copied)
+    }
+
+    // Queues bytes a service sent on a channel for its incoming ring, in
+    // records no larger than half the ring so each one fits.
+    fn Receive(&self, channel u32, data bytes.Bytes) void {
+        if channel >= pipeChannelCount() return
+        const size = u64.From(self.channels[usize.From(channel)].inward.size)
+        const length = data.Len() else {
+            return
+        }
+        const most = size / 2 - 8
+        if size < 64 || length <= most {
+            self.enqueue(channel, pipeRecordData(), data)
+            return
+        }
+        var at u64 = 0
+        while at < length {
+            const end = at + most if at + most < length else length
+            match data.Slice(at, end) {
+                Ok(piece): self.enqueue(channel, pipeRecordData(), piece)
+                Err(error): {}
+            }
+            at = end
+        }
+    }
+
+    // Queues the notice that a service hung up, after what it sent.
+    fn HungUp(&self, channel u32) void {
+        self.enqueue(channel, pipeRecordHungUp(), bytes.FromText(""))
+    }
+
+    // Queues a blob mapped into the guest, ahead of the bytes it came with.
+    fn Blob(&self, channel u32, offset u64, size u64) void {
+        const block = NewBlock(16)
+        block.Poke64(0, offset)
+        block.Poke64(8, size)
+        match bytes.CopyFromRaw(block.At(0, 16), 16) {
+            Ok(data): self.enqueue(channel, pipeRecordBlob(), data)
+            Err(error): {}
+        }
+        FreeBlock(block)
+    }
+
+    fn enqueue(&self, channel u32, kind u32, data bytes.Bytes) void {
+        if channel >= pipeChannelCount() || !self.channels[usize.From(channel)].open return
+        match pipeRecord(kind, data) {
+            Some(record): {
+                self.incoming.Enqueue(own PipeIncoming { Channel = channel Record = $record })
+            }
+            None: {}
+        }
+        if kind == pipeRecordHungUp() {
+            self.channels[usize.From(channel)].hungUp = true
+        }
+        self.Deliver()
+    }
+
+    // Moves queued records into the incoming rings that have room for
+    // them, keeping each channel's order, and raises the channels that
+    // got some.
+    fn Deliver(&self) void {
+        var blocked u32 = 0
+        var count = self.incoming.Len()
+        while count > 0 {
+            count -= 1
+            match self.incoming.Dequeue() {
+                Some(waiting): {
+                    const PipeIncoming { Channel as channel Record as record } = waiting
+                    const bit = pipeBit(channel)
+                    if (blocked & bit) == 0 && self.place(channel, record) {
+                        self.status = self.status | bit
+                        continue
+                    }
+                    blocked = blocked | bit
+                    self.incoming.Enqueue(own PipeIncoming { Channel = channel Record = $record })
+                }
+                None: {}
+            }
+        }
+        self.Signal()
+    }
+
+    fn place(&self, channel u32, record bytes.Bytes) bool {
+        const ring = self.channels[usize.From(channel)].inward
+        if !self.channels[usize.From(channel)].open return true
+        const size = record.Len() else {
+            return true
+        }
+        const length = narrow32(size)
+        if length > ring.room() return false
+        var span = emptyBlock()
+        match self.ram.Span(ring.address, u64.From(ring.size)) {
+            Some(found): {
+                span = found
+            }
+            None: {
+                return true
+            }
+        }
+        const block = NewBlock(u64.From(length))
+        match record.CopyToRaw(block.At(0, block.size), block.size) {
+            Ok: {}
+            Err(error): {}
+        }
+        const start = ring.head & (ring.size - 1)
+        const first = min32(length, ring.size - start)
+        copyBetween(block, 0, span, u64.From(start), u64.From(first))
+        copyBetween(block, u64.From(first), span, 0, u64.From(length - first))
+        FreeBlock(block)
+        self.channels[usize.From(channel)].inward.head = ring.head + length
+        true
+    }
+
+    fn forget(&self, channel u32) void {
+        var count = self.incoming.Len()
+        while count > 0 {
+            count -= 1
+            match self.incoming.Dequeue() {
+                Some(waiting): {
+                    if waiting.Channel != channel {
+                        self.incoming.Enqueue($waiting)
+                    }
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Hands out the next thing the host side must do.
+    fn TakeRequest(&self) Option<own PipeRequest> {
+        self.requests.Dequeue()
+    }
+
+    fn Signal(&self) void {
+        const level = self.status != 0
+        if level == self.asserted return
+        self.asserted = level
+        self.machine.Line(self.line, level)
+    }
+}
+
+// Frames `data` as a record of `kind`: kind and length as 32-bit words,
+// then the data, padded to 8 bytes.
+fn pipeRecord(kind u32, data bytes.Bytes) Option<own bytes.Bytes> {
+    const length = data.Len() else {
+        return .None
+    }
+    const padded = (length + 7) / 8 * 8
+    const block = NewBlock(8 + padded)
+    block.Poke32(0, kind)
+    block.Poke32(4, narrow32(length))
+    if length > 0 {
+        match data.CopyToRaw(block.At(8, length), length) {
+            Ok: {}
+            Err(error): {}
+        }
+    }
+    const record = bytes.CopyFromRaw(block.At(0, block.size), block.size) else error {
+        FreeBlock(block)
+        return .None
+    }
+    FreeBlock(block)
+    .Some($record)
+}
+
+fn copyBetween(from Block, at u64, to Block, into u64, length u64) void {
+    var index u64 = 0
+    while index < length {
+        to.Poke8(into + index, from.Peek8(at + index))
+        index += 1
+    }
+}
+
+fn pipeBit(channel u32) u32 {
+    narrow32(pow2(u64.From(channel)))
+}
+
+fn min32(left u32, right u32) u32 {
+    if left < right return left
+    right
+}
+
+fn NewSintyPipe(machine Machine, ram Ram, line u32) own SintyPipe {
+    own SintyPipe {
+        ram = ram
+        machine = machine
+        line = line
+        chosen = 0
+        status = 0
+        asserted = false
+        freeing = 0
+        channels = [
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel(),
+            noPipeChannel()
+        ]
+        requests = collections.NewQueue<own PipeRequest>()
+        incoming = collections.NewQueue<own PipeIncoming>()
+    }
+}

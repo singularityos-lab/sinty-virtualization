@@ -19,6 +19,7 @@ struct options {
     heads String
     disk String
     data String
+    graphics String
     failure String
 }
 
@@ -27,7 +28,7 @@ fn usage() String {
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
         "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
-        "         [--sinty-input] [--no-sound] [--heads SOCKET]\n"
+        "         [--sinty-input] [--no-sound] [--heads SOCKET] [--graphics SOCKET]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -63,6 +64,7 @@ fn parseOptions(args [String]) own options {
         heads = ""
         disk = ""
         data = ""
+        graphics = ""
         failure = ""
     }
     const count = len(args)
@@ -115,22 +117,7 @@ fn applyOption(&parsed options, name String, value String) String {
         parsed.boot.CommandLine = text.Copy(value)
         return ""
     }
-    if name == "--disk" {
-        parsed.disk = text.Copy(value)
-        return ""
-    }
-    if name == "--data" {
-        parsed.data = text.Copy(value)
-        return ""
-    }
-    if name == "--control" {
-        parsed.control = text.Copy(value)
-        return ""
-    }
-    if name == "--heads" {
-        parsed.heads = text.Copy(value)
-        return ""
-    }
+    if isPathOption(name) return applyPath(&parsed, name, value)
     if name == "--processors" {
         parsed.processors = narrow32(parseNumber(value))
         return ""
@@ -153,6 +140,34 @@ fn applyOption(&parsed options, name String, value String) String {
     }
     if name == "--file" return applyFile(&parsed, value)
     "unknown option " + name
+}
+
+fn isPathOption(name String) bool {
+    name == "--disk" || name == "--data" || name == "--control" || name == "--graphics" ||
+        name == "--heads"
+}
+
+// Sets the option `name` that names a file or socket to `value`.
+fn applyPath(&parsed options, name String, value String) String {
+    const copied = text.Copy(value)
+    if name == "--disk" {
+        parsed.disk = copied
+        return ""
+    }
+    if name == "--data" {
+        parsed.data = copied
+        return ""
+    }
+    if name == "--control" {
+        parsed.control = copied
+        return ""
+    }
+    if name == "--graphics" {
+        parsed.graphics = copied
+        return ""
+    }
+    parsed.heads = copied
+    ""
 }
 
 fn applySize(&parsed options, value String) String {
@@ -228,6 +243,7 @@ fn main(args [String]) i32 {
         heads as heads
         disk as disk
         data as data
+        graphics as graphics
         failure as failure
     } = parsed
     discard failure
@@ -245,6 +261,7 @@ fn main(args [String]) i32 {
         Heads = heads
         Disk = disk
         Data = data
+        Graphics = graphics
     })
 }
 

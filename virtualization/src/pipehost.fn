@@ -1,0 +1,415 @@
+package virtualization
+
+import linux
+import std.bytes
+import std.collections
+
+// The token the reader gets back for its wake-up pipe.
+fn pipeWakeToken() u64 {
+    64
+}
+
+fn pipeReadLimit() u64 {
+    262144
+}
+
+// The bytes of guest addresses the Sinty pipe gives blobs, its second BAR.
+fn pipeWindowSize() u64 {
+    34359738368
+}
+
+// The first KVM memory slot blobs take; one per blob after it.
+fn pipeFirstSlot() u32 {
+    16
+}
+
+// Tells the reader to watch a channel's socket, or, with no descriptor,
+// to stop and close it.
+struct PipeSocket {
+    Channel u32
+    Descriptor i32
+}
+
+// What a channel's socket gave: bytes, a descriptor that came with the
+// bytes after it, or that the service hung up.
+struct PipeArrival {
+    Channel u32
+    Data own bytes.Bytes
+    Descriptor i32
+    HungUp bool
+}
+
+// Reads the sockets of the open channels and passes what comes to the
+// device. Each message on `sockets` comes with one byte on the pipe
+// `wake` reads, so the reader wakes up for it.
+task readPipes(wake i32, $sockets Receiver<PipeSocket>, $arrivals Sender<own PipeArrival>) void {
+    const made = linux.NewPoller() else error {
+        complain("pipe: " + linux.Describe(error))
+        return
+    }
+    var poller = made
+    discard poller.Watch(wake, pipeWakeToken())
+    var watched [16]i32 = noPipeSockets()
+    while true {
+        const ready = poller.Wait(0 - 1) else error {
+            return
+        }
+        if ready.Token == pipeWakeToken() {
+            discard linux.ReadSome(wake, 1)
+            const socket = sockets.receive() else error {
+                return
+            }
+            watchPipe(&poller, &watched, socket)
+            continue
+        }
+        const channel = narrow32(ready.Token)
+        if channel >= pipeChannelCount() continue
+        const descriptor = watched[usize.From(channel)]
+        if descriptor < 0 continue
+        match linux.ReadWithDescriptors(descriptor, pipeReadLimit()) {
+            Ok(carried): {
+                const linux.Carried { Data as data Descriptors as passed } = carried
+                var length u64 = 0
+                match data.Len() {
+                    Ok(found): {
+                        length = found
+                    }
+                    Err(error): {}
+                }
+                var descriptors = passed
+                const ended = length == 0 && descriptors.Len() == 0
+                if ended {
+                    discard poller.Forget(descriptor)
+                }
+                var more = true
+                while more {
+                    match descriptors.Dequeue() {
+                        Some(handed): {
+                            discard arrivals.send(own PipeArrival {
+                                Channel = channel
+                                Data = bytes.FromText("")
+                                Descriptor = handed
+                                HungUp = false
+                            })
+                        }
+                        None: {
+                            more = false
+                        }
+                    }
+                }
+                discard arrivals.send(own PipeArrival {
+                    Channel = channel
+                    Data = $data
+                    Descriptor = 0 - 1
+                    HungUp = ended
+                })
+            }
+            Err(error): {
+                discard poller.Forget(descriptor)
+                discard arrivals.send(own PipeArrival {
+                    Channel = channel
+                    Data = bytes.FromText("")
+                    Descriptor = 0 - 1
+                    HungUp = true
+                })
+            }
+        }
+    }
+}
+
+fn watchPipe(&poller linux.Poller, &watched [i32], socket PipeSocket) void {
+    if socket.Channel >= pipeChannelCount() return
+    const index = usize.From(socket.Channel)
+    const old = watched[index]
+    if old >= 0 {
+        discard poller.Forget(old)
+        linux.CloseDescriptor(old)
+        watched[index] = 0 - 1
+    }
+    if socket.Descriptor < 0 return
+    watched[index] = socket.Descriptor
+    discard poller.Watch(socket.Descriptor, u64.From(socket.Channel))
+}
+
+fn noPipeSockets() [16]i32 {
+    [
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1,
+        0 - 1
+    ]
+}
+
+// A blob a service passed, mapped into the guest in the pipe's window.
+struct PipeBlob {
+    Offset u64
+    Memory Block
+    Channel u32
+    Slot u32
+    Claimed bool
+}
+
+// The pipe's second BAR: blobs placed at the first gap that fits them,
+// each in a memory slot of its own.
+struct PipeWindow {
+    base u64
+    blobs own collections.Queue<PipeBlob>
+
+    // Maps a descriptor a service passed into the window, returning where
+    // it went and how large it is. The descriptor is closed either way.
+    fn Place(&self, machine Machine, channel u32, descriptor i32) Option<PipeBlob> {
+        const size = linux.DescriptorSize(descriptor) else error {
+            linux.CloseDescriptor(descriptor)
+            return .None
+        }
+        const pages = (size + 4095) / 4096 * 4096
+        if pages == 0 || self.blobs.Len() >= 256 {
+            linux.CloseDescriptor(descriptor)
+            return .None
+        }
+        const mapped = MapShared(descriptor, pages) else code {
+            linux.CloseDescriptor(descriptor)
+            return .None
+        }
+        linux.CloseDescriptor(descriptor)
+        const offset = self.gap(pages) else {
+            Unmap(mapped)
+            return .None
+        }
+        const slot = self.freeSlot()
+        const added = machine.AddMemory(slot, self.base + offset, mapped, 0)
+        match added {
+            Ok: {}
+            Err(reason): {
+                complain("pipe: " + reason)
+                Unmap(mapped)
+                return .None
+            }
+        }
+        const blob = PipeBlob {
+            Offset = offset
+            Memory = mapped
+            Channel = channel
+            Slot = slot
+            Claimed = false
+        }
+        self.blobs.Enqueue(blob)
+        .Some(blob)
+    }
+
+    // Marks the blob at `offset` as kept by the guest past its channel.
+    fn Claim(&self, offset u64) void {
+        var count = self.blobs.Len()
+        while count > 0 {
+            count -= 1
+            match self.blobs.Dequeue() {
+                Some(blob): {
+                    var kept = blob
+                    if blob.Offset == offset {
+                        kept.Claimed = true
+                    }
+                    self.blobs.Enqueue(kept)
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Takes a blob out of the guest and unmaps it.
+    fn Free(&self, machine Machine, offset u64) void {
+        self.release(machine, offset, pipeChannelCount())
+    }
+
+    // Takes the blobs of a channel the guest did not keep out of it.
+    fn FreeChannel(&self, machine Machine, channel u32) void {
+        self.release(machine, pipeWindowSize(), channel)
+    }
+
+    fn release(&self, machine Machine, offset u64, channel u32) void {
+        var count = self.blobs.Len()
+        while count > 0 {
+            count -= 1
+            match self.blobs.Dequeue() {
+                Some(blob): {
+                    const unkept = blob.Channel == channel && !blob.Claimed
+                    if blob.Offset == offset || unkept {
+                        const address = self.base + blob.Offset
+                        discard machine.AddMemory(blob.Slot, address, emptyBlock(), 0)
+                        Unmap(blob.Memory)
+                        continue
+                    }
+                    self.blobs.Enqueue(blob)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn gap(&self, size u64) Result<u64, String> {
+        var start u64 = 0
+        var moved = true
+        while moved {
+            moved = false
+            var count = self.blobs.Len()
+            while count > 0 {
+                count -= 1
+                match self.blobs.Dequeue() {
+                    Some(blob): {
+                        const end = blob.Offset + blob.Memory.size
+                        if blob.Offset < start + size && end > start {
+                            start = end
+                            moved = true
+                        }
+                        self.blobs.Enqueue(blob)
+                    }
+                    None: {}
+                }
+            }
+        }
+        if start + size > pipeWindowSize() return .Err("the pipe's window is full")
+        .Ok(start)
+    }
+
+    fn freeSlot(&self) u32 {
+        var slot = pipeFirstSlot()
+        var taken = true
+        while taken {
+            taken = false
+            var count = self.blobs.Len()
+            while count > 0 {
+                count -= 1
+                match self.blobs.Dequeue() {
+                    Some(blob): {
+                        if blob.Slot == slot {
+                            taken = true
+                        }
+                        self.blobs.Enqueue(blob)
+                    }
+                    None: {}
+                }
+            }
+            if taken {
+                slot += 1
+            }
+        }
+        slot
+    }
+}
+
+fn NewPipeWindow(base u64) own PipeWindow {
+    own PipeWindow { base = base blobs = collections.NewQueue<PipeBlob>() }
+}
+
+// The guest address of the pipe's window for blobs, above any RAM the
+// guest gets and below 2^39, the smallest physical address width of the
+// hosts it runs on.
+fn pipeWindowBase() u64 {
+    274877906944
+}
+
+// What a request leaves for the reader: a socket to watch or forget, or
+// nothing.
+fn pipeNothing() i32 {
+    0 - 2
+}
+
+// Does what the device asked of the host for one channel, returning what
+// the reader must be told.
+fn servePipe(
+    &pipe SintyPipe,
+    &window PipeWindow,
+    machine Machine,
+    &connections [i32],
+    graphics String,
+    request PipeRequest
+) PipeSocket {
+    const channel = request.Channel
+    const index = usize.From(channel)
+    const nothing = PipeSocket { Channel = channel Descriptor = pipeNothing() }
+    if request.Kind == pipeOpen() {
+        if request.Service != pipeServiceVtest() || graphics == "" {
+            pipe.HungUp(channel)
+            return nothing
+        }
+        const connected = linux.ConnectLocal(graphics, 1000) else error {
+            complain("pipe: " + graphics + ": " + linux.Describe(error))
+            pipe.HungUp(channel)
+            return nothing
+        }
+        connections[index] = connected
+        return PipeSocket { Channel = channel Descriptor = connected }
+    }
+    if request.Kind == pipeDoorbell() {
+        const descriptor = connections[index]
+        if descriptor < 0 return nothing
+        match linux.WriteAll(descriptor, request.Data) {
+            Ok: {}
+            Err(error): pipe.HungUp(channel)
+        }
+        return nothing
+    }
+    if request.Kind == pipeFree() {
+        window.Free(machine, request.Offset)
+        return nothing
+    }
+    if request.Kind == pipeClaim() {
+        window.Claim(request.Offset)
+        return nothing
+    }
+    if request.Kind != pipeClose() return nothing
+    connections[index] = 0 - 1
+    window.FreeChannel(machine, channel)
+    PipeSocket { Channel = channel Descriptor = 0 - 1 }
+}
+
+// Hands what a service sent to the device, mapping the blobs that came
+// with it into the window first.
+fn takeArrival(&pipe SintyPipe, &window PipeWindow, machine Machine, arrival PipeArrival) void {
+    const channel = arrival.Channel
+    if arrival.Descriptor >= 0 {
+        match window.Place(machine, channel, arrival.Descriptor) {
+            Some(blob): pipe.Blob(channel, blob.Offset, blob.Memory.size)
+            None: pipe.Blob(channel, pipeWindowSize(), 0)
+        }
+    }
+    match arrival.Data.Len() {
+        Ok(length): {
+            if length > 0 {
+                pipe.Receive(channel, arrival.Data)
+            }
+        }
+        Err(error): {}
+    }
+    if arrival.HungUp {
+        pipe.HungUp(channel)
+    }
+}
+
+// Wakes the reader for the message just sent to it.
+fn wakePipes(wake i32) void {
+    discard linux.WriteAll(wake, bytes.FromText("w"))
+}
+
+fn isPipe(&bus Pci, address u64) bool {
+    const base = bus.PipeBase()
+    base != 0 && address >= base && address - base < 16384
+}
+
+fn pipeAccess(&bus Pci, &pipe SintyPipe, write bool, address u64, value u64) u64 {
+    const offset = address - bus.PipeBase()
+    if !write return u64.From(pipe.Read(offset))
+    pipe.Write(offset, narrow32(value & 4294967295))
+    0
+}

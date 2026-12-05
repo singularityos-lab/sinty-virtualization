@@ -1,0 +1,184 @@
+package virtualization
+
+import std.bytes
+
+fn testPipe(ram Ram) own SintyPipe {
+    NewSintyPipe(Machine { system = 0 - 1 vm = 0 - 1 runSize = 0 arm = false }, ram, 20)
+}
+
+fn testPipeRam() Ram {
+    Ram { low = NewBlock(65536) high = emptyBlock() highStart = 4294967296 descriptor = 0 - 1 }
+}
+
+fn testOpenPipe(&pipe SintyPipe, channel u32) void {
+    pipe.Write(12, channel)
+    pipe.Write(16, 4096 + channel * 8192)
+    pipe.Write(24, 4096)
+    pipe.Write(36, 8192 + channel * 8192)
+    pipe.Write(44, 64)
+    pipe.Write(60, pipeServiceVtest())
+    pipe.Write(56, pipeOpen())
+}
+
+test "a channel opens only with rings of a usable size" {
+    const ram = testPipeRam()
+    var pipe = testPipe(ram)
+    pipe.Write(12, 2)
+    pipe.Write(24, 100)
+    pipe.Write(44, 64)
+    pipe.Write(56, pipeOpen())
+    expect(pipe.Read(64) == 0)
+    match pipe.TakeRequest() {
+        Some(request): expect(false)
+        None: {}
+    }
+    testOpenPipe(&pipe, 2)
+    expect(pipe.Read(64) == 1)
+    match pipe.TakeRequest() {
+        Some(request): {
+            expect(request.Kind == pipeOpen())
+            expect(request.Channel == 2)
+            expect(request.Service == pipeServiceVtest())
+        }
+        None: expect(false)
+    }
+    FreeBlock(ram.low)
+}
+
+test "the doorbell takes what the guest wrote, across the end of the ring" {
+    const ram = testPipeRam()
+    var pipe = testPipe(ram)
+    testOpenPipe(&pipe, 0)
+    discard pipe.TakeRequest()
+    pipe.channels[0].outward.tail = 4094
+    pipe.channels[0].outward.head = 4094
+    ram.low.Poke8(4096 + 4094, 1)
+    ram.low.Poke8(4096 + 4095, 2)
+    ram.low.Poke8(4096, 3)
+    pipe.Write(28, 4097)
+    pipe.Write(56, pipeDoorbell())
+    expect(pipe.Read(32) == 4097)
+    match pipe.TakeRequest() {
+        Some(request): {
+            expect(request.Kind == pipeDoorbell())
+            match request.Data.Len() {
+                Ok(length): expect(length == 3)
+                Err(error): expect(false)
+            }
+            const block = NewBlock(3)
+            discard request.Data.CopyToRaw(block.At(0, 3), 3)
+            expect(block.Peek8(0) == 1)
+            expect(block.Peek8(2) == 3)
+            FreeBlock(block)
+        }
+        None: expect(false)
+    }
+    FreeBlock(ram.low)
+}
+
+test "records wait for room in the incoming ring and keep their order" {
+    const ram = testPipeRam()
+    var pipe = testPipe(ram)
+    testOpenPipe(&pipe, 1)
+    const block = NewBlock(24)
+    block.Poke8(0, 7)
+    const data = bytes.CopyFromRaw(block.At(0, 24), 24) else error {
+        expect(false)
+        return
+    }
+    pipe.Receive(1, data)
+    pipe.Receive(1, data)
+    pipe.Receive(1, data)
+    expect(pipe.Read(8) == 2)
+    pipe.Write(12, 1)
+    expect(pipe.Read(48) == 64)
+    expect(ram.low.Peek32(8192 + 8192) == pipeRecordData())
+    expect(ram.low.Peek32(8192 + 8192 + 4) == 24)
+    expect(ram.low.Peek8(8192 + 8192 + 8) == 7)
+    pipe.Write(8, 2)
+    expect(pipe.Read(8) == 0)
+    pipe.Write(52, 32)
+    expect(pipe.Read(48) == 96)
+    expect(pipe.Read(8) == 2)
+    pipe.HungUp(1)
+    pipe.Write(52, 96)
+    expect(pipe.Read(48) == 104)
+    expect(pipe.Read(64) == 3)
+    FreeBlock(block)
+    FreeBlock(ram.low)
+}
+
+test "blobs take the first gap of the window and free slots are reused" {
+    var window = NewPipeWindow(0)
+    window.blobs.Enqueue(PipeBlob {
+        Offset = 0
+        Memory = Block { base = pointerAt(0) size = 8192 }
+        Channel = 0
+        Slot = pipeFirstSlot()
+        Claimed = false
+    })
+    window.blobs.Enqueue(PipeBlob {
+        Offset = 16384
+        Memory = Block { base = pointerAt(0) size = 4096 }
+        Channel = 1
+        Slot = pipeFirstSlot() + 2
+        Claimed = false
+    })
+    match window.gap(8192) {
+        Ok(offset): expect(offset == 8192)
+        Err(reason): expect(false)
+    }
+    match window.gap(12288) {
+        Ok(offset): expect(offset == 20480)
+        Err(reason): expect(false)
+    }
+    expect(window.freeSlot() == pipeFirstSlot() + 1)
+    match window.gap(pipeWindowSize()) {
+        Ok(offset): expect(false)
+        Err(reason): {}
+    }
+}
+
+test "bytes larger than half the incoming ring arrive in records that fit" {
+    const ram = testPipeRam()
+    var pipe = testPipe(ram)
+    testOpenPipe(&pipe, 3)
+    const block = NewBlock(100)
+    block.Poke8(99, 9)
+    const data = bytes.CopyFromRaw(block.At(0, 100), 100) else error {
+        expect(false)
+        return
+    }
+    pipe.Receive(3, data)
+    pipe.Write(12, 3)
+    expect(pipe.Read(48) == 64)
+    expect(ram.low.Peek32(8192 + 3 * 8192 + 4) == 24)
+    pipe.Write(52, 32)
+    expect(pipe.Read(48) == 96)
+    pipe.Write(52, 64)
+    pipe.Write(52, 96)
+    expect(pipe.Read(48) == 144)
+    expect(ram.low.Peek32(8192 + 3 * 8192 + 4) == 4)
+    expect(ram.low.Peek8(8192 + 3 * 8192 + 8 + 3) == 9)
+    FreeBlock(block)
+    FreeBlock(ram.low)
+}
+
+test "blobs the guest claimed outlive their channel" {
+    var window = NewPipeWindow(0)
+    window.blobs.Enqueue(PipeBlob {
+        Offset = 0
+        Memory = Block { base = pointerAt(0) size = 4096 }
+        Channel = 2
+        Slot = pipeFirstSlot()
+        Claimed = false
+    })
+    window.Claim(0)
+    match window.blobs.Dequeue() {
+        Some(blob): {
+            expect(blob.Claimed)
+            window.blobs.Enqueue(blob)
+        }
+        None: expect(false)
+    }
+}

@@ -39,6 +39,9 @@ struct Config {
     // Names the image of the data partition, created when missing, or
     // nothing.
     Data String
+    // Names the socket of a vtest server the Sinty pipe connects the
+    // guest's graphics channels to, or nothing.
+    Graphics String
 }
 
 fn fail(reason String) i32 {
@@ -175,11 +178,24 @@ fn Run($config own Config) i32 {
         sender as headSender
         receiver as headReceiver
     } = channel<HeadRequest>(16)
+    const Channel {
+        sender as pipeSocketSender
+        receiver as pipeSocketReceiver
+    } = channel<PipeSocket>(64)
+    const Channel {
+        sender as pipeArrivalSender
+        receiver as pipeArrivalReceiver
+    } = channel<own PipeArrival>(64)
+    const wakeEnds = linux.Pipe() else error {
+        return fail("pipe: " + linux.Describe(error))
+    }
+    var graphics = text.Copy(parsed.Graphics)
     var recording = ""
     if parsed.Control != "" {
         recording = parsed.Control + "/playback.raw"
     }
-    const pool = worker.NewPool(u64.From(processors) + 5)
+    const pool = worker.NewPool(u64.From(processors) + 6)
+    pool.Start(spawn readPipes(wakeEnds.Reader, $pipeSocketReceiver, $pipeArrivalSender))
     pool.Start(spawn tickAudio($tickSender))
     pool.Start(spawn playAudio($recording, parsed.Sound, $playedReceiver))
     pool.Start(spawn recordAudio(
@@ -212,7 +228,11 @@ fn Run($config own Config) i32 {
             $guestTaskSender,
             $hostTaskReceiver,
             $headReceiver,
-            $appSender
+            $appSender,
+            $graphics,
+            wakeEnds.Writer,
+            $pipeSocketSender,
+            $pipeArrivalReceiver
         ))
     var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0
