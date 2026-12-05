@@ -383,12 +383,12 @@ fn arm64Pci(&tree Fdt, gic u32) void {
     tree.Next(0)
     tree.Next(narrow32(pipeWindowSize() >> 32))
     tree.Next(0)
-    tree.Cells("interrupt-map", 40)
-    arm64PciInterrupt(&tree, gic, 1, 16)
-    arm64PciInterrupt(&tree, gic, 2, 17)
-    arm64PciInterrupt(&tree, gic, 3, 18)
-    arm64PciInterrupt(&tree, gic, 4, 19)
-    arm64PciInterrupt(&tree, gic, 5, 20)
+    tree.Cells("interrupt-map", u64.From(pciSlots()) * 8)
+    var slot u32 = 1
+    while slot <= pciSlots() {
+        arm64PciInterrupt(&tree, gic, slot, 15 + slot)
+        slot += 1
+    }
     tree.Cells("interrupt-map-mask", 4)
     tree.Next(63488)
     tree.Next(0)

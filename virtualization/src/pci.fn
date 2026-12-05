@@ -250,6 +250,11 @@ fn newPciFunction(base u64, line u8) PciFunction {
     }
 }
 
+// Counts the device slots after the host bridge; slot n raises line 15 + n.
+fn pciSlots() u32 {
+    5
+}
+
 fn NewPci(
     diskBase u64,
     inputBase u64,

@@ -289,7 +289,7 @@ fn x86TableText(ram Ram, at u64, value String, width u64) void {
 }
 
 // Writes an MP configuration table that lists every vCPU, the I/O APIC,
-// the ISA interrupts and PCI slots 1 to 3, in the BIOS area the kernel
+// the ISA interrupts and every PCI slot, in the BIOS area the kernel
 // searches.
 fn x86ProcessorTable(ram Ram, processors u32) void {
     const pointer u64 = 983040
@@ -344,7 +344,7 @@ fn x86ProcessorTable(ram Ram, processors u32) void {
         line += 1
     }
     var slot u8 = 1
-    while slot <= 4 {
+    while u32.From(slot) <= pciSlots() {
         ram.Write8(entry, 3)
         ram.Write8(entry + 1, 0)
         ram.Write16(entry + 2, 13)
