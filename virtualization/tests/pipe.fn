@@ -1,6 +1,7 @@
 package virtualization
 
 import std.bytes
+import std.collections
 
 fn testPipe(ram Ram) own SintyPipe {
     NewSintyPipe(Machine { system = 0 - 1 vm = 0 - 1 runSize = 0 arm = false }, ram, 20)
@@ -181,4 +182,41 @@ test "blobs the guest claimed outlive their channel" {
         }
         None: expect(false)
     }
+}
+
+test "a passed descriptor goes just before the last byte read with it" {
+    const block = NewBlock(5)
+    block.Poke8(4, 6)
+    const data = bytes.CopyFromRaw(block.At(0, 5), 5) else error {
+        expect(false)
+        return
+    }
+    var passed = collections.NewQueue<i32>()
+    passed.Enqueue(42)
+    var ordered = arrivalsOf(7, $data, $passed, false)
+    expect(ordered.Len() == 3)
+    match ordered.Dequeue() {
+        Some(first): {
+            expect(first.Descriptor < 0)
+            match first.Data.Len() {
+                Ok(length): expect(length == 4)
+                Err(error): expect(false)
+            }
+        }
+        None: expect(false)
+    }
+    match ordered.Dequeue() {
+        Some(second): expect(second.Descriptor == 42)
+        None: expect(false)
+    }
+    match ordered.Dequeue() {
+        Some(third): {
+            match third.Data.At(0) {
+                Ok(value): expect(value == 6)
+                Err(error): expect(false)
+            }
+        }
+        None: expect(false)
+    }
+    FreeBlock(block)
 }

@@ -76,33 +76,22 @@ task readPipes(wake i32, $sockets Receiver<PipeSocket>, $arrivals Sender<own Pip
                     }
                     Err(error): {}
                 }
-                var descriptors = passed
-                const ended = length == 0 && descriptors.Len() == 0
+                const ended = length == 0 && passed.Len() == 0
                 if ended {
                     discard poller.Forget(descriptor)
                 }
+                var ordered = arrivalsOf(channel, $data, $passed, ended)
                 var more = true
                 while more {
-                    match descriptors.Dequeue() {
-                        Some(handed): {
-                            discard arrivals.send(own PipeArrival {
-                                Channel = channel
-                                Data = bytes.FromText("")
-                                Descriptor = handed
-                                HungUp = false
-                            })
+                    match ordered.Dequeue() {
+                        Some(arrival): {
+                            discard arrivals.send($arrival)
                         }
                         None: {
                             more = false
                         }
                     }
                 }
-                discard arrivals.send(own PipeArrival {
-                    Channel = channel
-                    Data = $data
-                    Descriptor = 0 - 1
-                    HungUp = ended
-                })
             }
             Err(error): {
                 discard poller.Forget(descriptor)
@@ -115,6 +104,62 @@ task readPipes(wake i32, $sockets Receiver<PipeSocket>, $arrivals Sender<own Pip
             }
         }
     }
+}
+
+// Puts what a socket gave in the order the guest must see it. A service
+// attaches each descriptor to the last byte it wrote, so the descriptors
+// go just before that byte.
+fn arrivalsOf(
+    channel u32,
+    $data own bytes.Bytes,
+    $passed own collections.Queue<i32>,
+    ended bool
+) own collections.Queue<own PipeArrival> {
+    var ordered = collections.NewQueue<own PipeArrival>()
+    var length u64 = 0
+    match data.Len() {
+        Ok(found): {
+            length = found
+        }
+        Err(error): {}
+    }
+    var descriptors = passed
+    const split = descriptors.Len() > 0 && length > 1
+    if split {
+        match data.Slice(0, length - 1) {
+            Ok(head): ordered.Enqueue(pipeBytes(channel, $head, false))
+            Err(error): {}
+        }
+    }
+    var more = true
+    while more {
+        match descriptors.Dequeue() {
+            Some(handed): {
+                ordered.Enqueue(own PipeArrival {
+                    Channel = channel
+                    Data = bytes.FromText("")
+                    Descriptor = handed
+                    HungUp = false
+                })
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+    if split {
+        match data.Slice(length - 1, length) {
+            Ok(last): ordered.Enqueue(pipeBytes(channel, $last, ended))
+            Err(error): {}
+        }
+        return ordered
+    }
+    ordered.Enqueue(pipeBytes(channel, $data, ended))
+    ordered
+}
+
+fn pipeBytes(channel u32, $data own bytes.Bytes, ended bool) own PipeArrival {
+    own PipeArrival { Channel = channel Data = $data Descriptor = 0 - 1 HungUp = ended }
 }
 
 fn watchPipe(&poller linux.Poller, &watched [i32], socket PipeSocket) void {
