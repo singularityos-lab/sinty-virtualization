@@ -78,7 +78,7 @@ The kernel is a bzImage on x86_64 and an Image on arm64.
 drive the guest: a file named `request` in DIR asks for a screen dump in
 `DIR/latest.png`, and a file named `input` holds lines run every quarter of a
 second: `move X Y`, `press X Y`, `release X Y`, `key CODE` with a Linux key code,
-and `wait`. With `--control` and no `--window` the guest still gets a screen,
+`power-off`, and `wait`. With `--control` and no `--window` the guest still gets a screen,
 so screen dumps work on machines without a display. `--pixel-order xbgr`
 describes the framebuffer to the guest with red in the low byte; the default
 is `xrgb`.
@@ -105,7 +105,8 @@ The window sends back pointer, wheel and key input, asks to close the app
 when it is closed and to resize the guest's display when it is resized. The
 program can ask the guest to launch an app by name, to install a file it
 passes, which the monitor copies into a disk the guest can only read, and
-to follow the host's accent color and light or dark scheme. The guest
+to follow the host's accent color and light or dark scheme, and to close
+its apps and restart, which ends the monitor with status 0. The guest
 hears the host's microphone only after the program allows it.
 
 [Sinty Android](https://github.com/singularityos-lab/sinty-android) runs

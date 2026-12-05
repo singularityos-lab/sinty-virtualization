@@ -103,7 +103,7 @@ struct Control {
         const x = numberOf(fieldOf(line, 1))
         const y = numberOf(fieldOf(line, 2))
         const tasks = first == "place" || first == "front" || first == "close" || first == "launch"
-        if tasks || first == "dump" || first == "theme" {
+        if tasks || first == "dump" || first == "theme" || first == "power-off" {
             self.command(line)
             return
         }
@@ -172,6 +172,22 @@ struct Control {
         const first = fieldOf(line, 0)
         if first == "dump" {
             self.askDump(line)
+            return
+        }
+        if first == "power-off" {
+            const message = TaskMessage {
+                Kind = taskPowerOff()
+                Task = 0
+                X = 0
+                Y = 0
+                Width = 0
+                Height = 0
+                Flags = 0
+                Text = ""
+            }
+            if self.commands.Len() < 64 {
+                self.commands.Enqueue($message)
+            }
             return
         }
         if first == "theme" {

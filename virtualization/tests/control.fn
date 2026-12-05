@@ -81,3 +81,12 @@ test "a theme passes the color and the scheme to the guest" {
         None: expect(false)
     }
 }
+
+test "power-off asks the guest to turn itself off" {
+    var control = controlAt("testdata/control-ask")
+    control.command("power-off")
+    match control.TakeCommand() {
+        Some(message): expect(message.Kind == taskPowerOff())
+        None: expect(false)
+    }
+}

@@ -89,6 +89,10 @@ fn linkTheme() u32 {
     25
 }
 
+fn linkPowerOff() u32 {
+    26
+}
+
 // The smallest and the largest side a program may ask a head to take.
 fn headLeast() u32 {
     240
@@ -850,6 +854,19 @@ struct Link {
                 Task = 0
                 X = signed32Of(self.partial.Peek32(at + 8) & 16777215)
                 Y = 1 if self.partial.Peek32(at + 12) == 1 else 0
+                Width = 0
+                Height = 0
+                Flags = 0
+                Text = ""
+            })
+            return linkRecord()
+        }
+        if kind == linkPowerOff() {
+            self.commands.Enqueue(TaskMessage {
+                Kind = taskPowerOff()
+                Task = 0
+                X = 0
+                Y = 0
                 Width = 0
                 Height = 0
                 Flags = 0
