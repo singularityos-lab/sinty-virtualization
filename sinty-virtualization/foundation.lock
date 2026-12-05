@@ -1,12 +1,12 @@
 format foundation.lock/v1
 root sinty.virtualization 0.1.0
 target linux
-package linux 0.1.48 sha256:846a42f63bad7f616ca014f0ae6982b6533c4b643cebb2b289f2f0b27afbd05f registry foundation
-package pulse 0.1.0 sha256:516e95dabe5dbd5e87199ec473ec2745aff34f4813699f9c8ca16b3dce420a0a registry foundation
+package linux 0.2.5 sha256:7e45faf2944572403cdc25b30d1cbe1652eb569790fe2898a12d2863f1a2205d registry foundation
+package pulse 0.1.1 sha256:87fde8545c0994cacfac97712a5974307247659a3995626e7b59be6f982f1db8 registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
-package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
-package virtualization 0.1.0 sha256:c4ffd77936039595ee9726b4b9338e8201b6e115d6e0601753bb021a1328e2fb path ../virtualization
-package wayland 0.1.2 sha256:f4c0609bf94f97f02ea0f6582b78910bd73eb1282f7dd090d9f68d85a26e70ce registry foundation
+package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
+package virtualization 0.1.0 sha256:6d582e67f1b1d4b435957b5d7a939a571c1b45dfcd55047c66e913fbc2a90865 path ../virtualization
+package wayland 0.1.3 sha256:8d5a678afca1494bba8cf7734a33ec4a43a7d9f5240501c575d1c81001fe3008 registry foundation
 edge linux texts
 edge pulse linux
 edge sinty.virtualization virtualization

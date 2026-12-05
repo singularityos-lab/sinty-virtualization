@@ -68,7 +68,7 @@ fn Run($config own Config) i32 {
     }
     var screen Option<FramebufferMode> = .None
     var framebuffer = emptyBlock()
-    if parsed.Window || parsed.Control != "" {
+    if parsed.Window || parsed.Control != "" || parsed.Heads != "" {
         const mapped = addFramebuffer(machine, parsed.Width, parsed.Height) else reason {
             return fail(reason)
         }
