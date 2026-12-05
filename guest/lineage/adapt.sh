@@ -73,11 +73,18 @@ append() {
 }
 
 dump vendor /etc/selinux/vendor_file_contexts "$work/contexts"
-append "$work/contexts" "/dev/block/nvme0n1p[1-7]	u:object_r:system_block_device:s0"
-append "$work/contexts" "/dev/block/nvme0n2p1	u:object_r:metadata_block_device:s0"
-append "$work/contexts" "/dev/block/nvme0n2p2	u:object_r:userdata_block_device:s0"
-append "$work/contexts" "/dev/block/nvme0n3	u:object_r:sinty_inbox_block_device:s0"
+sed -i '/^\/dev\/block\/nvme0n/d' "$work/contexts"
+for name in system system_ext product vendor odm vendor_dlkm system_dlkm; do
+    append "$work/contexts" "/dev/block/by-name/$name	u:object_r:system_block_device:s0"
+done
+append "$work/contexts" "/dev/block/by-name/metadata	u:object_r:metadata_block_device:s0"
+append "$work/contexts" "/dev/block/by-name/userdata	u:object_r:userdata_block_device:s0"
+append "$work/contexts" "/dev/block/by-name/sinty_inbox	u:object_r:sinty_inbox_block_device:s0"
 replace vendor /etc/selinux vendor_file_contexts "$work/contexts" u:object_r:vendor_configs_file:s0 0100644
+
+dump vendor /etc/ueventd.rc "$work/ueventd.rc"
+append "$work/ueventd.rc" "/dev/block/by-name/sinty_inbox 0440 root system"
+replace vendor /etc ueventd.rc "$work/ueventd.rc" u:object_r:vendor_configs_file:s0 0100644
 
 dump vendor /etc/init/dlkm_loader_mainline.rc "$work/dlkm.rc"
 if [ -s "$work/dlkm.rc" ]; then

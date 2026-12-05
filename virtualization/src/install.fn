@@ -22,7 +22,8 @@ fn removePages() i32 {
 
 // Passes Android packages the program asks to install to the guest: each
 // is copied into the inbox, the disk the guest only reads, and the guest
-// is told its size; one at a time, until the guest says how it went.
+// is told its size. The inbox holds one partition, sinty_inbox, and the
+// package starts where it does; one at a time, until the guest says how it went.
 struct Installer {
     inbox Block
     busy bool
@@ -66,7 +67,7 @@ struct Installer {
         const size = linux.DescriptorSize(descriptor) else error {
             return .Err(linux.Describe(error))
         }
-        if size == 0 || size > self.inbox.size return .Err("the package is too large")
+        if size == 0 || size > self.capacity() return .Err("the package is too large")
         var at u64 = 0
         while at < size {
             const chunk = linux.ReadSome(descriptor, installChunk()) else error {
@@ -76,7 +77,7 @@ struct Installer {
                 return .Err("cannot read the package")
             }
             if length == 0 || at + length > size return .Err("the package changed while read")
-            match chunk.CopyToRaw(self.inbox.At(at, length), length) {
+            match chunk.CopyToRaw(self.inbox.At(inboxMargin() + at, length), length) {
                 Ok: {}
                 Err(error): {
                     return .Err("cannot copy the package")
@@ -87,13 +88,20 @@ struct Installer {
         .Ok(size)
     }
 
-    // Ends an install, giving the inbox's memory back.
+    // The bytes the inbox's partition holds.
+    fn capacity(self) u64 {
+        if self.inbox.size <= 2 * inboxMargin() return 0
+        self.inbox.size - 2 * inboxMargin()
+    }
+
+    // Ends an install, giving the memory of the inbox's partition back.
     fn Finish(&self) void {
         self.busy = false
-        if self.inbox.size == 0 return
-        // SAFETY: the inbox is a shared mapping of a memory file made here.
+        if self.capacity() == 0 return
+        const start = self.inbox.At(inboxMargin(), self.capacity())
+        // SAFETY: the partition lies inside a shared mapping of a memory file made here.
         unsafe {
-            discard syscall("madvise", self.inbox.base, self.inbox.size, removePages())
+            discard syscall("madvise", start, self.capacity(), removePages())
         }
     }
 

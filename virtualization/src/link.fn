@@ -875,6 +875,7 @@ struct Link {
         if descriptor < 0 return
         match MapShared(descriptor, size) {
             Ok(mapped): {
+                writeInboxTable(mapped)
                 self.installer.inbox = mapped
             }
             Err(code): complain("inbox: " + linux.ErrorText(code))

@@ -181,9 +181,9 @@ asks the running instance to start an app in a window of its own.
 
 `sinty-windows --install FILE`, which Android packages open with, reads the
 package's name and icon with `sinty-apk` and asks the user to confirm. The
-monitor copies the package into a third NVMe namespace that the guest can
-only read, backed by a memory file whose pages are given back once the
-install ends, and the task bridge installs it from there through the package
+monitor copies the package into the partition `sinty_inbox` of a third NVMe
+namespace that the guest can only read, backed by a memory file whose pages
+are given back once the install ends, and the task bridge installs it from there through the package
 manager. The dialog shows Android's error when the install fails.
 
 Resizing a window resizes the guest's display behind it: the guest's display

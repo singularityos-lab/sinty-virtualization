@@ -4,7 +4,7 @@ import linux
 import std.bytes
 
 fn testInboxSize() u64 {
-    65536
+    4194304
 }
 
 test "a package the program sends goes into the inbox for the guest" {
@@ -59,12 +59,13 @@ test "a package the program sends goes into the inbox for the guest" {
         }
         None: expect(false)
     }
-    expect(link.installer.inbox.Peek8(0) == 80)
-    expect(link.installer.inbox.Peek8(4) == 9)
+    expect(link.installer.inbox.Peek8(inboxMargin()) == 80)
+    expect(link.installer.inbox.Peek8(inboxMargin() + 4) == 9)
     expect(link.installer.busy)
     link.Installed(true, "Success")
     expect(!link.installer.busy)
-    expect(link.installer.inbox.Peek8(0) == 0)
+    expect(link.installer.inbox.Peek8(inboxMargin()) == 0)
+    expect(link.installer.inbox.Peek8(512) == 69)
     var passed u64 = 0
     const answer = testLinkRead(client, &passed)
     expect(answer.Peek32(0) == linkInstalled())
@@ -92,4 +93,22 @@ test "a second package waits for the first" {
         Ok(size): expect(false)
         Err(reason): expect(reason == "no package came with the request")
     }
+}
+
+test "the inbox holds one partition named sinty_inbox between its margins" {
+    const disk = NewBlock(testInboxSize())
+    writeInboxTable(disk)
+    expect(disk.Peek8(450) == 238)
+    expect(disk.Peek64(512) == 6075990659671082565)
+    const last = testInboxSize() / 512 - 1
+    expect(disk.Peek64(last * 512) == 6075990659671082565)
+    expect(disk.Peek64(512 + 32) == last)
+    expect(disk.Peek64(1024 + 32) == 2048)
+    expect(disk.Peek64(1024 + 40) == last - 2048)
+    expect(disk.Peek8(1024 + 56) == 115)
+    expect(disk.Peek8(1024 + 58) == 105)
+    const table = crcTable()
+    expect(disk.Peek32(512 + 88) == crcOf(table, disk, 1024, 16384))
+    FreeBlock(table)
+    FreeBlock(disk)
 }

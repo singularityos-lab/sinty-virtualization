@@ -7,7 +7,7 @@ import std.text
 
 // The disk the host puts a package in before asking for it to be installed.
 fn inboxDisk() String {
-    "/dev/block/nvme0n3"
+    "/dev/block/by-name/sinty_inbox"
 }
 
 fn dropCached() i32 {

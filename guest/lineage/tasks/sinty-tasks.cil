@@ -41,5 +41,6 @@
 (roletype object_r sinty_inbox_block_device)
 (typeattributeset dev_type (sinty_inbox_block_device))
 (allow sinty_tasks block_device (dir (search)))
+(allow sinty_tasks block_device (lnk_file (read)))
 (allow sinty_tasks sinty_inbox_block_device (blk_file (open read getattr)))
 (allow system_server sinty_inbox_block_device (blk_file (read getattr)))

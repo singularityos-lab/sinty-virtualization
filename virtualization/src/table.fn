@@ -1,0 +1,110 @@
+package virtualization
+
+// The bytes kept free at each end of the inbox for its partition table;
+// the package goes between them.
+fn inboxMargin() u64 {
+    1048576
+}
+
+fn sectorSize() u64 {
+    512
+}
+
+fn tableEntries() u64 {
+    128
+}
+
+fn tableEntrySize() u64 {
+    128
+}
+
+// The sectors the entries take, 16 KiB of them.
+fn tableSectors() u64 {
+    tableEntries() * tableEntrySize() / sectorSize()
+}
+
+// Writes a GUID partition table with one partition, sinty_inbox, between
+// the margins of `disk`, so the guest finds the inbox by name whatever
+// order its namespaces were found in.
+fn writeInboxTable(disk Block) void {
+    const sectors = disk.size / sectorSize()
+    const last = sectors - 1
+    writeProtectiveRecord(disk, sectors)
+    const entries = NewBlock(tableEntries() * tableEntrySize())
+    putGuid(entries, 0, 264650159, 33923, 18290, 36473, 67524809424356)
+    putGuid(entries, 16, 1397313108, 22601, 20034, 20312, 88241484351822)
+    entries.Poke64(32, inboxMargin() / sectorSize())
+    entries.Poke64(40, (disk.size - inboxMargin()) / sectorSize() - 1)
+    putName(entries, 56, "sinty_inbox")
+    const table = crcTable()
+    const entriesCrc = crcOf(table, entries, 0, entries.size)
+    copyBlock(entries, disk, 2 * sectorSize())
+    copyBlock(entries, disk, (last - tableSectors()) * sectorSize())
+    FreeBlock(entries)
+    writeTableHeader(disk, table, 1, last, 2, entriesCrc)
+    writeTableHeader(disk, table, last, 1, last - tableSectors(), entriesCrc)
+    FreeBlock(table)
+}
+
+fn writeProtectiveRecord(disk Block, sectors u64) void {
+    disk.Poke8(450, 238)
+    disk.Poke32(454, 1)
+    var covered = sectors - 1
+    if covered > 4294967295 {
+        covered = 4294967295
+    }
+    disk.Poke32(458, narrow32(covered))
+    disk.Poke8(510, 85)
+    disk.Poke8(511, 170)
+}
+
+fn writeTableHeader(disk Block, table Block, at u64, other u64, entries u64, entriesCrc u32) void {
+    const start = at * sectorSize()
+    const sectors = disk.size / sectorSize()
+    disk.Poke64(start, 6075990659671082565)
+    disk.Poke32(start + 8, 65536)
+    disk.Poke32(start + 12, 92)
+    disk.Poke32(start + 16, 0)
+    disk.Poke64(start + 24, at)
+    disk.Poke64(start + 32, other)
+    disk.Poke64(start + 40, 2 + tableSectors())
+    disk.Poke64(start + 48, sectors - 2 - tableSectors())
+    putGuid(disk, start + 56, 1397313108, 22601, 20034, 20312, 75081720745521)
+    disk.Poke64(start + 72, entries)
+    disk.Poke32(start + 80, narrow32(tableEntries()))
+    disk.Poke32(start + 84, narrow32(tableEntrySize()))
+    disk.Poke32(start + 88, entriesCrc)
+    disk.Poke32(start + 16, crcOf(table, disk, start, 92))
+}
+
+// Puts a GUID as the table stores it: the first three fields little
+// endian, the last eight bytes as written.
+fn putGuid(out Block, at u64, first u32, second u16, third u16, fourth u16, rest u64) void {
+    out.Poke32(at, first)
+    out.Poke16(at + 4, second)
+    out.Poke16(at + 6, third)
+    out.Poke8(at + 8, narrow8(u64.From(fourth >> 8)))
+    out.Poke8(at + 9, narrow8(u64.From(fourth)))
+    var index u64 = 0
+    while index < 6 {
+        out.Poke8(at + 10 + index, narrow8(rest >> ((5 - index) * 8)))
+        index += 1
+    }
+}
+
+fn putName(out Block, at u64, name String) void {
+    const length = u64.From(len(name))
+    var index u64 = 0
+    while index < length {
+        out.Poke8(at + index * 2, textByte(name, index))
+        index += 1
+    }
+}
+
+fn copyBlock(from Block, to Block, at u64) void {
+    var index u64 = 0
+    while index < from.size {
+        to.Poke8(at + index, from.Peek8(index))
+        index += 1
+    }
+}
