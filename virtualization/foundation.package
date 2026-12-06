@@ -1,6 +1,6 @@
 format foundation.package/v1
 name virtualization
-version 0.1.1
+version 0.1.2
 sdk ^1.2.0
 target linux
 source src
