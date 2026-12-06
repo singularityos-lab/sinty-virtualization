@@ -4,7 +4,7 @@ import std.bytes
 import std.collections
 
 fn testPipe(ram Ram) own SintyPipe {
-    NewSintyPipe(Machine { system = 0 - 1 vm = 0 - 1 runSize = 0 arm = false }, ram, 20)
+    NewSintyPipe(Machine { system = 0 - 1 vm = 0 - 1 runSize = 0 arm = false }, ram, 20, 2)
 }
 
 fn testPipeRam() Ram {
@@ -234,4 +234,10 @@ test "closing a channel drops the records waiting for it" {
     pipe.Write(56, pipeClose())
     expect(pipe.Read(64) == 0)
     FreeBlock(ram.low)
+}
+
+test "the device tells the guest which services the host offers" {
+    var pipe = testPipe(testPipeRam())
+    expect(pipe.Read(128) == 1 << pipeServiceVtest())
+    expect(pipe.Read(0) == 1)
 }

@@ -315,7 +315,11 @@ task runPci(
         3758161920,
         pipeWindowBase()
     )
-    var pipe = NewSintyPipe(machine, RamAt(layout), 20)
+    var services u32 = 0
+    if graphics != "" {
+        services = 1 << pipeServiceVtest()
+    }
+    var pipe = NewSintyPipe(machine, RamAt(layout), 20, services)
     var window = NewPipeWindow(pipeWindowBase())
     var link = NewPipeLink()
     var display = NewSintyDisplay(machine, RamAt(layout), 19, screen.Order)

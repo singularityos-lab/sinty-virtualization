@@ -178,6 +178,7 @@ struct SintyPipe {
     status u32
     asserted bool
     freeing u64
+    services u32
     channels [16]PipeChannel
     requests own collections.Queue<own PipeRequest>
     incoming own collections.Queue<own PipeIncoming>
@@ -187,6 +188,7 @@ struct SintyPipe {
         if offset == 4 return pipeChannelCount()
         if offset == 8 return self.status
         if offset == 12 return self.chosen
+        if offset == 128 return self.services
         if offset >= 16 && offset < 128 return self.channels[usize.From(self.chosen)].Read(offset)
         0
     }
@@ -532,7 +534,7 @@ fn min32(left u32, right u32) u32 {
     right
 }
 
-fn NewSintyPipe(machine Machine, ram Ram, line u32) own SintyPipe {
+fn NewSintyPipe(machine Machine, ram Ram, line u32, services u32) own SintyPipe {
     own SintyPipe {
         ram = ram
         machine = machine
@@ -541,6 +543,7 @@ fn NewSintyPipe(machine Machine, ram Ram, line u32) own SintyPipe {
         status = 0
         asserted = false
         freeing = 0
+        services = services
         channels = [
             noPipeChannel(),
             noPipeChannel(),
