@@ -168,3 +168,73 @@ test "a socket that takes no more keeps the rest until it can" {
     linux.CloseDescriptor(accepted.Descriptor)
     linux.CloseDescriptor(listener)
 }
+
+fn waitArrival(channel u32, descriptor i32) own PipeArrival {
+    own PipeArrival {
+        Channel = channel
+        Data = bytes.FromText("")
+        Descriptor = descriptor
+        HungUp = false
+        Finished = 0
+        Waiting = 0
+        Ready = 0
+    }
+}
+
+test "a descriptor with no size is watched and its channel told when it is ready" {
+    const made = linux.NewPoller() else error {
+        panic("no poller")
+    }
+    var poller = made
+    const ends = linux.Pipe() else {
+        panic("no pipe")
+    }
+    var waits = NewPipeWaits()
+    var given = collections.NewQueue<own PipeArrival>()
+    given.Enqueue(waitArrival(7, ends.Reader))
+    var watched = waits.Watch(&poller, $given)
+    var token u32 = 0
+    match watched.Dequeue() {
+        Some(arrival): {
+            expect(arrival.Descriptor < 0 && arrival.Waiting != 0 && arrival.Channel == 7)
+            token = arrival.Waiting
+        }
+        None: expect(false)
+    }
+    discard linux.WriteAll(ends.Writer, bytes.FromText("r"))
+    const ready = poller.Wait(1000) else error {
+        panic("no event")
+    }
+    expect(ready.Token == pipeFirstWaitToken() + u64.From(token))
+    var told = waits.Ready(&poller, token)
+    match told.Dequeue() {
+        Some(arrival): expect(arrival.Ready == token && arrival.Channel == 7)
+        None: expect(false)
+    }
+    linux.CloseDescriptor(ends.Writer)
+}
+
+test "the waits of a channel that closes are forgotten" {
+    const made = linux.NewPoller() else error {
+        panic("no poller")
+    }
+    var poller = made
+    const ends = linux.Pipe() else {
+        panic("no pipe")
+    }
+    var waits = NewPipeWaits()
+    var given = collections.NewQueue<own PipeArrival>()
+    given.Enqueue(waitArrival(2, ends.Reader))
+    var watched = waits.Watch(&poller, $given)
+    var token u32 = 0
+    match watched.Dequeue() {
+        Some(arrival): {
+            token = arrival.Waiting
+        }
+        None: expect(false)
+    }
+    waits.Drop(&poller, 2)
+    var told = waits.Ready(&poller, token)
+    expect(told.Len() == 0)
+    linux.CloseDescriptor(ends.Writer)
+}

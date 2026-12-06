@@ -23,15 +23,32 @@ fn pipeFirstSlot() u32 {
     16
 }
 
+// The first token of the descriptors the socket task watches for a
+// channel, one past the wake-up pipe's.
+fn pipeFirstWaitToken() u64 {
+    65
+}
+
 // What a channel's socket gave: bytes, a descriptor that came with the
-// bytes after it, that the service hung up, or that an order of the
-// given kind is done.
+// bytes after it, that the service hung up, that an order of the given
+// kind is done, or that a descriptor is watched under a token or became
+// ready.
 struct PipeArrival {
     Channel u32
     Data own bytes.Bytes
     Descriptor i32
     HungUp bool
     Finished u32
+    Waiting u32
+    Ready u32
+}
+
+// A descriptor a service passed that cannot be mapped, such as the
+// eventfd of a wait, watched until it becomes readable.
+struct PipeWait {
+    Token u32
+    Channel u32
+    Descriptor i32
 }
 
 // Owns the sockets of the open channels: connects them, writes what the
@@ -52,6 +69,7 @@ task servePipeSockets(
     discard poller.Watch(wake, pipeWakeToken())
     var watched [16]i32 = noPipeSockets()
     var unsent = collections.NewQueue<own PipeOrder>()
+    var waits = NewPipeWaits()
     while true {
         const ready = poller.Wait(0 - 1) else error {
             return
@@ -62,13 +80,20 @@ task servePipeSockets(
             const order = orders.receive() else error {
                 return
             }
+            if order.Kind != pipeDoorbell() {
+                waits.Drop(&poller, order.Channel)
+            }
             out = obeyPipe(&poller, &watched, &unsent, graphics, $order)
+        }
+        if ready.Token >= pipeFirstWaitToken() {
+            out = waits.Ready(&poller, narrow32(ready.Token - pipeFirstWaitToken()))
         }
         if ready.Token < u64.From(pipeChannelCount()) && ready.Writable {
             out = flushPipe(&poller, &watched, &unsent, narrow32(ready.Token))
         }
         if ready.Token < u64.From(pipeChannelCount()) && !ready.Writable {
-            out = readPipe(&poller, &watched, narrow32(ready.Token))
+            const read = readPipe(&poller, &watched, narrow32(ready.Token))
+            out = waits.Watch(&poller, $read)
         }
         var more = true
         while more {
@@ -283,6 +308,123 @@ fn closePipe(
     }
 }
 
+// The descriptors services passed that cannot be mapped, such as the
+// eventfd of a wait, watched until they become readable.
+struct PipeWaits {
+    list own collections.Queue<PipeWait>
+    next u32
+
+    // Watches every descriptor among the arrivals that has no size, so
+    // cannot be a blob, and tells the guest the token it is watched under
+    // instead.
+    fn Watch(
+        &self,
+        &poller linux.Poller,
+        $arrivals own collections.Queue<own PipeArrival>
+    ) own collections.Queue<own PipeArrival> {
+        var out = collections.NewQueue<own PipeArrival>()
+        var given = arrivals
+        var more = true
+        while more {
+            match given.Dequeue() {
+                Some(arrival): {
+                    var kept = arrival
+                    if kept.Descriptor >= 0 && descriptorBytes(kept.Descriptor) == 0 {
+                        const token = self.take()
+                        discard poller.Watch(kept.Descriptor, pipeFirstWaitToken() + u64.From(token))
+                        self.list.Enqueue(PipeWait {
+                            Token = token
+                            Channel = kept.Channel
+                            Descriptor = kept.Descriptor
+                        })
+                        kept.Descriptor = 0 - 1
+                        kept.Waiting = token
+                    }
+                    out.Enqueue($kept)
+                }
+                None: {
+                    more = false
+                }
+            }
+        }
+        out
+    }
+
+    fn take(&self) u32 {
+        const token = self.next
+        self.next += 1
+        if self.next == 0 {
+            self.next = 1
+        }
+        token
+    }
+
+    // Stops watching the descriptor under `token`, which became ready,
+    // and tells its channel.
+    fn Ready(&self, &poller linux.Poller, token u32) own collections.Queue<own PipeArrival> {
+        var out = collections.NewQueue<own PipeArrival>()
+        var count = self.list.Len()
+        while count > 0 {
+            count -= 1
+            match self.list.Dequeue() {
+                Some(wait): {
+                    if wait.Token != token {
+                        self.list.Enqueue(wait)
+                        continue
+                    }
+                    discard linux.ReadSome(wait.Descriptor, 8)
+                    discard poller.Forget(wait.Descriptor)
+                    linux.CloseDescriptor(wait.Descriptor)
+                    out.Enqueue(own PipeArrival {
+                        Channel = wait.Channel
+                        Data = bytes.FromText("")
+                        Descriptor = 0 - 1
+                        HungUp = false
+                        Finished = 0
+                        Waiting = 0
+                        Ready = token
+                    })
+                }
+                None: {}
+            }
+        }
+        out
+    }
+
+    // Forgets the waits of a channel that opens or closes again.
+    fn Drop(&self, &poller linux.Poller, channel u32) void {
+        var count = self.list.Len()
+        while count > 0 {
+            count -= 1
+            match self.list.Dequeue() {
+                Some(wait): {
+                    if wait.Channel != channel {
+                        self.list.Enqueue(wait)
+                        continue
+                    }
+                    discard poller.Forget(wait.Descriptor)
+                    linux.CloseDescriptor(wait.Descriptor)
+                }
+                None: {}
+            }
+        }
+    }
+}
+
+fn NewPipeWaits() own PipeWaits {
+    own PipeWaits {
+        list = collections.NewQueue<PipeWait>()
+        next = 1
+    }
+}
+
+fn descriptorBytes(descriptor i32) u64 {
+    const size = linux.DescriptorSize(descriptor) else error {
+        return 0
+    }
+    size
+}
+
 fn pipeEnd(channel u32) own PipeArrival {
     own PipeArrival {
         Channel = channel
@@ -290,6 +432,8 @@ fn pipeEnd(channel u32) own PipeArrival {
         Descriptor = 0 - 1
         HungUp = true
         Finished = 0
+        Waiting = 0
+        Ready = 0
     }
 }
 
@@ -300,6 +444,8 @@ fn pipeDone(channel u32, kind u32) own PipeArrival {
         Descriptor = 0 - 1
         HungUp = false
         Finished = kind
+        Waiting = 0
+        Ready = 0
     }
 }
 
@@ -338,6 +484,8 @@ fn arrivalsOf(
                     Descriptor = handed
                     HungUp = false
                     Finished = 0
+                    Waiting = 0
+                    Ready = 0
                 })
             }
             None: {
@@ -363,6 +511,8 @@ fn pipeBytes(channel u32, $data own bytes.Bytes, ended bool) own PipeArrival {
         Descriptor = 0 - 1
         HungUp = ended
         Finished = 0
+        Waiting = 0
+        Ready = 0
     }
 }
 
@@ -627,6 +777,13 @@ fn takeArrival(
     if arrival.Finished != 0 {
         link.Finished(channel, arrival.Finished)
         return
+    }
+    if arrival.Ready != 0 {
+        pipe.Ready(channel, arrival.Ready)
+        return
+    }
+    if arrival.Waiting != 0 {
+        pipe.Wait(channel, arrival.Waiting)
     }
     if arrival.Descriptor >= 0 {
         match window.Place(machine, channel, arrival.Descriptor) {

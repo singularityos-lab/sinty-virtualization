@@ -23,6 +23,14 @@ fn pipeRecordHungUp() u32 {
     3
 }
 
+fn pipeRecordWait() u32 {
+    4
+}
+
+fn pipeRecordReady() u32 {
+    5
+}
+
 fn pipeOpen() u32 {
     1
 }
@@ -357,6 +365,18 @@ struct SintyPipe {
         FreeBlock(block)
     }
 
+    // Queues the notice that a descriptor the service passed, which
+    // cannot be mapped, is now watched under `token`.
+    fn Wait(&self, channel u32, token u32) void {
+        self.enqueue(channel, pipeRecordWait(), tokenBytes(token))
+    }
+
+    // Queues the notice that the descriptor watched under `token` became
+    // ready.
+    fn Ready(&self, channel u32, token u32) void {
+        self.enqueue(channel, pipeRecordReady(), tokenBytes(token))
+    }
+
     fn enqueue(&self, channel u32, kind u32, data bytes.Bytes) void {
         if channel >= pipeChannelCount() || !self.channels[usize.From(channel)].open return
         match pipeRecord(kind, data) {
@@ -487,6 +507,20 @@ fn copyBetween(from Block, at u64, to Block, into u64, length u64) void {
         to.Poke8(into + index, from.Peek8(at + index))
         index += 1
     }
+}
+
+fn tokenBytes(token u32) own bytes.Bytes {
+    const block = NewBlock(4)
+    block.Poke32(0, token)
+    var out = bytes.FromText("")
+    match bytes.CopyFromRaw(block.At(0, 4), 4) {
+        Ok(data): {
+            out = data
+        }
+        Err(error): {}
+    }
+    FreeBlock(block)
+    out
 }
 
 fn pipeBit(channel u32) u32 {
