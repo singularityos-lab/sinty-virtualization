@@ -331,7 +331,8 @@ struct PipeWaits {
                     var kept = arrival
                     if kept.Descriptor >= 0 && descriptorBytes(kept.Descriptor) == 0 {
                         const token = self.take()
-                        discard poller.Watch(kept.Descriptor, pipeFirstWaitToken() + u64.From(token))
+                        const watched = pipeFirstWaitToken() + u64.From(token)
+                        discard poller.Watch(kept.Descriptor, watched)
                         self.list.Enqueue(PipeWait {
                             Token = token
                             Channel = kept.Channel

@@ -310,3 +310,52 @@ test "unplugging a head completes its open commit" {
     expect(display.Read(132) == 2)
     expect(display.Read(136 + 4) == 30)
 }
+
+fn installMessage(length i32) TaskMessage {
+    TaskMessage {
+        Kind = taskInstall()
+        Task = 0
+        X = length
+        Y = 0
+        Width = 0
+        Height = 0
+        Flags = 0
+        Text = ""
+    }
+}
+
+fn inboxKind(ram Ram, slot u64) u32 {
+    match ram.Span(65536 + slot * taskEntry(), taskEntry()) {
+        Some(entry): ReadTaskMessage(entry).Kind
+        None: 0
+    }
+}
+
+test "a task sent before the guest sets up its inbox waits and arrives once it does" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    expect(display.SendTask(installMessage(12)))
+    discard display.Write(92, 65536)
+    discard display.Write(96, 0)
+    expect(display.Read(104) == 0)
+    discard display.Write(100, 4)
+    expect(display.Read(104) == 1)
+    expect(inboxKind(ram, 0) == taskInstall())
+}
+
+test "a task that finds the inbox full waits until the guest takes one" {
+    const ram = testRam()
+    var display = testDisplay(ram, .Xbgr)
+    discard display.Write(92, 65536)
+    discard display.Write(96, 0)
+    discard display.Write(100, 2)
+    expect(display.SendTask(installMessage(1)))
+    expect(display.SendTask(installMessage(2)))
+    expect(display.Read(104) == 1)
+    discard display.Write(108, 1)
+    expect(display.Read(104) == 0)
+    match ram.Span(65536 + taskEntry(), taskEntry()) {
+        Some(entry): expect(ReadTaskMessage(entry).X == 2)
+        None: panic("no inbox entry")
+    }
+}

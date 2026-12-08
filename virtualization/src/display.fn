@@ -187,6 +187,7 @@ struct SintyDisplay {
     inEntries u32
     inHead u32
     inTail u32
+    waiting own collections.Queue<TaskMessage>
     received own collections.Queue<TaskMessage>
     apps own AppPieces
     heads [8]Head
@@ -328,10 +329,12 @@ struct SintyDisplay {
             self.inEntries = value
             self.inHead = 0
             self.inTail = 0
+            self.passTasks()
             return
         }
         if offset == 108 && powerOfTwo(self.inEntries) {
             self.inTail = value % self.inEntries
+            self.passTasks()
         }
     }
 
@@ -365,23 +368,43 @@ struct SintyDisplay {
         self.apps.TakeApp()
     }
 
-    // Queues `message` for the guest and raises the interrupt; returns
-    // false when the guest has no ring yet or its ring is full.
+    // Passes a message to the guest's tasks, keeping it until the guest
+    // has set up its inbox and has room; false when too many wait.
     fn SendTask(&self, message TaskMessage) bool {
+        if self.waiting.Len() >= displayWaitingTasks() return false
+        self.waiting.Enqueue(copyTaskMessage(message))
+        self.passTasks()
+        true
+    }
+
+    fn inboxRoom(self) bool {
         if self.inbox == 0 || !powerOfTwo(self.inEntries) return false
-        const next = (self.inHead + 1) % self.inEntries
-        if next == self.inTail return false
-        const at = self.inbox + u64.From(self.inHead) * taskEntry()
-        match self.ram.Span(at, taskEntry()) {
-            Some(entry): WriteTaskMessage(entry, message)
-            None: {
-                return false
+        (self.inHead + 1) % self.inEntries != self.inTail
+    }
+
+    fn passTasks(&self) void {
+        var passed = false
+        while self.inboxRoom() && self.waiting.Len() > 0 {
+            const at = self.inbox + u64.From(self.inHead) * taskEntry()
+            const entry = match self.ram.Span(at, taskEntry()) {
+                Some(found): found
+                None: {
+                    break
+                }
             }
+            const message = match self.waiting.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            WriteTaskMessage(entry, message)
+            self.inHead = (self.inHead + 1) % self.inEntries
+            passed = true
         }
-        self.inHead = next
+        if !passed return
         self.status = self.status | 8
         self.Signal()
-        true
     }
 
     fn run(&self, head u32) Option<DisplayFrame> {
@@ -865,6 +888,10 @@ fn unsigned(value i64) u64 {
     }
 }
 
+fn displayWaitingTasks() i32 {
+    64
+}
+
 fn smaller64u(first u64, second u64) u64 {
     if first < second return first
     second
@@ -899,6 +926,7 @@ fn NewSintyDisplay(machine Machine, ram Ram, line u32, order PixelOrder) SintyDi
         inEntries = 0
         inHead = 0
         inTail = 0
+        waiting = collections.NewQueue<TaskMessage>()
         received = collections.NewQueue<TaskMessage>()
         apps = NewAppPieces()
         heads = [noHead(), noHead(), noHead(), noHead(), noHead(), noHead(), noHead(), noHead()]

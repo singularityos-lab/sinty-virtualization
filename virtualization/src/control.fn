@@ -196,7 +196,7 @@ struct Control {
                 Kind = taskTheme()
                 Task = 0
                 X = signed32Of(color)
-                Y = 1 if numberOf(fieldOf(line, 2)) == 1 else 0
+                Y = oneWhen(numberOf(fieldOf(line, 2)) == 1)
                 Width = 0
                 Height = 0
                 Flags = 0

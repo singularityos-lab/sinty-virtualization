@@ -853,7 +853,7 @@ struct Link {
                 Kind = taskTheme()
                 Task = 0
                 X = signed32Of(self.partial.Peek32(at + 8) & 16777215)
-                Y = 1 if self.partial.Peek32(at + 12) == 1 else 0
+                Y = oneWhen(self.partial.Peek32(at + 12) == 1)
                 Width = 0
                 Height = 0
                 Flags = 0
@@ -1136,4 +1136,9 @@ fn complain(message String) void {
 // machine's order: left, right and middle.
 fn machineButtons(held u32) u32 {
     (held & 1) | (held & 2) * 2 | (held & 4) / 2
+}
+
+fn oneWhen(held bool) i32 {
+    if held return 1
+    0
 }
