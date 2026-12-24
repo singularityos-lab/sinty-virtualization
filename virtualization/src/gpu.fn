@@ -357,11 +357,12 @@ struct GpuServer {
         }
         self.clients[index].Created = true
         self.clients[index].Capset = set
+        // Contexts drawn by OpenGL all share the descriptor of the renderer,
+        // which stays watched whatever channel goes.
         const watched = self.renderer.ContextPollDescriptor(context)
+        if watched < 0 || watched == self.renderer.PollDescriptor() return true
         self.clients[index].Poll = watched
-        if watched >= 0 {
-            discard poller.Watch(watched, gpuContextToken(channel))
-        }
+        discard poller.Watch(watched, gpuContextToken(channel))
         true
     }
 
