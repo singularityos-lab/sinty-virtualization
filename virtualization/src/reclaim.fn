@@ -63,8 +63,9 @@ struct SintyMemory {
     }
 
     fn release(&self, count u32) void {
-        const list = self.ram.Span(self.list, u64.From(count) * 16) else {
-            return
+        const list = match self.ram.Span(self.list, u64.From(count) * 16) {
+            Some(found): found
+            None: { return }
         }
         var index u64 = 0
         while index < u64.From(count) {
