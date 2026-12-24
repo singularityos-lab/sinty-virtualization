@@ -20,6 +20,7 @@ struct options {
     disk String
     data String
     graphics String
+    gpu String
     failure String
 }
 
@@ -28,7 +29,8 @@ fn usage() String {
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
         "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
-        "         [--sinty-input] [--no-sound] [--heads SOCKET] [--graphics SOCKET]\n"
+        "         [--sinty-input] [--no-sound] [--heads SOCKET] [--graphics SOCKET]\n" +
+        "         [--gpu] [--gpu-library FILE]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -65,6 +67,7 @@ fn parseOptions(args [String]) own options {
         disk = ""
         data = ""
         graphics = ""
+        gpu = ""
         failure = ""
     }
     const count = len(args)
@@ -73,6 +76,11 @@ fn parseOptions(args [String]) own options {
         const name = text.Copy(args[index])
         if name == "--window" {
             parsed.window = true
+            index += 1
+            continue
+        }
+        if name == "--gpu" {
+            parsed.gpu = "libvirglrenderer.so.1"
             index += 1
             continue
         }
@@ -144,7 +152,7 @@ fn applyOption(&parsed options, name String, value String) String {
 
 fn isPathOption(name String) bool {
     name == "--disk" || name == "--data" || name == "--control" || name == "--graphics" ||
-        name == "--heads"
+        name == "--heads" || name == "--gpu-library"
 }
 
 // Sets the option `name` that names a file or socket to `value`.
@@ -164,6 +172,10 @@ fn applyPath(&parsed options, name String, value String) String {
     }
     if name == "--graphics" {
         parsed.graphics = copied
+        return ""
+    }
+    if name == "--gpu-library" {
+        parsed.gpu = copied
         return ""
     }
     parsed.heads = copied
@@ -244,6 +256,7 @@ fn main(args [String]) i32 {
         disk as disk
         data as data
         graphics as graphics
+        gpu as gpu
         failure as failure
     } = parsed
     discard failure
@@ -262,6 +275,7 @@ fn main(args [String]) i32 {
         Disk = disk
         Data = data
         Graphics = graphics
+        Gpu = gpu
     })
 }
 

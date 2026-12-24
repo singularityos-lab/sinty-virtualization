@@ -176,6 +176,7 @@ struct LinkBuffer {
     pages Block
     count u32
     last u32
+    blob u64
 }
 
 fn noLinkBuffer() LinkBuffer {
@@ -187,6 +188,7 @@ fn noLinkBuffer() LinkBuffer {
         pages = emptyBlock()
         count = 0
         last = 0
+        blob = 0
     }
 }
 
@@ -240,6 +242,7 @@ struct Link {
     nextId u32
     maker i32
     ram Ram
+    windows GuestWindows
     partial Block
     held u64
     sent u64
@@ -638,22 +641,36 @@ struct Link {
         self.buffers[slot] = noLinkBuffer()
     }
 
+    // Learns of a blob that came into the pipe's window or left it,
+    // forgetting the buffers passed on from one that left.
+    fn NoteWindow(&self, change WindowChange) void {
+        if !change.Placed {
+            var slot usize = 0
+            while slot < linkBuffers() {
+                if self.buffers[slot].used && self.buffers[slot].blob == change.Address {
+                    self.forget(slot, false)
+                }
+                slot += 1
+            }
+        }
+        self.windows.Note(change)
+    }
+
     // Returns the id of the buffer the program knows for `layer`,
     // passing it as a dma-buf first if it is new.
     fn bufferFor(&self, head u32, layer Layer, sequence u32) Option<u32> {
+        const first = self.ram.Read64(layer.List)
+        if self.windows.Holds(first) return self.windowBuffer(head, layer, sequence, first)
         const offsets = GuestPages(self.ram, layer.List, layer.Pages) else reason {
             self.failOnce(head, reason)
             return .None
         }
-        const size = u64.From(layer.Pages) * 8
-        var slot usize = 0
-        while slot < linkBuffers() {
-            if self.knows(slot, head, layer.Pages, offsets, size) {
+        match self.known(head, layer.Pages, offsets, sequence) {
+            Some(id): {
                 FreeBlock(offsets)
-                self.buffers[slot].last = sequence
-                return .Some(self.buffers[slot].id)
+                return .Some(id)
             }
-            slot += 1
+            None: {}
         }
         const file = self.ram.descriptor
         const descriptor = PagesDmabuf(self.maker, file, offsets, layer.Pages) else reason {
@@ -661,6 +678,78 @@ struct Link {
             self.failOnce(head, reason)
             return .None
         }
+        .Some(self.remember(head, sequence, descriptor, offsets, layer.Pages, 0))
+    }
+
+    // Passes on a buffer the guest keeps in the pipe's window: the file
+    // behind its blob as it is when that is a dma-buf, as one made of
+    // its memory file otherwise. Nothing is copied either way.
+    fn windowBuffer(&self, head u32, layer Layer, sequence u32, first u64) Option<u32> {
+        const count = u64.From(layer.Pages)
+        var found = WindowFile { Descriptor = 0 - 1 Size = 0 }
+        match self.windows.FileAt(first) {
+            Some(file): {
+                found = file
+            }
+            None: {
+                self.failOnce(head, "the buffer does not start a blob of the window")
+                return .None
+            }
+        }
+        if count == 0 || count * guestPage() > found.Size {
+            self.failOnce(head, "the buffer is larger than its blob")
+            return .None
+        }
+        const pages = NewBlock(count * 8)
+        var at u64 = 0
+        while at < count {
+            const address = self.ram.Read64(layer.List + at * 8)
+            if address != first + at * guestPage() {
+                FreeBlock(pages)
+                self.failOnce(head, "the buffer is not one piece of the window")
+                return .None
+            }
+            pages.Poke64(at * 8, address)
+            at += 1
+        }
+        match self.known(head, layer.Pages, pages, sequence) {
+            Some(id): {
+                FreeBlock(pages)
+                return .Some(id)
+            }
+            None: {}
+        }
+        const descriptor = WindowDmabuf(self.maker, found.Descriptor, layer.Pages) else reason {
+            FreeBlock(pages)
+            self.failOnce(head, reason)
+            return .None
+        }
+        .Some(self.remember(head, sequence, descriptor, pages, layer.Pages, first))
+    }
+
+    fn known(&self, head u32, count u32, pages Block, sequence u32) Option<u32> {
+        const size = u64.From(count) * 8
+        var slot usize = 0
+        while slot < linkBuffers() {
+            if self.knows(slot, head, count, pages, size) {
+                self.buffers[slot].last = sequence
+                return .Some(self.buffers[slot].id)
+            }
+            slot += 1
+        }
+        .None
+    }
+
+    // Keeps a new buffer and passes it to the program, returning its id.
+    fn remember(
+        &self,
+        head u32,
+        sequence u32,
+        descriptor i32,
+        pages Block,
+        count u32,
+        blob u64
+    ) u32 {
         const free = self.freeSlot(sequence)
         self.nextId += 1
         self.buffers[free] = LinkBuffer {
@@ -668,15 +757,16 @@ struct Link {
             head = head
             id = self.nextId
             descriptor = descriptor
-            pages = offsets
-            count = layer.Pages
+            pages = pages
+            count = count
             last = sequence
+            blob = blob
         }
-        const length = u64.From(layer.Pages) * guestPage()
+        const length = u64.From(count) * guestPage()
         const low = narrow32(length)
         const high = narrow32(length >> 32)
         self.send([linkBuffer(), head, self.nextId, low, high, 0, 0, 0], descriptor)
-        .Some(self.nextId)
+        self.nextId
     }
 
     fn knows(self, slot usize, head u32, count u32, offsets Block, size u64) bool {
@@ -1062,6 +1152,7 @@ fn NoLink() own Link {
         nextId = 0
         maker = 0 - 1
         ram = Ram { low = emptyBlock() high = emptyBlock() highStart = 0 descriptor = 0 - 1 }
+        windows = NoGuestWindows()
         partial = emptyBlock()
         held = 0
         sent = 0

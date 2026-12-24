@@ -162,6 +162,7 @@ fn noHead() Head {
 // 52 commit sequence, 56 head of the plane or of the commit.
 struct SintyDisplay {
     ram Ram
+    windows GuestWindows
     machine Machine
     line u32
     screen Block
@@ -194,6 +195,27 @@ struct SintyDisplay {
     planeHeads [32]u32
     selected u32
     shownHeads u32
+
+    // Learns of a blob that came into the pipe's window or left it, so
+    // planes kept there are drawn too. The window keeps the blob's file.
+    fn NoteWindow(&self, change WindowChange) void {
+        self.windows.Note(WindowChange {
+            Address = change.Address
+            Base = change.Base
+            Size = change.Size
+            Descriptor = 0 - 1
+            Placed = change.Placed
+        })
+    }
+
+    // Returns guest memory from `address` for `length` bytes, in RAM or
+    // in the pipe's window.
+    fn span(self, address u64, length u64) Option<Block> {
+        match self.ram.Span(address, length) {
+            Some(found): .Some(found)
+            None: self.windows.Span(address, length)
+        }
+    }
 
     fn Read(&self, offset u64) u32 {
         if offset == 0 return 1
@@ -724,7 +746,7 @@ struct SintyDisplay {
             const inside = at % 4096
             const piece = smaller64u(length - done, 4096 - inside)
             const address = self.ram.Read64(list + page * 8)
-            match self.ram.Span(address + inside, piece) {
+            match self.span(address + inside, piece) {
                 Some(span): {
                     putPixels(canvas, target + done, span, piece, kind)
                 }
@@ -901,6 +923,7 @@ fn NewSintyDisplay(machine Machine, ram Ram, line u32, order PixelOrder) SintyDi
     const table = u64.From(displayPlanes()) * displayEntry()
     SintyDisplay {
         ram = ram
+        windows = NoGuestWindows()
         machine = machine
         line = line
         screen = emptyBlock()

@@ -1,6 +1,8 @@
 package virtualization
 
+import linux
 import std.bytes
+import std.collections
 
 // The PCI configuration space of bus 0, reached through ports 0xCF8 and
 // 0xCFC on the PC and as ECAM memory on arm64: a host bridge in slot 0,
@@ -301,10 +303,11 @@ task runPci(
     $hostTasks Receiver<TaskMessage>,
     $heads Receiver<HeadRequest>,
     $guestApps Sender<own bytes.Bytes>,
-    $graphics String,
+    graphics bool,
     pipeWake i32,
     $pipeOrders Sender<own PipeOrder>,
-    $pipeArrivals Receiver<own PipeArrival>
+    $pipeArrivals Receiver<own PipeArrival>,
+    $windowChanges Sender<WindowChange>
 ) void {
     var bus = NewPci(
         3758096384,
@@ -316,7 +319,7 @@ task runPci(
         pipeWindowBase()
     )
     var services u32 = 0
-    if graphics != "" {
+    if graphics {
         services = 1 << pipeServiceVtest()
     }
     var pipe = NewSintyPipe(machine, RamAt(layout), 20, services)
@@ -404,9 +407,27 @@ task runPci(
                 discard answered
                 serveDisk(&bus, &disk)
                 servePipeRequests(&pipe, &window, &link, machine, graphics)
+                var changes = passWindow(&window, &display)
+                while !changes.IsEmpty() {
+                    match changes.Dequeue() {
+                        Some(change): {
+                            discard windowChanges.send(change)
+                        }
+                        None: {}
+                    }
+                }
             }
             const arrival = pipeArrivals.receive(): {
                 takeArrival(&pipe, &window, &link, machine, arrival)
+                var changes = passWindow(&window, &display)
+                while !changes.IsEmpty() {
+                    match changes.Dequeue() {
+                        Some(change): {
+                            discard windowChanges.send(change)
+                        }
+                        None: {}
+                    }
+                }
             }
             const command = hostTasks.receive(): {
                 discard display.SendTask(command)
@@ -633,3 +654,33 @@ fn plugHead(&display SintyDisplay, asked HeadRequest) void {
     display.AttachHead(asked.Head, asked.Width, asked.Height, memory)
 }
 
+
+// Tells the display of the blobs that came into the pipe's window or left
+// it, and returns the changes for the task that passes buffers on, each
+// blob that came with its own copy of the file behind it.
+fn passWindow(&window PipeWindow, &display SintyDisplay) own collections.Queue<WindowChange> {
+    var passed = collections.NewQueue<WindowChange>()
+    var going = true
+    while going {
+        match window.TakeChange() {
+            Some(change): {
+                display.NoteWindow(change)
+                var copy = change
+                copy.Descriptor = 0 - 1
+                if change.Placed {
+                    match linux.Duplicate(change.Descriptor) {
+                        Ok(copied): {
+                            copy.Descriptor = copied
+                        }
+                        Err(error): {}
+                    }
+                }
+                passed.Enqueue(copy)
+            }
+            None: {
+                going = false
+            }
+        }
+    }
+    passed
+}

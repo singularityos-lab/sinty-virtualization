@@ -42,6 +42,9 @@ struct Config {
     // Names the socket of a vtest server the Sinty pipe connects the
     // guest's graphics channels to, or nothing.
     Graphics String
+    // Names the libvirglrenderer the machine renders the guest's graphics
+    // channels with itself, or nothing. It wins over Graphics.
+    Gpu String
 }
 
 fn fail(reason String) i32 {
@@ -190,19 +193,37 @@ fn Run($config own Config) i32 {
         sender as pipeArrivalSender
         receiver as pipeArrivalReceiver
     } = channel<own PipeArrival>(64)
+    const Channel {
+        sender as windowSender
+        receiver as windowReceiver
+    } = channel<WindowChange>(256)
     const wakeEnds = linux.Pipe() else error {
         return fail("pipe: " + linux.Describe(error))
     }
-    var graphics = text.Copy(parsed.Graphics)
+    const Channel {
+        sender as gpuSender
+        receiver as gpuReceiver
+    } = channel<GpuConnection>(16)
+    var gpuWake i32 = 0 - 1
+    var graphics = parsed.Graphics != "" || parsed.Gpu != ""
     var recording = ""
     if parsed.Control != "" {
         recording = parsed.Control + "/playback.raw"
     }
-    const pool = worker.NewPool(u64.From(processors) + 7)
+    const pool = worker.NewPool(u64.From(processors) + 8)
+    if parsed.Gpu != "" {
+        const gpuEnds = linux.Pipe() else error {
+            return fail("pipe: " + linux.Describe(error))
+        }
+        gpuWake = gpuEnds.Writer
+        pool.Start(spawn serveGpu(text.Copy(parsed.Gpu), gpuEnds.Reader, $gpuReceiver))
+    }
     var socketGraphics = text.Copy(parsed.Graphics)
     pool.Start(spawn servePipeSockets(
             wakeEnds.Reader,
             $socketGraphics,
+            gpuWake,
+            $gpuSender,
             $pipeOrderReceiver,
             $pipeArrivalSender
         ))
@@ -240,10 +261,11 @@ fn Run($config own Config) i32 {
             $hostTaskReceiver,
             $headReceiver,
             $appSender,
-            $graphics,
+            graphics,
             wakeEnds.Writer,
             $pipeOrderSender,
-            $pipeArrivalReceiver
+            $pipeArrivalReceiver,
+            $windowSender
         ))
     var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0
@@ -283,7 +305,8 @@ fn Run($config own Config) i32 {
         $hostTaskSender,
         $headSender,
         $appReceiver,
-        $micAnswers
+        $micAnswers,
+        $windowReceiver
     )
     const code = $driving.wait()
     leave(code)
@@ -474,7 +497,8 @@ task drive(
     $hostTasks Sender<TaskMessage>,
     $heads Sender<HeadRequest>,
     $guestApps Receiver<own bytes.Bytes>,
-    $microphone Sender<u32>
+    $microphone Sender<u32>,
+    $windowChanges Receiver<WindowChange>
 ) i32 {
     var shown = window
     var driver = control
@@ -539,6 +563,7 @@ task drive(
                 headLeft(&shown, message)
             }
             const app = guestApps.receive(): shown.TakeApp($app)
+            const change = windowChanges.receive(): shown.NoteWindow(change)
             timeout 16.milliseconds: {}
             else error: {
                 discard error

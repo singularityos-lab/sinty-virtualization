@@ -1,0 +1,137 @@
+package virtualization
+
+import linux
+
+// The most blobs the pipe's window holds at once.
+fn guestWindowCount() u64 {
+    256
+}
+
+fn guestWindowEntry() u64 {
+    32
+}
+
+// A blob the pipe placed in its window or took out of it, as the tasks
+// that read guest buffers learn of it: where it lies in the guest, the
+// memory mapped there, and the file behind it, which whoever takes the
+// change must close.
+struct WindowChange {
+    // Holds the guest address of the blob.
+    Address u64
+    // Holds the host address of the memory mapped at Address.
+    Base u64
+    // Holds the size of the blob in bytes.
+    Size u64
+    // Holds a descriptor of the file behind the blob, or -1.
+    Descriptor i32
+    // Tells whether the blob arrived, and not left.
+    Placed bool
+}
+
+// The blobs of the pipe's window, by guest address, so buffers the guest
+// keeps there can be read and passed on like those in its RAM.
+struct GuestWindows {
+    table Block
+
+    // Records a change of the window, closing the file of a blob that
+    // left.
+    fn Note(&self, change WindowChange) void {
+        if self.table.size == 0 {
+            self.table = NewBlock(guestWindowCount() * guestWindowEntry())
+        }
+        if !change.Placed {
+            self.remove(change.Address)
+            return
+        }
+        self.remove(change.Address)
+        var index u64 = 0
+        while index < guestWindowCount() {
+            const entry = index * guestWindowEntry()
+            if self.table.Peek64(entry + 16) == 0 {
+                self.table.Poke64(entry, change.Address)
+                self.table.Poke64(entry + 8, change.Base)
+                self.table.Poke64(entry + 16, change.Size)
+                self.table.Poke64(entry + 24, u64.From(wordOf32(change.Descriptor)))
+                return
+            }
+            index += 1
+        }
+        closeQuietly(change.Descriptor)
+    }
+
+    fn remove(&self, address u64) void {
+        if self.table.size == 0 return
+        var index u64 = 0
+        while index < guestWindowCount() {
+            const entry = index * guestWindowEntry()
+            const used = self.table.Peek64(entry + 16) != 0
+            if used && self.table.Peek64(entry) == address {
+                closeQuietly(signed32Of(narrow32(self.table.Peek64(entry + 24))))
+                self.table.Poke64(entry + 16, 0)
+            }
+            index += 1
+        }
+    }
+
+    // Returns the index of the blob holding `length` bytes at `address`,
+    // or the number of entries when none does.
+    fn find(self, address u64, length u64) u64 {
+        if self.table.size == 0 return guestWindowCount()
+        var index u64 = 0
+        while index < guestWindowCount() {
+            const entry = index * guestWindowEntry()
+            const start = self.table.Peek64(entry)
+            const size = self.table.Peek64(entry + 16)
+            const inside = size != 0 && address >= start && address - start < size
+            if inside && length <= size - (address - start) return index
+            index += 1
+        }
+        guestWindowCount()
+    }
+
+    // Tells whether `address` lies in a blob of the window.
+    fn Holds(self, address u64) bool {
+        self.find(address, 1) < guestWindowCount()
+    }
+
+    // Returns the memory of the window at `address` for `length` bytes,
+    // or None when it does not lie in one blob.
+    fn Span(self, address u64, length u64) Option<Block> {
+        const index = self.find(address, length)
+        if index == guestWindowCount() return .None
+        const entry = index * guestWindowEntry()
+        const inside = address - self.table.Peek64(entry)
+        const base = self.table.Peek64(entry + 8) + inside
+        .Some(Block { base = pointerAt(base) size = length })
+    }
+
+    // Returns the file behind the blob that starts at `address`, with
+    // its size, when one does.
+    fn FileAt(self, address u64) Option<WindowFile> {
+        const index = self.find(address, 1)
+        if index == guestWindowCount() return .None
+        const entry = index * guestWindowEntry()
+        if self.table.Peek64(entry) != address return .None
+        const descriptor = signed32Of(narrow32(self.table.Peek64(entry + 24)))
+        if descriptor < 0 return .None
+        .Some(WindowFile { Descriptor = descriptor Size = self.table.Peek64(entry + 16) })
+    }
+}
+
+// The file behind a blob of the window and its size.
+struct WindowFile {
+    // Holds the descriptor, owned by the table.
+    Descriptor i32
+    // Holds the size of the blob in bytes.
+    Size u64
+}
+
+fn NoGuestWindows() GuestWindows {
+    GuestWindows { table = emptyBlock() }
+}
+
+fn closeQuietly(descriptor i32) void {
+    if descriptor >= 0 {
+        linux.CloseDescriptor(descriptor)
+    }
+}

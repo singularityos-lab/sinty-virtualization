@@ -1,0 +1,317 @@
+package virtualization
+
+import linux
+import std.bytes
+import std.collections
+import std.env
+import virglrenderer
+
+fn gpuTestLibrary() String {
+    const found = env.Get("VIRGLRENDERER_LIBRARY") else {
+        return ""
+    }
+    match found {
+        Some(path): path
+        None: ""
+    }
+}
+
+fn gpuWords(values [u32]) own bytes.Bytes {
+    const made = bytes.NewBuilder(u64.From(len(values)) * 4) else error {
+        return bytes.FromText("")
+    }
+    var built = made
+    var index usize = 0
+    while index < len(values) {
+        putWord(&built, values[index])
+        index += 1
+    }
+    const data = built.Finish() else error {
+        return bytes.FromText("")
+    }
+    data
+}
+
+fn gpuAnswer(socket i32) own bytes.Bytes {
+    const header = readExactly(socket, 8) else error {
+        return bytes.FromText("")
+    }
+    const length = u64.From(wordAt(header, 0)) * 4
+    const body = readExactly(socket, length) else error {
+        return bytes.FromText("")
+    }
+    body
+}
+
+fn gpuTestServer($renderer own virglrenderer.Renderer) own GpuServer {
+    own GpuServer {
+        renderer = renderer
+        clients = noGpuClients()
+        syncs = collections.NewQueue<gpuSync>()
+        waits = collections.NewQueue<gpuWait>()
+        parts = collections.NewQueue<gpuWaitPart>()
+        signals = collections.NewQueue<gpuSignal>()
+        resources = collections.NewQueue<gpuResource>()
+        attachments = collections.NewQueue<gpuAttachment>()
+        nextResource = 0
+        nextSync = 0
+        nextWait = 0
+    }
+}
+
+test "words go out and come back little endian" {
+    const words1 [3]u32 = [1, 4294967295, 305419896]
+    const data = gpuWords(words1)
+    expect(wordAt(data, 0) == 1)
+    expect(wordAt(data, 1) == 4294967295)
+    expect(wordAt(data, 2) == 305419896)
+    expect(wideAt(data, 1) == 1311768469162688511)
+}
+
+test "a Venus context signals its sync through a fence and wakes the wait" {
+    const library = gpuTestLibrary()
+    if library == "" return
+    const renderer = virglrenderer.Open(library, gpuFlags()) else error {
+        expect(false)
+        return
+    }
+    var server = gpuTestServer($renderer)
+    const made = linux.NewPoller() else error {
+        expect(false)
+        return
+    }
+    var poller = made
+    const ends = linux.SocketPair() else error {
+        expect(false)
+        return
+    }
+    const guest = ends.First
+    server.Accept(&poller, GpuConnection { Channel = 0 Socket = ends.Second })
+
+    const words2 [3]u32 = [1, 11, 4]
+    discard linux.WriteAll(guest, gpuWords(words2))
+    server.Serve(&poller, 0)
+    expect(wordAt(gpuAnswer(guest), 0) == 3)
+
+    const words3 [4]u32 = [2, 16, 4, 0]
+    discard linux.WriteAll(guest, gpuWords(words3))
+    server.Serve(&poller, 0)
+    const caps = gpuAnswer(guest)
+    expect(wordAt(caps, 0) == 1)
+    const capsLength = caps.Len() else {
+        expect(false)
+        return
+    }
+    expect(capsLength > 4)
+
+    const words4 [3]u32 = [1, 17, 4]
+    discard linux.WriteAll(guest, gpuWords(words4))
+    server.Serve(&poller, 0)
+    expect(server.clients[0].Created)
+
+    const words5 [4]u32 = [2, 19, 0, 0]
+    discard linux.WriteAll(guest, gpuWords(words5))
+    server.Serve(&poller, 0)
+    const sync = wordAt(gpuAnswer(guest), 0)
+    expect(sync == 1)
+
+    const words6 [14]u32 = [12, 24, 1, 1, 9, 0, 9, 1, 0, 0, 0, sync, 1, 0]
+    discard linux.WriteAll(guest, gpuWords(words6))
+    server.Serve(&poller, 0)
+    expect(server.clients[0].Socket >= 0)
+
+    const words7 [7]u32 = [5, 23, 0, 4294967295, sync, 1, 0]
+    discard linux.WriteAll(guest, gpuWords(words7))
+    server.Serve(&poller, 0)
+    discard readExactly(guest, 8)
+    var passed i32 = 0 - 1
+    discard linux.ReadWithDescriptor(guest, 1, &passed)
+    expect(passed >= 0)
+
+    var tries = 0
+    var done = false
+    while tries < 300 && !done {
+        server.Poll(0)
+        const words8 [3]u32 = [1, 21, sync]
+        discard linux.WriteAll(guest, gpuWords(words8))
+        server.Serve(&poller, 0)
+        done = wordAt(gpuAnswer(guest), 0) == 1
+        linux.Pause(10)
+        tries += 1
+    }
+    expect(done)
+    const woken = linux.ReadSome(passed, 1) else error {
+        expect(false)
+        return
+    }
+    const wokenLength = woken.Len() else {
+        expect(false)
+        return
+    }
+    expect(wokenLength == 1)
+    linux.CloseDescriptor(passed)
+
+    server.Drop(&poller, 0)
+    expect(server.syncs.IsEmpty())
+    linux.CloseDescriptor(guest)
+}
+
+test "a classic resource keeps its pixels through a transfer round trip" {
+    const library = gpuTestLibrary()
+    if library == "" return
+    const renderer = virglrenderer.Open(library, gpuFlags()) else error {
+        expect(false)
+        return
+    }
+    var server = gpuTestServer($renderer)
+    const made = linux.NewPoller() else error {
+        expect(false)
+        return
+    }
+    var poller = made
+    const ends = linux.SocketPair() else error {
+        expect(false)
+        return
+    }
+    const guest = ends.First
+    server.Accept(&poller, GpuConnection { Channel = 1 Socket = ends.Second })
+
+    const init [3]u32 = [1, 17, 2]
+    discard linux.WriteAll(guest, gpuWords(init))
+    server.Serve(&poller, 1)
+    expect(server.clients[1].Created)
+
+    const create [13]u32 = [11, 65, 2, 1, 10, 64, 64, 1, 1, 0, 0, 0, 16384]
+    discard linux.WriteAll(guest, gpuWords(create))
+    server.Serve(&poller, 1)
+    const handle = wordAt(gpuAnswer(guest), 0)
+    expect(handle == 1)
+    var passed i32 = 0 - 1
+    discard linux.ReadWithDescriptor(guest, 1, &passed)
+    expect(passed >= 0)
+    const memory = MapShared(passed, 16384) else code {
+        expect(false)
+        return
+    }
+    var at u64 = 0
+    while at < 16384 {
+        memory.Poke8(at, narrow8(at % 251))
+        at += 1
+    }
+    const put [14]u32 = [12, 66, handle, 0, 256, 0, 0, 0, 0, 64, 64, 1, 0, 0]
+    discard linux.WriteAll(guest, gpuWords(put))
+    server.Serve(&poller, 1)
+    at = 0
+    while at < 16384 {
+        memory.Poke8(at, 0)
+        at += 1
+    }
+    const get [14]u32 = [12, 67, handle, 0, 256, 0, 0, 0, 0, 64, 64, 1, 0, 0]
+    discard linux.WriteAll(guest, gpuWords(get))
+    server.Serve(&poller, 1)
+    const settle [2]u32 = [0, 68]
+    discard linux.WriteAll(guest, gpuWords(settle))
+    server.Serve(&poller, 1)
+    discard readExactly(guest, 8)
+    var same = true
+    at = 0
+    while at < 16384 {
+        if memory.Peek8(at) != narrow8(at % 251) {
+            same = false
+        }
+        at += 1
+    }
+    expect(same)
+    Unmap(memory)
+    linux.CloseDescriptor(passed)
+
+    const unref [3]u32 = [1, 3, handle]
+    discard linux.WriteAll(guest, gpuWords(unref))
+    server.Serve(&poller, 1)
+    expect(server.resources.IsEmpty())
+    server.Drop(&poller, 1)
+    linux.CloseDescriptor(guest)
+}
+
+test "the renderer's name counts bytes and the next command still arrives" {
+    const library = gpuTestLibrary()
+    if library == "" return
+    const renderer = virglrenderer.Open(library, gpuFlags()) else error {
+        expect(false)
+        return
+    }
+    var server = gpuTestServer($renderer)
+    const made = linux.NewPoller() else error {
+        expect(false)
+        return
+    }
+    var poller = made
+    const ends = linux.SocketPair() else error {
+        expect(false)
+        return
+    }
+    const guest = ends.First
+    server.Accept(&poller, GpuConnection { Channel = 2 Socket = ends.Second })
+    const name [2]u32 = [6, 8]
+    discard linux.WriteAll(guest, gpuWords(name))
+    discard linux.WriteAll(guest, bytes.FromText("sinty"))
+    const zero [1]u32 = [0]
+    const padding = gpuWords(zero)
+    const one = padding.Slice(0, 1) else {
+        expect(false)
+        return
+    }
+    discard linux.WriteAll(guest, one)
+    const ping [2]u32 = [0, 10]
+    discard linux.WriteAll(guest, gpuWords(ping))
+    server.Serve(&poller, 2)
+    server.Serve(&poller, 2)
+    const answer = readExactly(guest, 8) else error {
+        expect(false)
+        return
+    }
+    expect(wordAt(answer, 1) == 10)
+    server.Drop(&poller, 2)
+    linux.CloseDescriptor(guest)
+}
+
+test "a guest blob comes with memory the guest maps" {
+    const library = gpuTestLibrary()
+    if library == "" return
+    const renderer = virglrenderer.Open(library, gpuFlags()) else error {
+        expect(false)
+        return
+    }
+    var server = gpuTestServer($renderer)
+    const made = linux.NewPoller() else error {
+        expect(false)
+        return
+    }
+    var poller = made
+    const ends = linux.SocketPair() else error {
+        expect(false)
+        return
+    }
+    const guest = ends.First
+    server.Accept(&poller, GpuConnection { Channel = 3 Socket = ends.Second })
+    const init [3]u32 = [1, 17, 4]
+    discard linux.WriteAll(guest, gpuWords(init))
+    server.Serve(&poller, 3)
+    const create [8]u32 = [6, 18, 1, 3, 8192, 0, 0, 0]
+    discard linux.WriteAll(guest, gpuWords(create))
+    server.Serve(&poller, 3)
+    const handle = wordAt(gpuAnswer(guest), 0)
+    expect(handle == 1)
+    var passed i32 = 0 - 1
+    discard linux.ReadWithDescriptor(guest, 1, &passed)
+    expect(passed >= 0)
+    match linux.DescriptorSize(passed) {
+        Ok(size): expect(size == 8192)
+        Err(error): expect(false)
+    }
+    expect(server.memoryFor(handle).size == 8192)
+    linux.CloseDescriptor(passed)
+    server.Drop(&poller, 3)
+    expect(server.resources.IsEmpty())
+    linux.CloseDescriptor(guest)
+}

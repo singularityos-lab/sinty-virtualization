@@ -1,0 +1,1327 @@
+package virtualization
+
+import linux
+import std.bytes
+import std.collections
+import std.format
+import virglrenderer
+
+fn gpuWakeToken() u64 {
+    64
+}
+
+fn gpuPollToken() u64 {
+    65
+}
+
+fn gpuContextToken(channel u32) u64 {
+    32 + u64.From(channel)
+}
+
+fn gpuCommandLimit() u64 {
+    16777216
+}
+
+fn gpuProtocol() u32 {
+    3
+}
+
+fn gpuRings() u32 {
+    64
+}
+
+fn vtestResourceUnref() u32 {
+    3
+}
+
+fn vtestCreateRenderer() u32 {
+    8
+}
+
+fn vtestPing() u32 {
+    10
+}
+
+fn vtestProtocolVersion() u32 {
+    11
+}
+
+fn vtestGetCapset() u32 {
+    16
+}
+
+fn vtestContextInit() u32 {
+    17
+}
+
+fn vtestCreateBlob() u32 {
+    18
+}
+
+fn vtestSyncCreate() u32 {
+    19
+}
+
+fn vtestSyncUnref() u32 {
+    20
+}
+
+fn vtestSyncRead() u32 {
+    21
+}
+
+fn vtestSyncWrite() u32 {
+    22
+}
+
+fn vtestSyncWait() u32 {
+    23
+}
+
+fn vtestSubmit() u32 {
+    24
+}
+
+fn vtestAttach() u32 {
+    64
+}
+
+fn vtestCreateResource() u32 {
+    65
+}
+
+fn vtestTransferPut() u32 {
+    66
+}
+
+fn vtestTransferGet() u32 {
+    67
+}
+
+fn vtestSettle() u32 {
+    68
+}
+
+fn vtestRingFlag() u32 {
+    1
+}
+
+fn vtestInFenceFlag() u32 {
+    2
+}
+
+fn vtestOutFenceFlag() u32 {
+    4
+}
+
+fn vtestWaitAny() u32 {
+    1
+}
+
+// A guest graphics channel the pipe opened, with the end of the socket
+// pair the GPU task serves.
+struct GpuConnection {
+    Channel u32
+    Socket i32
+}
+
+struct gpuClient {
+    Socket i32
+    Created bool
+    Capset u32
+    Version u32
+    Poll i32
+    NextFence u64
+}
+
+struct gpuSync {
+    Id u32
+    Owner u32
+    Value u64
+}
+
+struct gpuWait {
+    Id u32
+    Owner u32
+    Writer i32
+    Any bool
+    Remaining u32
+}
+
+struct gpuWaitPart {
+    Wait u32
+    Sync u32
+    Value u64
+}
+
+struct gpuSignal {
+    Context u32
+    Ring u32
+    Fence u64
+    Sync u32
+    Value u64
+}
+
+struct gpuResource {
+    Handle u32
+    Holders u32
+    Memory Block
+    Mapped bool
+}
+
+struct gpuAttachment {
+    Context u32
+    Handle u32
+}
+
+fn noGpuClient() gpuClient {
+    gpuClient {
+        Socket = 0 - 1
+        Created = false
+        Capset = 0
+        Version = 0
+        Poll = 0 - 1
+        NextFence = 0
+    }
+}
+
+fn noGpuClients() [16]gpuClient {
+    const none = noGpuClient()
+    [
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none
+    ]
+}
+
+fn gpuContextOf(channel u32) u32 {
+    channel + 1
+}
+
+// The renderer behind every graphics channel of the guest. Each channel is
+// a vtest client with a context of its own; resources, syncs and their
+// waits live in tables shared by all of them, so a buffer one guest
+// process made can be attached to the context of another.
+struct GpuServer {
+    renderer own virglrenderer.Renderer
+    clients [16]gpuClient
+    syncs own collections.Queue<gpuSync>
+    waits own collections.Queue<gpuWait>
+    parts own collections.Queue<gpuWaitPart>
+    signals own collections.Queue<gpuSignal>
+    resources own collections.Queue<gpuResource>
+    attachments own collections.Queue<gpuAttachment>
+    nextResource u32
+    nextSync u32
+    nextWait u32
+
+    // Takes a new channel's socket and serves it from now on.
+    fn Accept(&self, &poller linux.Poller, connection GpuConnection) void {
+        if connection.Channel >= pipeChannelCount() {
+            linux.CloseDescriptor(connection.Socket)
+            return
+        }
+        self.Drop(&poller, connection.Channel)
+        var client = noGpuClient()
+        client.Socket = connection.Socket
+        self.clients[usize.From(connection.Channel)] = client
+        discard poller.Watch(connection.Socket, u64.From(connection.Channel))
+    }
+
+    // Serves one command the channel sent, or drops the channel when it
+    // hung up or sent something this server cannot follow.
+    fn Serve(&self, &poller linux.Poller, channel u32) void {
+        const socket = self.clients[usize.From(channel)].Socket
+        if socket < 0 return
+        const header = readExactly(socket, 8) else error {
+            self.Drop(&poller, channel)
+            return
+        }
+        const command = wordAt(header, 1)
+        const length = gpuPayloadLength(command, wordAt(header, 0))
+        if length > gpuCommandLimit() {
+            self.Drop(&poller, channel)
+            return
+        }
+        const payload = readExactly(socket, length) else error {
+            self.Drop(&poller, channel)
+            return
+        }
+        if !self.command(&poller, channel, command, payload) {
+            self.Drop(&poller, channel)
+        }
+    }
+
+    fn command(
+        &self,
+        &poller linux.Poller,
+        channel u32,
+        command u32,
+        payload bytes.Bytes
+    ) bool {
+        const first = wordAt(payload, 0)
+        if command == vtestCreateRenderer() return true
+        if command == vtestPing() return self.reply(channel, vtestPing(), noWords())
+        if command == vtestProtocolVersion() return self.version(channel, payload)
+        if command == vtestGetCapset() return self.capset(channel, payload)
+        if command == vtestContextInit() return self.initialize(&poller, channel, first)
+        if command == vtestCreateBlob() return self.createBlob(&poller, channel, payload)
+        if command == vtestSubmit() return self.submit(&poller, channel, payload)
+        self.resourceCommand(&poller, channel, command, payload)
+    }
+
+    fn resourceCommand(
+        &self,
+        &poller linux.Poller,
+        channel u32,
+        command u32,
+        payload bytes.Bytes
+    ) bool {
+        const first = wordAt(payload, 0)
+        if command == vtestAttach() return self.attach(channel, first)
+        if command == vtestCreateResource() return self.createResource(&poller, channel, payload)
+        if command == vtestTransferPut() return self.transfer(channel, payload, true)
+        if command == vtestTransferGet() return self.transfer(channel, payload, false)
+        if command == vtestSettle() return self.reply(channel, vtestSettle(), noWords())
+        if command == vtestResourceUnref() {
+            self.release(channel, first)
+            return true
+        }
+        self.syncCommand(channel, command, payload)
+    }
+
+    fn syncCommand(&self, channel u32, command u32, payload bytes.Bytes) bool {
+        const first = wordAt(payload, 0)
+        if command == vtestSyncCreate() return self.createSync(channel, payload)
+        if command == vtestSyncRead() return self.readSync(channel, first)
+        if command == vtestSyncWait() return self.wait(channel, payload)
+        if command == vtestSyncUnref() {
+            self.dropSync(channel, first)
+            return true
+        }
+        if command == vtestSyncWrite() {
+            self.signal(first, wideAt(payload, 1))
+            return true
+        }
+        false
+    }
+
+    fn version(&self, channel u32, payload bytes.Bytes) bool {
+        var wanted = wordAt(payload, 0)
+        if wanted > gpuProtocol() {
+            wanted = gpuProtocol()
+        }
+        self.clients[usize.From(channel)].Version = wanted
+        var words = collections.NewQueue<u32>()
+        words.Enqueue(wanted)
+        self.reply(channel, vtestProtocolVersion(), $words)
+    }
+
+    fn capset(&self, channel u32, payload bytes.Bytes) bool {
+        const set = wordAt(payload, 0)
+        const wanted = wordAt(payload, 1)
+        const info = self.renderer.Capset(set)
+        var words = collections.NewQueue<u32>()
+        const missing = info.MaxVersion == 0 && info.MaxSize == 0
+        if missing || wanted > info.MaxVersion {
+            words.Enqueue(0)
+            return self.reply(channel, vtestGetCapset(), $words)
+        }
+        if info.MaxSize % 4 != 0 return false
+        const data = self.renderer.CapsetData(set, wanted)
+        words.Enqueue(1)
+        var index u64 = 0
+        while index < u64.From(info.MaxSize / 4) {
+            words.Enqueue(wordAt(data, index))
+            index += 1
+        }
+        self.reply(channel, vtestGetCapset(), $words)
+    }
+
+    fn initialize(&self, &poller linux.Poller, channel u32, set u32) bool {
+        if set == 0 return false
+        const index = usize.From(channel)
+        if self.clients[index].Created return self.clients[index].Capset == set
+        const context = gpuContextOf(channel)
+        match self.renderer.CreateContext(context, set) {
+            Ok: {}
+            Err(code): {
+                complain("gpu: context " + format.U32(set) + " refused: " + format.I32(code))
+                return false
+            }
+        }
+        self.clients[index].Created = true
+        self.clients[index].Capset = set
+        const watched = self.renderer.ContextPollDescriptor(context)
+        self.clients[index].Poll = watched
+        if watched >= 0 {
+            discard poller.Watch(watched, gpuContextToken(channel))
+        }
+        true
+    }
+
+    fn ensure(&self, &poller linux.Poller, channel u32) bool {
+        if self.clients[usize.From(channel)].Created return true
+        self.initialize(&poller, channel, virglrenderer.CapsetVirgl2())
+    }
+
+    fn createBlob(&self, &poller linux.Poller, channel u32, payload bytes.Bytes) bool {
+        if !self.ensure(&poller, channel) return false
+        const memory = wordAt(payload, 0)
+        if memory == virglrenderer.BlobGuest() return self.createGuestBlob(channel, payload)
+        if memory != virglrenderer.BlobHost3d() {
+            complain("gpu: blob memory " + format.U32(memory) + " is not served")
+            return false
+        }
+        const context = gpuContextOf(channel)
+        self.nextResource += 1
+        const handle = self.nextResource
+        const made = self.renderer.CreateBlob(
+            handle,
+            context,
+            memory,
+            wordAt(payload, 1),
+            wideAt(payload, 4),
+            wideAt(payload, 2),
+            0,
+            0
+        )
+        match made {
+            Ok: {}
+            Err(code): {
+                complain("gpu: blob refused: " + format.I32(code))
+                return false
+            }
+        }
+        const exported = self.renderer.ExportBlob(handle) else error {
+            self.renderer.Unref(handle)
+            return false
+        }
+        const kind = exported.Kind
+        const usable = kind == virglrenderer.FdDmabuf() || kind == virglrenderer.FdShm()
+        if !usable {
+            linux.CloseDescriptor(exported.Descriptor)
+            self.renderer.Unref(handle)
+            return false
+        }
+        self.renderer.Attach(context, handle)
+        self.resources.Enqueue(gpuResource {
+            Handle = handle
+            Holders = 1
+            Memory = emptyBlock()
+            Mapped = false
+        })
+        self.attachments.Enqueue(gpuAttachment { Context = context Handle = handle })
+        var words = collections.NewQueue<u32>()
+        words.Enqueue(handle)
+        const answered = self.reply(channel, vtestCreateBlob(), $words)
+        const sent = answered && self.hand(channel, exported.Descriptor)
+        linux.CloseDescriptor(exported.Descriptor)
+        sent
+    }
+
+    // Creates a classic resource from the arguments the guest sent, from
+    // the target on, and the size in bytes of its memory. The memory is a
+    // linear memory file given to the resource as backing: transfers copy
+    // between it and the texture, whatever layout the texture has.
+    fn createResource(&self, &poller linux.Poller, channel u32, payload bytes.Bytes) bool {
+        if !self.ensure(&poller, channel) return false
+        const size = u64.From(wordAt(payload, 10))
+        if size == 0 return false
+        self.nextResource += 1
+        const handle = self.nextResource
+        const arguments = virglrenderer.ResourceArguments {
+            Handle = handle
+            Target = wordAt(payload, 0)
+            Format = wordAt(payload, 1)
+            Bind = wordAt(payload, 2)
+            Width = wordAt(payload, 3)
+            Height = wordAt(payload, 4)
+            Depth = wordAt(payload, 5)
+            ArraySize = wordAt(payload, 6)
+            LastLevel = wordAt(payload, 7)
+            Samples = wordAt(payload, 8)
+            Flags = wordAt(payload, 9)
+        }
+        match self.renderer.CreateResource(arguments, 0, 0) {
+            Ok: {}
+            Err(code): {
+                complain("gpu: resource refused: " + format.I32(code))
+                return false
+            }
+        }
+        const descriptor = self.memoryFile(size)
+        if descriptor < 0 {
+            self.renderer.Unref(handle)
+            return false
+        }
+        const length usize = usize.From(size)
+        const mapped = MapShared(descriptor, size) else code {
+            linux.CloseDescriptor(descriptor)
+            self.renderer.Unref(handle)
+            return false
+        }
+        // SAFETY: the mapping lives until the resource goes, after its backing.
+        unsafe {
+            const base usize = usize.From(pointerAddress(mapped.base))
+            match self.renderer.AttachBacking(handle, base, length) {
+                Ok: {}
+                Err(code): {
+                    complain("gpu: backing refused: " + format.I32(code))
+                }
+            }
+        }
+        const context = gpuContextOf(channel)
+        self.renderer.Attach(context, handle)
+        self.resources.Enqueue(gpuResource {
+            Handle = handle
+            Holders = 1
+            Memory = mapped
+            Mapped = true
+        })
+        self.attachments.Enqueue(gpuAttachment { Context = context Handle = handle })
+        var words = collections.NewQueue<u32>()
+        words.Enqueue(handle)
+        const answered = self.reply(channel, vtestCreateResource(), $words)
+        const sent = answered && self.hand(channel, descriptor)
+        linux.CloseDescriptor(descriptor)
+        sent
+    }
+
+    // Creates a blob whose memory is a memory file the guest maps, made
+    // here and given to the renderer as the blob's guest memory.
+    fn createGuestBlob(&self, channel u32, payload bytes.Bytes) bool {
+        const size = wideAt(payload, 2)
+        if size == 0 return false
+        const descriptor = self.memoryFile(size)
+        if descriptor < 0 return false
+        const mapped = MapShared(descriptor, size) else code {
+            linux.CloseDescriptor(descriptor)
+            return false
+        }
+        const context = gpuContextOf(channel)
+        self.nextResource += 1
+        const handle = self.nextResource
+        const length usize = usize.From(size)
+        var made i32 = 0
+        // SAFETY: the mapping lives until the resource goes.
+        unsafe {
+            const base usize = usize.From(pointerAddress(mapped.base))
+            made = gpuFailure(self.renderer.CreateBlob(
+                    handle,
+                    context,
+                    virglrenderer.BlobGuest(),
+                    wordAt(payload, 1),
+                    wideAt(payload, 4),
+                    size,
+                    base,
+                    length
+                ))
+        }
+        if made != 0 {
+            complain("gpu: guest blob refused: " + format.I32(made))
+            Unmap(mapped)
+            linux.CloseDescriptor(descriptor)
+            return false
+        }
+        self.renderer.Attach(context, handle)
+        self.resources.Enqueue(gpuResource {
+            Handle = handle
+            Holders = 1
+            Memory = mapped
+            Mapped = true
+        })
+        self.attachments.Enqueue(gpuAttachment { Context = context Handle = handle })
+        var words = collections.NewQueue<u32>()
+        words.Enqueue(handle)
+        const answered = self.reply(channel, vtestCreateBlob(), $words)
+        const sent = answered && self.hand(channel, descriptor)
+        linux.CloseDescriptor(descriptor)
+        sent
+    }
+
+    fn memoryFile(&self, size u64) i32 {
+        const made = linux.MemoryFile("sinty-gpu", size) else error {
+            return 0 - 1
+        }
+        made
+    }
+
+    fn memoryFor(&self, handle u32) Block {
+        var found = emptyBlock()
+        var count = self.resources.Len()
+        while count > 0 {
+            count -= 1
+            match self.resources.Dequeue() {
+                Some(one): {
+                    if one.Handle == handle && one.Mapped {
+                        found = one.Memory
+                    }
+                    self.resources.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    // Copies between a resource and its memory: into the resource when
+    // `put`, out of it otherwise. The guest sends the handle, the level, the
+    // strides, the box and the offset into the memory. A blob shares its
+    // memory with the guest already, so there is nothing to copy; a handle
+    // the channel does not hold is ignored. The copy goes through no
+    // context: a classic resource is the renderer's, whichever context
+    // the channel made, if any.
+    fn transfer(&self, channel u32, payload bytes.Bytes, put bool) bool {
+        const handle = wordAt(payload, 0)
+        const context = gpuContextOf(channel)
+        if !self.holds(context, handle) return true
+        const memory = self.memoryFor(handle)
+        if memory.size == 0 return true
+        const length usize = usize.From(memory.size)
+        const area = virglrenderer.Box {
+            X = wordAt(payload, 4)
+            Y = wordAt(payload, 5)
+            Z = wordAt(payload, 6)
+            Width = wordAt(payload, 7)
+            Height = wordAt(payload, 8)
+            Depth = wordAt(payload, 9)
+        }
+        const level = wordAt(payload, 1)
+        const stride = wordAt(payload, 2)
+        const layers = wordAt(payload, 3)
+        const offset = wideAt(payload, 10)
+        var failure i32 = 0
+        // SAFETY: the memory is the resource's mapping, alive while it is held.
+        unsafe {
+            const base usize = usize.From(pointerAddress(memory.base))
+            if put {
+                const moved = self.renderer.TransferWrite(
+                    handle,
+                    0,
+                    level,
+                    stride,
+                    layers,
+                    area,
+                    offset,
+                    base,
+                    length
+                )
+                failure = gpuFailure(moved)
+            }
+            if !put {
+                const moved = self.renderer.TransferRead(
+                    handle,
+                    0,
+                    level,
+                    stride,
+                    layers,
+                    area,
+                    offset,
+                    base,
+                    length
+                )
+                failure = gpuFailure(moved)
+            }
+        }
+        if failure != 0 {
+            complain("gpu: transfer refused on " + format.U32(handle) + ": " + format.I32(failure))
+        }
+        true
+    }
+
+    fn attach(&self, channel u32, handle u32) bool {
+        const context = gpuContextOf(channel)
+        var words = collections.NewQueue<u32>()
+        if !self.holds(context, handle) {
+            if !self.hold(handle) {
+                words.Enqueue(0)
+                return self.reply(channel, vtestAttach(), $words)
+            }
+            self.renderer.Attach(context, handle)
+            self.attachments.Enqueue(gpuAttachment { Context = context Handle = handle })
+        }
+        words.Enqueue(1)
+        self.reply(channel, vtestAttach(), $words)
+    }
+
+    fn holds(&self, context u32, handle u32) bool {
+        var found = false
+        var count = self.attachments.Len()
+        while count > 0 {
+            count -= 1
+            match self.attachments.Dequeue() {
+                Some(one): {
+                    if one.Context == context && one.Handle == handle {
+                        found = true
+                    }
+                    self.attachments.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn hold(&self, handle u32) bool {
+        var found = false
+        var count = self.resources.Len()
+        while count > 0 {
+            count -= 1
+            match self.resources.Dequeue() {
+                Some(one): {
+                    var kept = one
+                    if kept.Handle == handle {
+                        kept.Holders += 1
+                        found = true
+                    }
+                    self.resources.Enqueue(kept)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn release(&self, channel u32, handle u32) void {
+        const context = gpuContextOf(channel)
+        var held = false
+        var count = self.attachments.Len()
+        while count > 0 {
+            count -= 1
+            match self.attachments.Dequeue() {
+                Some(one): {
+                    if one.Context == context && one.Handle == handle {
+                        held = true
+                        continue
+                    }
+                    self.attachments.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        if !held return
+        self.renderer.Detach(context, handle)
+        self.unhold(handle)
+    }
+
+    fn unhold(&self, handle u32) void {
+        var count = self.resources.Len()
+        while count > 0 {
+            count -= 1
+            match self.resources.Dequeue() {
+                Some(one): {
+                    var kept = one
+                    if kept.Handle != handle {
+                        self.resources.Enqueue(kept)
+                        continue
+                    }
+                    kept.Holders -= 1
+                    if kept.Holders == 0 {
+                        self.renderer.Unref(handle)
+                        if kept.Mapped {
+                            Unmap(kept.Memory)
+                        }
+                        continue
+                    }
+                    self.resources.Enqueue(kept)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn createSync(&self, channel u32, payload bytes.Bytes) bool {
+        self.nextSync += 1
+        const id = self.nextSync
+        self.syncs.Enqueue(gpuSync { Id = id Owner = channel Value = wideAt(payload, 0) })
+        var words = collections.NewQueue<u32>()
+        words.Enqueue(id)
+        self.reply(channel, vtestSyncCreate(), $words)
+    }
+
+    fn dropSync(&self, channel u32, id u32) void {
+        var count = self.syncs.Len()
+        while count > 0 {
+            count -= 1
+            match self.syncs.Dequeue() {
+                Some(one): {
+                    if one.Id == id && one.Owner == channel continue
+                    self.syncs.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn findSync(&self, id u32) Option<gpuSync> {
+        var found = Option<gpuSync>.None
+        var count = self.syncs.Len()
+        while count > 0 {
+            count -= 1
+            match self.syncs.Dequeue() {
+                Some(one): {
+                    if one.Id == id {
+                        found = .Some(one)
+                    }
+                    self.syncs.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        found
+    }
+
+    fn readSync(&self, channel u32, id u32) bool {
+        var value u64 = 0
+        match self.findSync(id) {
+            Some(sync): {
+                value = sync.Value
+            }
+            None: {
+                return false
+            }
+        }
+        var words = collections.NewQueue<u32>()
+        words.Enqueue(narrow32(value))
+        words.Enqueue(narrow32(value >> 32))
+        self.reply(channel, vtestSyncRead(), $words)
+    }
+
+    // Moves sync `id` to `value` and ends every wait that it satisfies.
+    fn signal(&self, id u32, value u64) void {
+        var raised = false
+        var count = self.syncs.Len()
+        while count > 0 {
+            count -= 1
+            match self.syncs.Dequeue() {
+                Some(one): {
+                    var kept = one
+                    if kept.Id == id {
+                        raised = value > kept.Value
+                        kept.Value = value
+                    }
+                    self.syncs.Enqueue(kept)
+                }
+                None: {}
+            }
+        }
+        if raised {
+            self.satisfy(id, value)
+        }
+    }
+
+    fn satisfy(&self, id u32, value u64) void {
+        var count = self.parts.Len()
+        while count > 0 {
+            count -= 1
+            match self.parts.Dequeue() {
+                Some(part): {
+                    if part.Sync != id || part.Value > value {
+                        self.parts.Enqueue(part)
+                        continue
+                    }
+                    self.advance(part.Wait)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn advance(&self, wait u32) void {
+        var count = self.waits.Len()
+        while count > 0 {
+            count -= 1
+            match self.waits.Dequeue() {
+                Some(one): {
+                    var kept = one
+                    if kept.Id != wait {
+                        self.waits.Enqueue(kept)
+                        continue
+                    }
+                    kept.Remaining -= 1
+                    if kept.Remaining == 0 || kept.Any {
+                        wake(kept.Writer)
+                        self.forgetParts(wait)
+                        continue
+                    }
+                    self.waits.Enqueue(kept)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn forgetParts(&self, wait u32) void {
+        var count = self.parts.Len()
+        while count > 0 {
+            count -= 1
+            match self.parts.Dequeue() {
+                Some(part): {
+                    if part.Wait == wait continue
+                    self.parts.Enqueue(part)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn wait(&self, channel u32, payload bytes.Bytes) bool {
+        const length = payload.Len() else {
+            return false
+        }
+        const words = length / 4
+        if words < 2 || (words - 2) % 3 != 0 return false
+        const total = narrow32((words - 2) / 3)
+        const any = (wordAt(payload, 0) & vtestWaitAny()) != 0
+        const ends = linux.Pipe() else error {
+            return false
+        }
+        self.nextWait += 1
+        const id = self.nextWait
+        var pending u32 = 0
+        var index u64 = 0
+        while index < u64.From(total) {
+            const at = index * 3 + 2
+            const wanted = wideAt(payload, at + 1)
+            match self.findSync(wordAt(payload, at)) {
+                Some(sync): {
+                    if sync.Value < wanted {
+                        self.parts.Enqueue(gpuWaitPart { Wait = id Sync = sync.Id Value = wanted })
+                        pending += 1
+                    }
+                }
+                None: {
+                    linux.CloseDescriptor(ends.Reader)
+                    linux.CloseDescriptor(ends.Writer)
+                    self.forgetParts(id)
+                    return false
+                }
+            }
+            index += 1
+        }
+        const ready = pending == 0 || (any && pending < total)
+        const answered = self.reply(channel, vtestSyncWait(), noWords())
+        const sent = answered && self.hand(channel, ends.Reader)
+        linux.CloseDescriptor(ends.Reader)
+        if ready {
+            wake(ends.Writer)
+            self.forgetParts(id)
+            return sent
+        }
+        self.waits.Enqueue(gpuWait {
+            Id = id
+            Owner = channel
+            Writer = ends.Writer
+            Any = any
+            Remaining = pending
+        })
+        sent
+    }
+
+    fn submit(&self, &poller linux.Poller, channel u32, payload bytes.Bytes) bool {
+        if !self.ensure(&poller, channel) return false
+        const length = payload.Len() else {
+            return false
+        }
+        const words = length / 4
+        if words < 1 return false
+        const batches = u64.From(wordAt(payload, 0))
+        if words < 1 + batches * 8 return false
+        var index u64 = 0
+        while index < batches {
+            if !self.batch(channel, payload, words, 1 + index * 8) return false
+            index += 1
+        }
+        true
+    }
+
+    fn batch(&self, channel u32, payload bytes.Bytes, words u64, at u64) bool {
+        const flags = wordAt(payload, at)
+        const start = u64.From(wordAt(payload, at + 1))
+        const size = u64.From(wordAt(payload, at + 2))
+        const syncAt = u64.From(wordAt(payload, at + 3))
+        const syncCount = u64.From(wordAt(payload, at + 4))
+        const ring = wordAt(payload, at + 5)
+        if start + size > words || syncAt + syncCount * 3 > words || ring >= gpuRings() return false
+        if (flags & (vtestInFenceFlag() | vtestOutFenceFlag())) != 0 return false
+        const context = gpuContextOf(channel)
+        const commands = payload.Slice(start * 4, (start + size) * 4) else error {
+            return false
+        }
+        match self.renderer.Submit(context, commands) {
+            Ok: {}
+            Err(code): {
+                complain("gpu: submit refused: " + format.I32(code))
+                return false
+            }
+        }
+        if syncCount == 0 return true
+        if (flags & vtestRingFlag()) == 0 {
+            var index u64 = 0
+            while index < syncCount {
+                const place = syncAt + index * 3
+                self.signal(wordAt(payload, place), wideAt(payload, place + 1))
+                index += 1
+            }
+            return true
+        }
+        const slot = usize.From(channel)
+        self.clients[slot].NextFence += 1
+        const fence = self.clients[slot].NextFence
+        var index u64 = 0
+        while index < syncCount {
+            const place = syncAt + index * 3
+            self.signals.Enqueue(gpuSignal {
+                Context = context
+                Ring = ring
+                Fence = fence
+                Sync = wordAt(payload, place)
+                Value = wideAt(payload, place + 1)
+            })
+            index += 1
+        }
+        match self.renderer.ContextFence(context, ring, fence, virglrenderer.FenceMergeable()) {
+            Ok: true
+            Err(code): {
+                complain("gpu: fence refused: " + format.I32(code))
+                false
+            }
+        }
+    }
+
+    // Lets the renderer report the fences of a channel's context, or of
+    // every context, and signals what they finished.
+    fn Poll(&self, channel u32) void {
+        if channel < pipeChannelCount() {
+            self.renderer.ContextPoll(gpuContextOf(channel))
+        }
+        if channel >= pipeChannelCount() {
+            self.renderer.Poll()
+        }
+        var lost u32 = 0
+        var fences = self.renderer.TakeFences(&lost)
+        if lost > 0 {
+            complain("gpu: " + format.U32(lost) + " fences lost")
+        }
+        var more = true
+        while more {
+            match fences.Dequeue() {
+                Some(record): self.finished(record)
+                None: {
+                    more = false
+                }
+            }
+        }
+    }
+
+    fn finished(&self, record virglrenderer.FenceRecord) void {
+        var count = self.signals.Len()
+        while count > 0 {
+            count -= 1
+            match self.signals.Dequeue() {
+                Some(one): {
+                    const mine = one.Context == record.Context && one.Ring == record.Ring
+                    if mine && one.Fence <= record.Fence {
+                        self.signal(one.Sync, one.Value)
+                        continue
+                    }
+                    self.signals.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+    }
+
+    // Forgets a channel: its context, what it held, its syncs and waits.
+    fn Drop(&self, &poller linux.Poller, channel u32) void {
+        if channel >= pipeChannelCount() return
+        const index = usize.From(channel)
+        const client = self.clients[index]
+        self.clients[index] = noGpuClient()
+        if client.Socket >= 0 {
+            discard poller.Forget(client.Socket)
+            linux.CloseDescriptor(client.Socket)
+        }
+        if client.Poll >= 0 {
+            discard poller.Forget(client.Poll)
+        }
+        const context = gpuContextOf(channel)
+        self.releaseAll(context)
+        self.dropOwned(channel, context)
+        if client.Created {
+            self.renderer.DestroyContext(context)
+        }
+    }
+
+    fn releaseAll(&self, context u32) void {
+        var held = collections.NewQueue<u32>()
+        var count = self.attachments.Len()
+        while count > 0 {
+            count -= 1
+            match self.attachments.Dequeue() {
+                Some(one): {
+                    if one.Context == context {
+                        held.Enqueue(one.Handle)
+                        continue
+                    }
+                    self.attachments.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        var more = true
+        while more {
+            match held.Dequeue() {
+                Some(handle): {
+                    self.renderer.Detach(context, handle)
+                    self.unhold(handle)
+                }
+                None: {
+                    more = false
+                }
+            }
+        }
+    }
+
+    fn dropOwned(&self, channel u32, context u32) void {
+        var count = self.syncs.Len()
+        while count > 0 {
+            count -= 1
+            match self.syncs.Dequeue() {
+                Some(one): {
+                    if one.Owner == channel continue
+                    self.syncs.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        count = self.waits.Len()
+        while count > 0 {
+            count -= 1
+            match self.waits.Dequeue() {
+                Some(one): {
+                    if one.Owner == channel {
+                        linux.CloseDescriptor(one.Writer)
+                        self.forgetParts(one.Id)
+                        continue
+                    }
+                    self.waits.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+        count = self.signals.Len()
+        while count > 0 {
+            count -= 1
+            match self.signals.Dequeue() {
+                Some(one): {
+                    if one.Context == context continue
+                    self.signals.Enqueue(one)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn reply(&self, channel u32, command u32, $words own collections.Queue<u32>) bool {
+        const socket = self.clients[usize.From(channel)].Socket
+        if socket < 0 return false
+        const count = u64.From(words.Len()) else {
+            return false
+        }
+        const made = bytes.NewBuilder(8 + count * 4) else error {
+            return false
+        }
+        var built = made
+        putWord(&built, narrow32(count))
+        putWord(&built, command)
+        var list = words
+        var more = true
+        while more {
+            match list.Dequeue() {
+                Some(word): putWord(&built, word)
+                None: {
+                    more = false
+                }
+            }
+        }
+        const data = built.Finish() else error {
+            return false
+        }
+        match linux.WriteAll(socket, data) {
+            Ok: true
+            Err(error): false
+        }
+    }
+
+    fn hand(&self, channel u32, descriptor i32) bool {
+        const socket = self.clients[usize.From(channel)].Socket
+        if socket < 0 return false
+        const made = bytes.NewBuilder(1) else error {
+            return false
+        }
+        var built = made
+        discard built.WriteByte(0)
+        const data = built.Finish() else error {
+            return false
+        }
+        match linux.WriteWithDescriptor(socket, data, descriptor) {
+            Ok(count): count == 1
+            Err(error): false
+        }
+    }
+}
+
+// Bytes that follow a header: the length counts words, except for the
+// renderer's name, whose length counts bytes.
+fn gpuPayloadLength(command u32, length u32) u64 {
+    if command == vtestCreateRenderer() return u64.From(length)
+    u64.From(length) * 4
+}
+
+fn gpuFailure(result Result<void, i32>) i32 {
+    match result {
+        Ok: 0
+        Err(code): code
+    }
+}
+
+fn noWords() own collections.Queue<u32> {
+    collections.NewQueue<u32>()
+}
+
+fn wake(writer i32) void {
+    const made = bytes.NewBuilder(1) else error {
+        linux.CloseDescriptor(writer)
+        return
+    }
+    var built = made
+    discard built.WriteByte(1)
+    match built.Finish() {
+        Ok(data): {
+            discard linux.WriteSome(writer, data)
+        }
+        Err(error): {}
+    }
+    linux.CloseDescriptor(writer)
+}
+
+fn putWord(&built bytes.Builder, value u32) void {
+    discard built.WriteByte(u64.From(value & 255))
+    discard built.WriteByte(u64.From((value >> 8) & 255))
+    discard built.WriteByte(u64.From((value >> 16) & 255))
+    discard built.WriteByte(u64.From(value >> 24))
+}
+
+fn wordAt(data bytes.Bytes, index u64) u32 {
+    var out u64 = 0
+    var at u64 = 0
+    while at < 4 {
+        const value = data.At(index * 4 + at) else {
+            return 0
+        }
+        out = out | (value << (8 * at))
+        at += 1
+    }
+    narrow32(out)
+}
+
+fn wideAt(data bytes.Bytes, index u64) u64 {
+    u64.From(wordAt(data, index)) | (u64.From(wordAt(data, index + 1)) << 32)
+}
+
+fn readExactly(socket i32, length u64) Result<own bytes.Bytes, linux.Error> {
+    if length == 0 return .Ok(bytes.FromText(""))
+    const made = bytes.NewBuilder(length) else error {
+        return .Err(.Invalid)
+    }
+    var built = made
+    var got u64 = 0
+    while got < length {
+        const piece = linux.ReadSome(socket, length - got) else error {
+            return .Err(error)
+        }
+        const size = piece.Len() else {
+            return .Err(.Invalid)
+        }
+        if size == 0 return .Err(.Other(104))
+        discard built.Write(piece)
+        got += size
+    }
+    match built.Finish() {
+        Ok(data): .Ok($data)
+        Err(error): .Err(.Invalid)
+    }
+}
+
+fn gpuFlags() u32 {
+    const display = virglrenderer.UseEgl() | virglrenderer.UseSurfaceless()
+    const fences = virglrenderer.ThreadSync() | virglrenderer.UseExternalBlob()
+    display | fences | virglrenderer.Venus() | virglrenderer.RenderServer()
+}
+
+// Serves the guest's graphics channels from libvirglrenderer at `library`.
+// Each channel the pipe opens arrives on `connections`, with one byte on
+// the pipe `wake` reads.
+task serveGpu($library String, wake i32, $connections Receiver<GpuConnection>) void {
+    const made = linux.NewPoller() else error {
+        complain("gpu: " + linux.Describe(error))
+        return
+    }
+    var poller = made
+    discard poller.Watch(wake, gpuWakeToken())
+    const renderer = virglrenderer.Open(library, gpuFlags()) else error {
+        complain("gpu: " + library + " did not start")
+        while true {
+            const waited = poller.Wait(0 - 1) else error {
+                return
+            }
+            discard waited
+            discard linux.ReadSome(wake, 1)
+            const refused = connections.receive() else error {
+                return
+            }
+            linux.CloseDescriptor(refused.Socket)
+        }
+        return
+    }
+    var server = own GpuServer {
+        renderer = renderer
+        clients = noGpuClients()
+        syncs = collections.NewQueue<gpuSync>()
+        waits = collections.NewQueue<gpuWait>()
+        parts = collections.NewQueue<gpuWaitPart>()
+        signals = collections.NewQueue<gpuSignal>()
+        resources = collections.NewQueue<gpuResource>()
+        attachments = collections.NewQueue<gpuAttachment>()
+        nextResource = 0
+        nextSync = 0
+        nextWait = 0
+    }
+    const watched = server.renderer.PollDescriptor()
+    if watched >= 0 {
+        discard poller.Watch(watched, gpuPollToken())
+    }
+    while true {
+        const ready = poller.Wait(0 - 1) else error {
+            return
+        }
+        if ready.Token == gpuWakeToken() {
+            discard linux.ReadSome(wake, 1)
+            const connection = connections.receive() else error {
+                return
+            }
+            server.Accept(&poller, connection)
+            continue
+        }
+        if ready.Token == gpuPollToken() {
+            server.Poll(pipeChannelCount())
+            continue
+        }
+        if ready.Token >= gpuContextToken(0) {
+            server.Poll(narrow32(ready.Token - gpuContextToken(0)))
+            continue
+        }
+        server.Serve(&poller, narrow32(ready.Token))
+    }
+}

@@ -117,6 +117,7 @@ test "blobs take the first gap of the window and free slots are reused" {
         Channel = 0
         Slot = pipeFirstSlot()
         Claimed = false
+        Descriptor = 0 - 1
     })
     window.blobs.Enqueue(PipeBlob {
         Offset = 16384
@@ -124,6 +125,7 @@ test "blobs take the first gap of the window and free slots are reused" {
         Channel = 1
         Slot = pipeFirstSlot() + 2
         Claimed = false
+        Descriptor = 0 - 1
     })
     match window.gap(8192) {
         Ok(offset): expect(offset == 8192)
@@ -173,6 +175,7 @@ test "blobs the guest claimed outlive their channel" {
         Channel = 2
         Slot = pipeFirstSlot()
         Claimed = false
+        Descriptor = 0 - 1
     })
     window.Claim(0)
     match window.blobs.Dequeue() {

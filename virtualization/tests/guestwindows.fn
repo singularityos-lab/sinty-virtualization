@@ -1,0 +1,79 @@
+package virtualization
+
+import linux
+
+test "a window blob reads back and its file goes when the blob leaves" {
+    const file = linux.MemoryFile("window-test", 8192) else error {
+        expect(false)
+        return
+    }
+    const memory = MapShared(file, 8192) else code {
+        expect(false)
+        return
+    }
+    memory.Poke8(4096 + 7, 42)
+    var windows = NoGuestWindows()
+    const address u64 = 274877906944 + 65536
+    windows.Note(WindowChange {
+        Address = address
+        Base = pointerAddress(memory.base)
+        Size = 8192
+        Descriptor = file
+        Placed = true
+    })
+    expect(windows.Holds(address + 4096))
+    expect(!windows.Holds(address + 8192))
+    match windows.Span(address + 4096, 16) {
+        Some(found): expect(found.Peek8(7) == 42)
+        None: expect(false)
+    }
+    match windows.Span(address + 4096, 8192) {
+        Some(found): expect(false)
+        None: {}
+    }
+    match windows.FileAt(address) {
+        Some(found): expect(found.Descriptor == file && found.Size == 8192)
+        None: expect(false)
+    }
+    match windows.FileAt(address + 4096) {
+        Some(found): expect(false)
+        None: {}
+    }
+    windows.Note(WindowChange {
+        Address = address
+        Base = 0
+        Size = 8192
+        Descriptor = 0 - 1
+        Placed = false
+    })
+    expect(!windows.Holds(address))
+    expect(!isMemoryFile(file))
+    Unmap(memory)
+}
+
+test "a window blob that is no memory file passes on as a copy of itself" {
+    const ends = linux.Pipe() else error {
+        expect(false)
+        return
+    }
+    expect(!isMemoryFile(ends.Reader))
+    match WindowDmabuf(0 - 1, ends.Reader, 1) {
+        Ok(copied): {
+            expect(copied >= 0 && copied != ends.Reader)
+            linux.CloseDescriptor(copied)
+        }
+        Err(reason): expect(false)
+    }
+    const file = linux.MemoryFile("window-test", 4096) else error {
+        expect(false)
+        return
+    }
+    expect(isMemoryFile(file))
+    match WindowDmabuf(0 - 1, file, 1) {
+        Ok(copied): expect(false)
+        Err(reason): expect(reason == "no udmabuf for a window blob")
+    }
+    linux.CloseDescriptor(file)
+    linux.CloseDescriptor(ends.Reader)
+    linux.CloseDescriptor(ends.Writer)
+}

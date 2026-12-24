@@ -127,3 +127,39 @@ fn sealGuestMemory(descriptor i32) Result<void, String> {
     if result < 0 return .Err("seal guest memory: " + linux.ErrorText(errnoOf(result)))
     .Ok
 }
+
+// Makes a dma-buf of the first `count` pages of the file behind a blob of
+// the pipe's window: a copy of it when it is a dma-buf already, one made
+// of its pages when it is a memory file.
+fn WindowDmabuf(maker i32, file i32, count u32) Result<i32, String> {
+    if !isMemoryFile(file) {
+        const copied = linux.Duplicate(file) else error {
+            return .Err("window blob: " + linux.Describe(error))
+        }
+        return .Ok(copied)
+    }
+    if maker < 0 return .Err("no udmabuf for a window blob")
+    sealGuestMemory(file) else reason {
+        return .Err(reason)
+    }
+    const offsets = NewBlock(u64.From(count) * 8)
+    var at u64 = 0
+    while at < u64.From(count) {
+        offsets.Poke64(at * 8, at * guestPage())
+        at += 1
+    }
+    const made = PagesDmabuf(maker, file, offsets, count)
+    FreeBlock(offsets)
+    made
+}
+
+// Tells whether `descriptor` is a memory file, which alone answers for
+// its seals.
+fn isMemoryFile(descriptor i32) bool {
+    var result isize = 0
+    // SAFETY: fcntl with F_GET_SEALS takes only integers.
+    unsafe {
+        result = syscall("fcntl", descriptor, 1034, 0)
+    }
+    result >= 0
+}

@@ -8,3 +8,4 @@ test_source tests
 dependency linux ^0.2.3 registry foundation
 dependency wayland ^0.1.3 registry foundation
 dependency pulse ^0.1.1 registry foundation
+dependency virglrenderer 0.1.0 path ../../../fdn/pub/foundation-virglrenderer

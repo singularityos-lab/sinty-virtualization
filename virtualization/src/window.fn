@@ -251,6 +251,11 @@ struct Window {
         self.link.Installed(done, said)
     }
 
+    // Passes on a blob that came into the pipe's window or left it.
+    fn NoteWindow(&self, change WindowChange) void {
+        self.link.NoteWindow(change)
+    }
+
     // Passes on what the guest said of its apps; see AppPieces.
     fn TakeApp(&self, $app own bytes.Bytes) void {
         self.link.TakeApp($app)
