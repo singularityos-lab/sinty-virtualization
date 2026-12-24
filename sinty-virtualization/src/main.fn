@@ -21,6 +21,8 @@ struct options {
     data String
     graphics String
     gpu String
+    gpuWords String
+    softwareWords String
     failure String
 }
 
@@ -30,7 +32,8 @@ fn usage() String {
         "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
         "         [--sinty-input] [--no-sound] [--heads SOCKET] [--graphics SOCKET]\n" +
-        "         [--gpu] [--gpu-library FILE]\n"
+        "         [--gpu] [--gpu-library FILE] [--gpu-append WORDS]\n" +
+        "         [--software-append WORDS]\n"
 }
 
 fn parseNumber(value String) u64 {
@@ -68,6 +71,8 @@ fn parseOptions(args [String]) own options {
         data = ""
         graphics = ""
         gpu = ""
+        gpuWords = ""
+        softwareWords = ""
         failure = ""
     }
     const count = len(args)
@@ -108,7 +113,24 @@ fn parseOptions(args [String]) own options {
     if parsed.boot.Kernel == "" {
         parsed.failure = "no kernel"
     }
+    applyGraphics(&parsed)
     parsed
+}
+
+// Keeps the graphics only where the host can render them, and tells the
+// guest which ones it has.
+fn applyGraphics(&parsed options) void {
+    if !virtualization.CanRender(parsed.gpu) {
+        parsed.gpu = ""
+    }
+    const words = if parsed.gpu == "" {
+        text.Copy(parsed.softwareWords)
+    } else {
+        text.Copy(parsed.gpuWords)
+    }
+    if words != "" {
+        parsed.boot.CommandLine = parsed.boot.CommandLine + " " + words
+    }
 }
 
 // Sets the option `name` from `value`, returning why it could not.
@@ -123,6 +145,14 @@ fn applyOption(&parsed options, name String, value String) String {
     }
     if name == "--append" {
         parsed.boot.CommandLine = text.Copy(value)
+        return ""
+    }
+    if name == "--gpu-append" {
+        parsed.gpuWords = text.Copy(value)
+        return ""
+    }
+    if name == "--software-append" {
+        parsed.softwareWords = text.Copy(value)
         return ""
     }
     if isPathOption(name) return applyPath(&parsed, name, value)
@@ -257,9 +287,13 @@ fn main(args [String]) i32 {
         data as data
         graphics as graphics
         gpu as gpu
+        gpuWords as gpuWords
+        softwareWords as softwareWords
         failure as failure
     } = parsed
     discard failure
+    discard gpuWords
+    discard softwareWords
     virtualization.Run(own virtualization.Config {
         Boot = boot
         Memory = memory

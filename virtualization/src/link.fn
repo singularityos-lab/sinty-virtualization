@@ -93,6 +93,16 @@ fn linkPowerOff() u32 {
     26
 }
 
+fn linkRest() u32 {
+    27
+}
+
+// Returns `density` when Android takes it, 0 otherwise.
+fn densityWithin(density u32) u32 {
+    if density < 72 || density > 640 return 0
+    density
+}
+
 // The smallest and the largest side a program may ask a head to take.
 fn headLeast() u32 {
     240
@@ -144,6 +154,7 @@ struct LinkHead {
     x u32
     y u32
     buttons u32
+    density u32
 }
 
 fn noLinkHead() LinkHead {
@@ -163,6 +174,7 @@ fn noLinkHead() LinkHead {
         x = 0
         y = 0
         buttons = 0
+        density = 0
     }
 }
 
@@ -225,7 +237,9 @@ fn noLinkBuffer() LinkBuffer {
 // that the guest records and with 0 that it stopped; the program answers
 // ALLOW_MICROPHONE with 1 when the user lets the guest hear the host's
 // microphone, and with 0 when not or no longer. Without a program the
-// microphone stays closed. A program that connects is told about every open
+// microphone stays closed. REST with 1 puts the guest to sleep while no
+// head is open, which also makes it free the memory it can spare; with 0
+// it wakes the guest. A program that connects is told about every open
 // head; a new one replaces it.
 //
 // APPS passes a memory file listing the apps the user installed in the
@@ -308,6 +322,7 @@ struct Link {
             x = 0
             y = 0
             buttons = 0
+            density = 0
         }
         self.announce(head)
         .Some(mapped)
@@ -799,8 +814,28 @@ struct Link {
         complain("head " + format.U32(head) + " shows nothing: " + reason)
     }
 
-    // Sends OPEN with the frames of head `head`, if it is drawn, then its
-    // TITLE.
+    // Has the guest draw head `head` at another density, when it changed.
+    fn denser(&self, head u32, density u32) void {
+        const index = usize.From(head)
+        if density == 0 || density == self.heads[index].density return
+        self.heads[index].density = density
+        self.commands.Enqueue(TaskMessage {
+            Kind = taskDensity()
+            Task = 0
+            X = signed32Of(head)
+            Y = signed32Of(density)
+            Width = 0
+            Height = 0
+            Flags = 0
+            Text = ""
+        })
+    }
+
+    // Tells the density head `head` was launched at.
+    fn LaunchedAt(&self, head u32, density u32) void {
+        self.heads[usize.From(head)].density = density
+    }
+
     // Gives head `head` a new size, within the bounds a head may take: the
     // display plugs it in again, the guest's display follows and the
     // program is told the new size, with new frames for a drawn head.
@@ -833,6 +868,8 @@ struct Link {
         self.announce(head)
     }
 
+    // Sends OPEN with the frames of head `head`, if it is drawn, then its
+    // TITLE.
     fn announce(&self, head u32) void {
         const index = usize.From(head)
         const width = self.heads[index].width
@@ -964,6 +1001,12 @@ struct Link {
             })
             return linkRecord()
         }
+        if kind == linkRest() {
+            const key = keySleep() if self.partial.Peek32(at + 8) == 1 else keyWake()
+            devices.Key(0, key, true)
+            devices.Key(0, key, false)
+            return linkRecord()
+        }
         if self.HasHead(head) {
             self.runHead(at, head, &devices)
         }
@@ -1050,7 +1093,7 @@ struct Link {
             Y = 0
             Width = 0
             Height = 0
-            Flags = 0
+            Flags = densityWithin(self.partial.Peek32(at + 12))
             Text = wanted
         })
         size
@@ -1088,7 +1131,7 @@ struct Link {
             return
         }
         if kind == linkKey() {
-            devices.Key(self.partial.Peek32(at + 8), self.partial.Peek32(at + 12) == 1)
+            devices.Key(head, self.partial.Peek32(at + 8), self.partial.Peek32(at + 12) == 1)
             return
         }
         if kind == linkCloseRequest() {
@@ -1096,6 +1139,7 @@ struct Link {
             return
         }
         if kind == linkResize() {
+            self.denser(head, densityWithin(self.partial.Peek32(at + 16)))
             self.ResizeHead(head, self.partial.Peek32(at + 8), self.partial.Peek32(at + 12))
             return
         }

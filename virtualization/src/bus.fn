@@ -107,12 +107,12 @@ struct Devices {
         })
     }
 
-    // Presses or releases a key by its Linux input code.
-    fn Key(&self, key u32, pressed bool) void {
+    // Presses or releases a key of head `head` by its Linux input code.
+    fn Key(&self, head u32, key u32, pressed bool) void {
         if self.sintyInput {
             self.queue(InputReport {
                 Pointer = false
-                Head = 0
+                Head = head
                 X = 0
                 Y = 0
                 Width = 0

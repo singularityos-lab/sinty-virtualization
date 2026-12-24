@@ -15,7 +15,7 @@ fn gpuPollToken() u64 {
 }
 
 fn gpuContextToken(channel u32) u64 {
-    32 + u64.From(channel)
+    128 + u64.From(channel)
 }
 
 fn gpuCommandLimit() u64 {
@@ -185,9 +185,15 @@ fn noGpuClient() gpuClient {
     }
 }
 
-fn noGpuClients() [16]gpuClient {
+fn noGpuClients() [64]gpuClient {
     const none = noGpuClient()
     [
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
         none, none, none, none, none, none, none, none,
         none, none, none, none, none, none, none, none
     ]
@@ -203,7 +209,7 @@ fn gpuContextOf(channel u32) u32 {
 // process made can be attached to the context of another.
 struct GpuServer {
     renderer own virglrenderer.Renderer
-    clients [16]gpuClient
+    clients [64]gpuClient
     syncs own collections.Queue<gpuSync>
     waits own collections.Queue<gpuWait>
     parts own collections.Queue<gpuWaitPart>
@@ -1258,6 +1264,12 @@ fn gpuFlags() u32 {
     const display = virglrenderer.UseEgl() | virglrenderer.UseSurfaceless()
     const fences = virglrenderer.ThreadSync() | virglrenderer.UseExternalBlob()
     display | fences | virglrenderer.Venus() | virglrenderer.RenderServer()
+}
+
+// Reports whether this host can render the guest's graphics with the
+// libvirglrenderer at `library`.
+fn CanRender(library String) bool {
+    library != "" && virglrenderer.Available(library)
 }
 
 // Serves the guest's graphics channels from libvirglrenderer at `library`.

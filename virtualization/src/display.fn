@@ -774,6 +774,11 @@ struct SintyDisplay {
         self.Signal()
     }
 
+    // Whether the guest waits for vertical blanks.
+    fn Blanking(&self) bool {
+        (self.mask & 4) != 0
+    }
+
     // Raises the vertical blank when one is due by `now`, in
     // microseconds, skipping the ones missed.
     fn Tick(&self, now u64) void {

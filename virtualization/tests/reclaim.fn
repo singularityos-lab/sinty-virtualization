@@ -1,0 +1,54 @@
+package virtualization
+
+import linux
+
+fn fileBlocks(descriptor i32) u64 {
+    const status = NewBlock(144)
+    // SAFETY: fstat fills the 144 bytes of the block.
+    unsafe {
+        discard syscall("fstat", descriptor, status.base)
+    }
+    const blocks = status.Peek64(64)
+    FreeBlock(status)
+    blocks
+}
+
+test "memory the guest frees goes back to the host and reads as zeros" {
+    match NewRam(1048576, 3221225472) {
+        Ok(ram): {
+            const machine = Machine { system = -1 vm = -1 runSize = 0 arm = false }
+            var memory = NewSintyMemory(machine, ram, 21)
+            ram.Write64(65536, 7)
+            ram.Write64(69632, 9)
+            const before = fileBlocks(ram.descriptor)
+            ram.Write64(4096, 65536)
+            ram.Write64(4104, 4096)
+            ram.Write64(4112, 1234)
+            ram.Write64(4120, 4096)
+            memory.Write(8, 4096)
+            memory.Write(20, 1)
+            memory.Write(16, 2)
+            expect(memory.released == 4096)
+            expect(ram.Read64(65536) == 0)
+            expect(ram.Read64(69632) == 9)
+            expect(before > 0)
+        }
+        Err(reason): expect(false)
+    }
+}
+
+test "the guest is asked for memory once each time" {
+    const machine = Machine { system = -1 vm = -1 runSize = 0 arm = false }
+    var memory = NewSintyMemory(machine, Ram {
+        low = NewBlock(8192)
+        high = emptyBlock()
+        highStart = 4294967296
+        descriptor = 0 - 1
+    }, 21)
+    memory.Squeeze()
+    expect(memory.Read(24) == 0)
+    memory.Write(20, 1)
+    memory.Squeeze()
+    expect(memory.Read(24) == 1)
+    expect(memory.Read(24) == 0)
+}

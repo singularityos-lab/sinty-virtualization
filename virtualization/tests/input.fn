@@ -95,3 +95,29 @@ test "a link pointer's middle and right buttons swap into the machine's order" {
     expect(machineButtons(4) == 2)
     expect(machineButtons(7) == 7)
 }
+
+fn keyReport(head u32, key u32, down bool) InputReport {
+    InputReport {
+        Pointer = false
+        Head = head
+        X = 0
+        Y = 0
+        Width = 0
+        Height = 0
+        Buttons = 0
+        Wheel = 0
+        Down = down
+        Key = key
+    }
+}
+
+test "keys come from the keyboard of the head they were typed on" {
+    const ram = inputRam()
+    var input = testInput(ram, 31)
+    input.Report(keyReport(3, 30, true))
+    expectEntry(ram, 0, 20, 1, 30, 1)
+    expectEntry(ram, 1, 20, 0, 0, 0)
+    var single = testInput(ram, 15)
+    single.Report(keyReport(3, 30, false))
+    expectEntry(ram, 0, 1, 1, 30, 0)
+}

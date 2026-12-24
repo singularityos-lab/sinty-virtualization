@@ -31,8 +31,8 @@ struct PipeLink {
     ready own collections.Queue<own PipeOrder>
     waiting own collections.Queue<own PipeOrder>
     out u32
-    sending u32
-    held [16]u64
+    sending u64
+    held [64]u64
 
     // Asks for a channel's socket to connect to its service.
     fn Open(&self, channel u32) void {
@@ -159,7 +159,12 @@ fn NewPipeLink() own PipeLink {
         waiting = collections.NewQueue<own PipeOrder>()
         out = 0
         sending = 0
-        held = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        held = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
     }
 }
 

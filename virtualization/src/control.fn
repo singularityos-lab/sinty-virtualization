@@ -108,8 +108,8 @@ struct Control {
             return
         }
         if first == "key" {
-            devices.Key(narrow32(x), true)
-            devices.Key(narrow32(x), false)
+            devices.Key(0, narrow32(x), true)
+            devices.Key(0, narrow32(x), false)
             return
         }
         const buttons u32 = 1 if first == "press" else 0

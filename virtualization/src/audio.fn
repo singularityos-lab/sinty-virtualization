@@ -127,6 +127,11 @@ struct SintyAudio {
         }
     }
 
+    // Whether a stream runs or its end is still to be told.
+    fn Running(&self) bool {
+        self.playing.running || self.recording.running || self.listening
+    }
+
     // Plays and records the periods due by now, keeping the played ones
     // for `TakePlayed`.
     fn Advance(&self) void {
@@ -428,11 +433,20 @@ task recordAudio(
     }
 }
 
-// Wakes the PCI task every 5 ms so the audio streams keep their pace.
-task tickAudio($ticks Sender<void>) void {
+// Wakes the PCI task 5 ms after each beat it asks for, so the audio streams
+// and the vertical blank keep their pace and a machine at rest wakes nobody.
+task tickAudio($beats Receiver<void>, $ticks Sender<void>) void {
     const pause = NewBlock(16)
     pause.Poke64(8, 5000000)
     while true {
+        const asked = beats.receive()
+        match asked {
+            Ok: {}
+            Err(error): {
+                FreeBlock(pause)
+                return
+            }
+        }
         // SAFETY: the block holds one struct timespec.
         unsafe {
             discard syscall("clock_nanosleep", 1, 0, pause.base, 0)

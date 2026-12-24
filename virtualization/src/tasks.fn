@@ -47,6 +47,12 @@ fn taskPowerOff() u32 {
     11
 }
 
+// Gives the display of head X the density Y, in dots per inch. A launch
+// carries the density of its head in Flags, 0 for the guest's own.
+fn taskDensity() u32 {
+    12
+}
+
 // Never sent to the guest: the window of a head was closed.
 fn taskCloseHead() u32 {
     5

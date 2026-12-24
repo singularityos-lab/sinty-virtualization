@@ -153,6 +153,10 @@ fn Run($config own Config) i32 {
         receiver as tickReceiver
     } = channel<void>(1)
     const Channel {
+        sender as beatSender
+        receiver as beatReceiver
+    } = channel<void>(1)
+    const Channel {
         sender as playedSender
         receiver as playedReceiver
     } = channel<own bytes.Bytes>(64)
@@ -228,7 +232,7 @@ fn Run($config own Config) i32 {
             $pipeArrivalSender
         ))
     pool.Start(spawn runSerial(machine, $serialReceiver))
-    pool.Start(spawn tickAudio($tickSender))
+    pool.Start(spawn tickAudio($beatReceiver, $tickSender))
     pool.Start(spawn playAudio($recording, parsed.Sound, $playedReceiver))
     pool.Start(spawn recordAudio(
             parsed.Sound,
@@ -246,6 +250,7 @@ fn Run($config own Config) i32 {
             $busReceiver,
             $inputReceiver,
             $tickReceiver,
+            $beatSender,
             $playedSender,
             $listeningSender,
             $heardReceiver,
@@ -664,6 +669,13 @@ fn headHeight() u32 {
     640
 }
 
+// Returns `side` in the pixels of a screen of `density` dots per inch, even
+// so every format of the guest fits.
+fn scaledSide(side u32, density u32) u32 {
+    if density == 0 return side
+    side * density / 320 * 2
+}
+
 // Gives a launch a head of its own: opens a window for a free head,
 // names the head in the command and returns the request that plugs it
 // in; returns the request that unplugs the head of a closed window. A
@@ -685,7 +697,9 @@ fn headFor(&shown Window, &command TaskMessage) HeadRequest {
             const title = text.Copy(command.Text)
             const app = "sinty-virtualization." + command.Text
             var memory = emptyBlock()
-            match shown.OpenHead(head, title, app, headWidth(), headHeight()) {
+            const width = scaledSide(headWidth(), command.Flags)
+            const height = scaledSide(headHeight(), command.Flags)
+            match shown.OpenHead(head, title, app, width, height) {
                 Some(opened): {
                     memory = opened
                 }
@@ -697,7 +711,8 @@ fn headFor(&shown Window, &command TaskMessage) HeadRequest {
             command.X = signed32Of(head)
             say(command.Text + " goes on head " + format.U32(head))
             const pixels = pointerAddress(memory.base)
-            return headRequest(head, headWidth(), headHeight(), pixels, memory.size)
+            shown.LaunchedAt(head, command.Flags)
+            return headRequest(head, width, height, pixels, memory.size)
         }
         head += 1
     }

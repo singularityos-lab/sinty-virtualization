@@ -4,7 +4,7 @@ import std.bytes
 import std.collections
 
 fn pipeChannelCount() u32 {
-    16
+    64
 }
 
 fn pipeServiceVtest() u32 {
@@ -169,24 +169,26 @@ struct PipeIncoming {
 // The Sinty pipe: byte channels between the guest and services of the
 // host. Each channel has an outgoing ring the guest writes and rings the
 // doorbell for, and an incoming ring of records the device fills and
-// raises the channel's bit in the interrupt status for.
+// raises the channel's bit in the interrupt status for, at 8 for the first
+// 32 channels and at 132 for the others.
 struct SintyPipe {
     ram Ram
     machine Machine
     line u32
     chosen u32
-    status u32
+    status u64
     asserted bool
     freeing u64
     services u32
-    channels [16]PipeChannel
+    channels [64]PipeChannel
     requests own collections.Queue<own PipeRequest>
     incoming own collections.Queue<own PipeIncoming>
 
     fn Read(&self, offset u64) u32 {
         if offset == 0 return 1
         if offset == 4 return pipeChannelCount()
-        if offset == 8 return self.status
+        if offset == 8 return lowHalf(self.status)
+        if offset == 132 return highHalf(self.status)
         if offset == 12 return self.chosen
         if offset == 128 return self.services
         if offset >= 16 && offset < 128 return self.channels[usize.From(self.chosen)].Read(offset)
@@ -195,8 +197,11 @@ struct SintyPipe {
 
     fn Write(&self, offset u64, value u32) void {
         if offset == 8 {
-            self.status = self.status - (self.status & value)
-            self.Signal()
+            self.settle(u64.From(value))
+            return
+        }
+        if offset == 132 {
+            self.settle(u64.From(value) << 32)
             return
         }
         if offset == 12 {
@@ -223,6 +228,12 @@ struct SintyPipe {
                 self.Deliver()
             }
         }
+    }
+
+    // Clears the interrupt bits the guest has seen.
+    fn settle(&self, seen u64) void {
+        self.status = self.status - (self.status & seen)
+        self.Signal()
     }
 
     fn command(&self, value u32) void {
@@ -397,7 +408,7 @@ struct SintyPipe {
     // them, keeping each channel's order, and raises the channels that
     // got some.
     fn Deliver(&self) void {
-        var blocked u32 = 0
+        var blocked u64 = 0
         var count = self.incoming.Len()
         while count > 0 {
             count -= 1
@@ -525,8 +536,22 @@ fn tokenBytes(token u32) own bytes.Bytes {
     out
 }
 
-fn pipeBit(channel u32) u32 {
-    narrow32(pow2(u64.From(channel)))
+fn pipeBit(channel u32) u64 {
+    pow2(u64.From(channel))
+}
+
+fn noPipeChannels() [64]PipeChannel {
+    const none = noPipeChannel()
+    [
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none,
+        none, none, none, none, none, none, none, none
+    ]
 }
 
 fn min32(left u32, right u32) u32 {
@@ -544,24 +569,7 @@ fn NewSintyPipe(machine Machine, ram Ram, line u32, services u32) own SintyPipe 
         asserted = false
         freeing = 0
         services = services
-        channels = [
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel(),
-            noPipeChannel()
-        ]
+        channels = noPipeChannels()
         requests = collections.NewQueue<own PipeRequest>()
         incoming = collections.NewQueue<own PipeIncoming>()
     }

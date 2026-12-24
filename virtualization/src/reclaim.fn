@@ -1,0 +1,103 @@
+package virtualization
+
+fn reclaimLongestList() u32 {
+    32
+}
+
+// The Sinty memory device. The driver writes the ranges of memory the
+// guest has free to a list, 16 bytes each with the address and the length,
+// and their count to the release register; the host then drops the pages
+// behind them, so the machine takes as much of the host's memory as the
+// guest uses. The guest gets fresh pages when it touches the range again.
+//
+// Registers, 32 bits each: 0 version, 8 and 12 list address, 16 ranges to
+// release, 20 control (bit 0 enabled), 24 status (bit 0 the host asks the
+// guest to free what it can spare, cleared by reading).
+struct SintyMemory {
+    ram Ram
+    machine Machine
+    line u32
+    list u64
+    enabled bool
+    status u32
+    asserted bool
+    released u64
+
+    fn Read(&self, offset u64) u32 {
+        if offset == 0 return 1
+        if offset == 8 return lowHalf(self.list)
+        if offset == 12 return highHalf(self.list)
+        if offset == 20 return 1 if self.enabled else 0
+        if offset != 24 return 0
+        const value = self.status
+        self.status = 0
+        self.signal()
+        value
+    }
+
+    fn Write(&self, offset u64, value u32) void {
+        if offset == 8 {
+            self.list = withHalf(self.list, false, value)
+            return
+        }
+        if offset == 12 {
+            self.list = withHalf(self.list, true, value)
+            return
+        }
+        if offset == 16 {
+            self.release(min32(value, reclaimLongestList()))
+            return
+        }
+        if offset == 20 {
+            self.enabled = (value & 1) != 0
+            self.status = 0
+            self.signal()
+        }
+    }
+
+    // Asks the guest to free the memory it can spare.
+    fn Squeeze(&self) void {
+        if !self.enabled return
+        self.status = 1
+        self.signal()
+    }
+
+    fn release(&self, count u32) void {
+        const list = self.ram.Span(self.list, u64.From(count) * 16) else {
+            return
+        }
+        var index u64 = 0
+        while index < u64.From(count) {
+            const address = list.Peek64(index * 16)
+            const length = list.Peek64(index * 16 + 8)
+            index += 1
+            if address % 4096 != 0 || length % 4096 != 0 || length == 0 continue
+            match self.ram.FileOffset(address, length) {
+                Some(offset): {
+                    if punchHole(self.ram.descriptor, offset, length) { self.released += length }
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn signal(&self) void {
+        const level = self.status != 0
+        if level == self.asserted return
+        self.asserted = level
+        self.machine.Line(self.line, level)
+    }
+}
+
+fn NewSintyMemory(machine Machine, ram Ram, line u32) SintyMemory {
+    SintyMemory {
+        ram = ram
+        machine = machine
+        line = line
+        list = 0
+        enabled = false
+        status = 0
+        asserted = false
+        released = 0
+    }
+}

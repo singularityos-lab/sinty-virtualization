@@ -124,7 +124,7 @@ test "a socket that takes no more keeps the rest until it can" {
         panic("no poller")
     }
     var poller = opened
-    var watched [16]i32 = noPipeSockets()
+    var watched [64]i32 = noPipeSockets()
     watched[2] = client
     poller.Watch(client, 2) else error {
         panic("cannot watch")

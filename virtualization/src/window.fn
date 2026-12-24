@@ -553,7 +553,7 @@ struct Window {
         discard args.U32()
         const key = args.U32()
         const state = args.U32()
-        devices.Key(key, state == 1)
+        devices.Key(0, key, state == 1)
     }
 
     // Tells whether the window of the whole screen can take a frame.
@@ -630,6 +630,12 @@ struct Window {
         frame.U32(frameWait)
         self.send(&frame)
         self.empty(surface, 6)
+    }
+
+    // Tells the density head `head` was launched at.
+    fn LaunchedAt(&self, head u32, density u32) void {
+        if !self.link.Active() return
+        self.link.LaunchedAt(head, density)
     }
 
     // Opens a window for head `head` of the display, `width` by `height`,

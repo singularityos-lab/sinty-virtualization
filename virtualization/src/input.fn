@@ -4,7 +4,7 @@ package virtualization
 // screen or over head `Head`, `Width` by `Height` pixels, with `X` and `Y`
 // from 0 to 65535, the buttons held in `Buttons` (left, right and middle
 // in bits 0 to 2) and the wheel turned by `Wheel` notches, positive
-// towards the user; or a key by its Linux code.
+// towards the user; or a key of head `Head` by its Linux code.
 struct InputReport {
     Pointer bool
     Head u32
@@ -34,6 +34,23 @@ fn inputFeatureMouse() u32 {
     8
 }
 
+fn inputDeviceHeadKeyboard() u64 {
+    17
+}
+
+fn inputFeatureHeadKeyboard() u32 {
+    16
+}
+
+// The Linux codes that put a machine to sleep and wake it.
+fn keySleep() u32 {
+    142
+}
+
+fn keyWake() u32 {
+    143
+}
+
 fn inputFarAway() u32 {
     4294901761
 }
@@ -50,16 +67,18 @@ fn inputBacklogLimit() u64 {
 
 // The Sinty input device, the same on every architecture: a direct
 // multi-touch screen, a keyboard, a direct multi-touch screen for every
-// head of the display but the first and a mouse for every head. The
+// head of the display but the first and a mouse and a keyboard for every
+// head. The
 // driver gives it a ring of 8-byte entries in guest memory; each entry
 // holds the device, the Linux event type, code and value, so the driver
 // hands it to its input layer as is. Device 0 is the screen's
-// touchscreen, 1 the keyboard, 1 + n the touchscreen of head n and 9 + n
-// the mouse of head n.
+// touchscreen, 1 the keyboard of a driver without one for every head,
+// 1 + n the touchscreen of head n, 9 + n the mouse of head n and 17 + n
+// its keyboard.
 //
 // Registers, 32 bits each: 0 version, 4 features (bit 0 touchscreen,
 // bit 1 keyboard, bit 2 touchscreens for the heads, bit 3 mice for the
-// heads), 8 and 12 ring address, 16 ring entries, 20 control (bit 0
+// heads, bit 4 keyboards for the heads), 8 and 12 ring address, 16 ring entries, 20 control (bit 0
 // enabled), 24 producer, 28 consumer, 32 status (bit 0 events written,
 // cleared by reading), 36 touch slots, 40 heads with a touchscreen, the
 // screen included, 44 the features the driver took up.
@@ -95,7 +114,7 @@ struct SintyInput {
     fn Read(&self, offset u64, size u64) u64 {
         discard size
         if offset == 0 return 1
-        if offset == 4 return 15
+        if offset == 4 return 31
         if offset == 8 return u64.From(lowHalf(self.ring))
         if offset == 12 return u64.From(highHalf(self.ring))
         if offset == 16 return u64.From(self.entries)
@@ -137,7 +156,7 @@ struct SintyInput {
             return
         }
         if offset == 44 {
-            self.accepted = word & 15
+            self.accepted = word & 31
         }
     }
 
@@ -154,8 +173,9 @@ struct SintyInput {
     // the pointer a mouse or a contact.
     fn Report(&self, report InputReport) void {
         if !report.Pointer {
-            self.push(inputDeviceKeyboard(), 1, report.Key, 1 if report.Down else 0)
-            self.push(inputDeviceKeyboard(), 0, 0, 0)
+            const keyboard = self.keyboardOf(report.Head)
+            self.push(keyboard, 1, report.Key, 1 if report.Down else 0)
+            self.push(keyboard, 0, 0, 0)
             self.Flush()
             return
         }
@@ -170,6 +190,12 @@ struct SintyInput {
             self.touchHead = report.Head
         }
         self.touch(self.touchHead, report.X, report.Y, down)
+    }
+
+    fn keyboardOf(self, head u32) u64 {
+        const single = (self.accepted & inputFeatureHeadKeyboard()) == 0
+        if single || head >= displayHeads() return inputDeviceKeyboard()
+        inputDeviceHeadKeyboard() + u64.From(head)
     }
 
     // Moves the mouse of the report's head to the report's pixel, then

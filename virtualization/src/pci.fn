@@ -7,8 +7,8 @@ import std.collections
 // The PCI configuration space of bus 0, reached through ports 0xCF8 and
 // 0xCFC on the PC and as ECAM memory on arm64: a host bridge in slot 0,
 // the disk controller in slot 1, when asked for the Sinty input device in
-// slot 2, the Sinty audio device in slot 3, the Sinty display in slot 4
-// and the Sinty pipe in slot 5.
+// slot 2, the Sinty audio device in slot 3, the Sinty display in slot 4,
+// the Sinty pipe in slot 5 and the Sinty memory device in slot 6.
 struct Pci {
     address u32
     disk PciFunction
@@ -18,6 +18,7 @@ struct Pci {
     display PciFunction
     pipe PciFunction
     window PciWindow
+    memory PciFunction
 
     fn In(self, port u64, size u64) u32 {
         if port == 3320 && size == 4 return self.address
@@ -45,7 +46,7 @@ struct Pci {
     }
 
     fn ConfigWrite(&self, slot u32, offset u32, size u64, value u32) void {
-        const known = slot == 8 || slot == 24 || slot == 32 || slot == 40
+        const known = slot == 8 || slot == 24 || slot == 32 || slot == 40 || slot == 48
         if !known && !(slot == 16 && self.inputPresent) return
         const register = offset & 4092
         const shift = u64.From(offset & 3) * 8
@@ -70,6 +71,10 @@ struct Pci {
             self.pipe.Write(register, merged)
             return
         }
+        if slot == 48 {
+            self.memory.Write(register, merged)
+            return
+        }
         self.input.Write(register, merged)
     }
 
@@ -84,6 +89,7 @@ struct Pci {
         if slot == 24 return self.audioWord(register)
         if slot == 32 return self.displayWord(register)
         if slot == 40 return self.pipeWord(register)
+        if slot == 48 return self.memoryWord(register)
         4294967295
     }
 
@@ -123,6 +129,13 @@ struct Pci {
         self.pipe.Word(register, 0)
     }
 
+    fn memoryWord(self, register u32) u32 {
+        if register == 0 return 5 * 65536 + 21321
+        if register == 8 return 142606337
+        if register == 44 return 5 * 65536 + 21321
+        self.memory.Word(register, 0)
+    }
+
     // Where the guest put the controller registers, or 0 while their
     // decoding is off.
     fn DiskBase(self) u64 {
@@ -144,6 +157,10 @@ struct Pci {
 
     fn PipeBase(self) u64 {
         self.pipe.Base()
+    }
+
+    fn MemoryBase(self) u64 {
+        self.memory.Base()
     }
 
     // Where the guest put the pipe's window for blobs, or 0 while memory
@@ -254,7 +271,7 @@ fn newPciFunction(base u64, line u8) PciFunction {
 
 // Counts the device slots after the host bridge; slot n raises line 15 + n.
 fn pciSlots() u32 {
-    5
+    6
 }
 
 fn NewPci(
@@ -264,7 +281,8 @@ fn NewPci(
     audioBase u64,
     displayBase u64,
     pipeBase u64,
-    windowBase u64
+    windowBase u64,
+    memoryBase u64
 ) Pci {
     Pci {
         address = 0
@@ -278,6 +296,7 @@ fn NewPci(
             low = narrow32(windowBase & 4294967295)
             high = narrow32(windowBase / 4294967296)
         }
+        memory = newPciFunction(memoryBase, 21)
     }
 }
 
@@ -294,6 +313,7 @@ task runPci(
     $requests Receiver<Exit>,
     $inputs Receiver<InputReport>,
     $ticks Receiver<void>,
+    $beats Sender<void>,
     $played Sender<own bytes.Bytes>,
     $listening Sender<u32>,
     $heard Receiver<own bytes.Bytes>,
@@ -316,7 +336,8 @@ task runPci(
         3758129152,
         3758145536,
         3758161920,
-        pipeWindowBase()
+        pipeWindowBase(),
+        3758178304
     )
     var services u32 = 0
     if graphics {
@@ -333,7 +354,9 @@ task runPci(
     var disk = NewNvme(machine, RamAt(layout), first, second, inbox)
     var input = NewSintyInput(machine, RamAt(layout), 17)
     var clock = NewPl031()
+    var memory = NewSintyMemory(machine, RamAt(layout), 21)
     var audio = NewSintyAudio(machine, RamAt(layout), 18)
+    var beating = false
     while true {
         select {
             const got = requests.receive(): {
@@ -368,6 +391,7 @@ task runPci(
                     &audio,
                     &display,
                     &pipe,
+                    &memory,
                     busAccess {
                     Mmio = Mmio
                     Write = Write
@@ -405,6 +429,10 @@ task runPci(
                 const answer = Answer { Value = access.Value Rbx = 0 Rcx = 0 Rdx = 0 }
                 const answered = reply.send(answer)
                 discard answered
+                if !beating && (display.Blanking() || audio.Running()) {
+                    beating = true
+                    discard beats.send()
+                }
                 serveDisk(&bus, &disk)
                 servePipeRequests(&pipe, &window, &link, machine, graphics)
                 var changes = passWindow(&window, &display)
@@ -433,10 +461,12 @@ task runPci(
                 discard display.SendTask(command)
             }
             const asked = heads.receive(): plugHead(&display, asked)
-            const report = inputs.receive(): takeReport(&bus, &input, report)
+            const report = inputs.receive(): takeReport(&bus, &input, &memory, report)
             const chunk = heard.receive(): audio.Hear(chunk)
             ticks.receive(): {
                 tick(&bus, &display, &audio)
+                beating = display.Blanking() || audio.Running()
+                if beating { discard beats.send() }
                 match audio.TakeListening() {
                     Some(state): {
                         discard listening.send(micState(state))
@@ -483,7 +513,12 @@ fn serveDisk(&bus Pci, &disk Nvme) void {
     disk.Signal()
 }
 
-fn takeReport(&bus Pci, &input SintyInput, report InputReport) void {
+// Hands a report to the input device; a machine told to sleep is also
+// asked for the memory it can spare.
+fn takeReport(&bus Pci, &input SintyInput, &memory SintyMemory, report InputReport) void {
+    if !report.Pointer && report.Down && report.Key == keySleep() {
+        memory.Squeeze()
+    }
     if bus.InputMaster() {
         input.Report(report)
     }
@@ -609,6 +644,7 @@ fn deviceAccess(
     &audio SintyAudio,
     &display SintyDisplay,
     &pipe SintyPipe,
+    &memory SintyMemory,
     access busAccess
 ) displayAnswer {
     if access.Mmio && isDisplay(&bus, access.Address) {
@@ -617,6 +653,15 @@ fn deviceAccess(
     if access.Mmio && isPipe(&bus, access.Address) {
         const result = pipeAccess(&bus, &pipe, access.Write, access.Address, access.Value)
         return displayAnswer { Value = result Frame = .None }
+    }
+    const memoryBase = bus.MemoryBase()
+    if access.Mmio && memoryBase != 0 && access.Address >= memoryBase && access.Address - memoryBase < 16384 {
+        const offset = access.Address - memoryBase
+        if !access.Write {
+            return displayAnswer { Value = u64.From(memory.Read(offset)) Frame = .None }
+        }
+        memory.Write(offset, narrow32(access.Value & 4294967295))
+        return displayAnswer { Value = 0 Frame = .None }
     }
     var value u64 = 0
     if access.Mmio {
