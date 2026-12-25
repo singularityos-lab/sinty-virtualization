@@ -948,6 +948,17 @@ fn NoWindow() own Window {
 
 // Opens a window the size of the guest screen.
 fn OpenWindow(title String, width u32, height u32, order PixelOrder) Result<own Window, String> {
+    OpenWindowOf("sinty-virtualization", title, width, height, order)
+}
+
+// Opens a window like `OpenWindow`, for the app `appId`.
+fn OpenWindowOf(
+    appId String,
+    title String,
+    width u32,
+    height u32,
+    order PixelOrder
+) Result<own Window, String> {
     const socket = wayland.SessionSocket()
     const reached = wayland.Connect(socket, 2000) else error {
         return .Err(socket + ": " + wayland.Describe(error))
@@ -987,7 +998,7 @@ fn OpenWindow(title String, width u32, height u32, order PixelOrder) Result<own 
     }
     const whole = Placement {
         Title = text.Copy(title)
-        AppId = "sinty-virtualization"
+        AppId = text.Copy(appId)
         X = 0
         Y = 0
         Width = width

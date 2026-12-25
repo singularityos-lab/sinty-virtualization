@@ -55,11 +55,17 @@ fn fail(reason String) i32 {
 // Runs a machine as the configuration says until the guest powers off,
 // returning the exit code for the process.
 fn Run($config own Config) i32 {
+    RunIn($config, $NoWindow())
+}
+
+// Runs a machine like `Run`, showing its screen in a window that is open
+// already and as large as the screen.
+fn RunIn($config own Config, $opened own Window) i32 {
     var parsed = config
-    const opened = OpenMachine() else reason {
+    var window = opened
+    const machine = OpenMachine() else reason {
         return fail(reason)
     }
-    const machine = opened
     if machine.arm {
         parsed.Input = true
     }
@@ -88,8 +94,7 @@ fn Run($config own Config) i32 {
     const entry = archLoadLinux(machine, ram, &parsed.Boot, screen, processors) else reason {
         return fail(reason)
     }
-    var window = NoWindow()
-    if parsed.Window {
+    if parsed.Window && !window.active {
         const title = "Sinty Virtualization"
         const made = OpenWindow(title, parsed.Width, parsed.Height, parsed.Order) else reason {
             return fail(reason)
@@ -768,7 +773,7 @@ fn nextPlug(&driver Control, &shown Window) Option<Plug> {
 }
 
 // Puts the rows the guest changed in the window and, every ten seconds,
-// reports how the window is doing; returns when it last reported.
+// reports how the link to its program is doing; returns when it last reported.
 fn show(
     machine Machine,
     &shown Window,
@@ -779,7 +784,7 @@ fn show(
     lastReport u64
 ) u64 {
     present(machine, &shown, framebuffer, bitmap, composed)
-    if now - lastReport < 10000000 || !shown.HostsHeads() return lastReport
+    if now - lastReport < 10000000 || shown.active || !shown.HostsHeads() return lastReport
     report(shown)
     now
 }
@@ -926,18 +931,12 @@ fn present(
 }
 
 fn report(window Window) void {
-    if !window.active {
-        const passed = format.U64(window.LinkSent())
-        if window.LinkConnected() {
-            say("link passed " + passed + " frames to its program")
-            return
-        }
-        say("link passed " + passed + " frames, no program connected")
+    const passed = format.U64(window.LinkSent())
+    if window.LinkConnected() {
+        say("link passed " + passed + " frames to its program")
         return
     }
-    const count = format.U64(window.Shown())
-    const released = format.U64(window.Released())
-    say("display showed " + count + " frames, " + released + " buffers returned")
+    say("link passed " + passed + " frames, no program connected")
 }
 
 fn storeSized(area Block, at u64, size u64, value u32) void {
