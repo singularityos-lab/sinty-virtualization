@@ -1,0 +1,209 @@
+package virtualization
+
+fn tabletConfigBytes() u32 {
+    136
+}
+
+fn tabletEventBytes() u64 {
+    8
+}
+
+fn tabletBacklog() u64 {
+    1024
+}
+
+// The most events one report becomes: two axes, three buttons, the wheel
+// in notches and in finer steps, and the end of the report.
+fn tabletReportEvents() u64 {
+    8
+}
+
+// A virtio 1.0 tablet on the PCI bus: a pointer that tells the guest where
+// it is on the screen instead of how far it went, with three buttons and a
+// wheel. Linux drives it with `virtio_input`.
+struct VirtioTablet {
+    ram Ram
+    port virtioPort
+    asked u8
+    detail u8
+    placed bool
+    x u32
+    y u32
+    buttons u32
+    backlog Block
+    head u64
+    count u64
+
+    fn Read(&self, offset u64, size u64) u64 {
+        if offset < 8192 return self.port.read(offset, size)
+        if offset + size > 8192 + u64.From(tabletConfigBytes()) return 0
+        var value u64 = 0
+        var at u64 = 0
+        while at < size {
+            value += u64.From(self.configByte(offset - 8192 + at)) << (at * 8)
+            at += 1
+        }
+        value
+    }
+
+    fn configByte(self, at u64) u8 {
+        if at == 0 return self.asked
+        if at == 1 return self.detail
+        if at == 2 return narrow8(tabletAnswerLength(self.asked, self.detail))
+        if at < 8 || at - 8 >= tabletAnswerLength(self.asked, self.detail) return 0
+        tabletAnswerByte(self.asked, self.detail, at - 8)
+    }
+
+    fn Write(&self, offset u64, size u64, value u64) void {
+        if offset >= 12288 {
+            if (value & 65535) == 0 { self.deliver() }
+            if (value & 65535) == 1 { self.takeStatus() }
+            return
+        }
+        if offset >= 8192 {
+            if offset == 8192 { self.asked = narrow8(value & 255) }
+            if offset == 8192 && size > 1 { self.detail = narrow8((value >> 8) & 255) }
+            if offset == 8193 { self.detail = narrow8(value & 255) }
+            return
+        }
+        if self.port.write(offset, size, value) {
+            self.placed = false
+            self.buttons = 0
+            self.head = 0
+            self.count = 0
+        }
+    }
+
+    // Gives back the lights the guest wants on, which a tablet has not.
+    fn takeStatus(&self) void {
+        var told = false
+        var going = true
+        while going {
+            match self.port.second.next(self.ram) {
+                Some(chain): {
+                    if self.port.second.finish(self.ram, chain, 0) { told = true }
+                }
+                None: {
+                    going = false
+                }
+            }
+        }
+        if told { self.port.raise() }
+    }
+
+    // Tells the guest where the pointer is, which buttons changed and how
+    // far the wheel turned. A report that finds no room is left out whole:
+    // the next one says the same buttons again.
+    fn Report(&self, report InputReport) void {
+        if !report.Pointer || !self.port.ready() return
+        if self.count + tabletReportEvents() > tabletBacklog() return
+        const before = self.count
+        if !self.placed || report.X != self.x { self.push(3, 0, report.X) }
+        if !self.placed || report.Y != self.y { self.push(3, 1, report.Y) }
+        self.placed = true
+        self.x = report.X
+        self.y = report.Y
+        var button u32 = 0
+        while button < 3 {
+            const bit u32 = 1 << button
+            if ((report.Buttons ^ self.buttons) & bit) != 0 {
+                self.push(1, 272 + button, if (report.Buttons & bit) != 0 { 1 } else { 0 })
+            }
+            button += 1
+        }
+        self.buttons = report.Buttons & 7
+        if report.Wheel != 0 {
+            const notches = i64.From(0 - report.Wheel)
+            self.push(2, 8, wordOfSigned(notches))
+            self.push(2, 11, wordOfSigned(notches * 120))
+        }
+        if self.count == before return
+        self.push(0, 0, 0)
+        self.deliver()
+    }
+
+    fn push(&self, kind u32, code u32, value u32) void {
+        const slot = (self.head + self.count) % tabletBacklog() * tabletEventBytes()
+        self.backlog.Poke32(slot, kind + code * 65536)
+        self.backlog.Poke32(slot + 4, value)
+        self.count += 1
+    }
+
+    fn deliver(&self) void {
+        var told = false
+        while self.count > 0 {
+            const chain = self.port.first.next(self.ram) else { break }
+            const at = self.port.first.table + u64.From(chain) * 16
+            var written u32 = 0
+            match self.ram.Span(at, 16) {
+                Some(entry): {
+                    if (entry.Peek16(12) & 2) != 0 && entry.Peek32(8) >= 8 {
+                        match self.ram.Span(entry.Peek64(0), tabletEventBytes()) {
+                            Some(target): {
+                                target.CopyFrom(0, self.backlog, self.head * tabletEventBytes(), tabletEventBytes())
+                                written = 8
+                            }
+                            None: {}
+                        }
+                    }
+                }
+                None: {}
+            }
+            self.head = (self.head + 1) % tabletBacklog()
+            self.count -= 1
+            if self.port.first.finish(self.ram, chain, written) { told = true }
+        }
+        if told { self.port.raise() }
+    }
+}
+
+fn tabletName() String {
+    "Sinty Virtualization tablet"
+}
+
+// How long the answer to the question `asked` about `detail` is: 1 the
+// name, 3 the identity, 17 the codes of an event type and 18 the range of
+// an axis.
+fn tabletAnswerLength(asked u8, detail u8) u64 {
+    if asked == 1 return u64.From(len(tabletName()))
+    if asked == 3 return 8
+    if asked == 17 && detail == 1 return 35
+    if asked == 17 && detail == 2 return 2
+    if asked == 17 && detail == 3 return 1
+    if asked == 18 && detail < 2 return 20
+    0
+}
+
+fn tabletAnswerByte(asked u8, detail u8, at u64) u8 {
+    if asked == 1 return textByte(tabletName(), at)
+    if asked == 3 {
+        if at == 0 return 6
+        if at == 2 return 73
+        if at == 3 return 83
+        if at == 4 return 1
+        if at == 6 return 1
+        return 0
+    }
+    if asked == 17 {
+        if detail == 1 return 7 if at == 34 else 0
+        if detail == 2 return 9 if at == 1 else 0
+        return 3
+    }
+    255 if at == 4 || at == 5 else 0
+}
+
+fn NewVirtioTablet(machine Machine, ram Ram, line u32) VirtioTablet {
+    VirtioTablet {
+        ram = ram
+        port = newVirtioPort(machine, line, 0)
+        asked = 0
+        detail = 0
+        placed = false
+        x = 0
+        y = 0
+        buttons = 0
+        backlog = NewBlock(tabletBacklog() * tabletEventBytes())
+        head = 0
+        count = 0
+    }
+}

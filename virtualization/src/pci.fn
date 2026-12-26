@@ -9,7 +9,7 @@ import std.collections
 // the disk controller in slot 1, when asked for the Sinty input device in
 // slot 2, the Sinty audio device in slot 3, the Sinty display in slot 4,
 // the Sinty pipe in slot 5, the Sinty memory device in slot 6 and, when
-// asked for, the network card in slot 7.
+// asked for, the network card in slot 7 and the tablet in slot 8.
 struct Pci {
     address u32
     disk PciFunction
@@ -22,6 +22,8 @@ struct Pci {
     memory PciFunction
     network PciFunction
     networkPresent bool
+    tablet PciFunction
+    tabletPresent bool
 
     fn In(self, port u64, size u64) u32 {
         if port == 3320 && size == 4 return self.address
@@ -50,7 +52,9 @@ struct Pci {
 
     fn ConfigWrite(&self, slot u32, offset u32, size u64, value u32) void {
         const known = slot == 8 || slot == 24 || slot == 32 || slot == 40 || slot == 48
-        if !known && !(slot == 16 && self.inputPresent) && !(slot == 56 && self.networkPresent) return
+        const asked = (slot == 16 && self.inputPresent) || (slot == 56 && self.networkPresent) ||
+            (slot == 64 && self.tabletPresent)
+        if !known && !asked return
         const register = offset & 4092
         const shift = u64.From(offset & 3) * 8
         const old = self.read(slot, register)
@@ -82,6 +86,10 @@ struct Pci {
             self.network.Write(register, merged)
             return
         }
+        if slot == 64 {
+            self.tablet.Write(register, merged)
+            return
+        }
         self.input.Write(register, merged)
     }
 
@@ -98,6 +106,7 @@ struct Pci {
         if slot == 40 return self.pipeWord(register)
         if slot == 48 return self.memoryWord(register)
         if slot == 56 && self.networkPresent return self.networkWord(register)
+        if slot == 64 && self.tabletPresent return self.tabletWord(register)
         4294967295
     }
 
@@ -148,8 +157,16 @@ struct Pci {
         if register == 0 return 4161 * 65536 + 6900
         if register == 8 return 33554433
         if register == 44 return 64 * 65536 + 6900
-        if register >= 52 && register != 60 return netCapability(register)
+        if register >= 52 && register != 60 return virtioCapability(register, 8)
         self.network.Word(register, 1048576)
+    }
+
+    fn tabletWord(self, register u32) u32 {
+        if register == 0 return 4178 * 65536 + 6900
+        if register == 8 return 159383553
+        if register == 44 return 64 * 65536 + 6900
+        if register >= 52 && register != 60 return virtioCapability(register, tabletConfigBytes())
+        self.tablet.Word(register, 1048576)
     }
 
     // Where the guest put the controller registers, or 0 while their
@@ -182,6 +199,11 @@ struct Pci {
     fn NetworkBase(self) u64 {
         if !self.networkPresent return 0
         self.network.Base()
+    }
+
+    fn TabletBase(self) u64 {
+        if !self.tabletPresent return 0
+        self.tablet.Base()
     }
 
     // Where the guest put the pipe's window for blobs, or 0 while memory
@@ -292,7 +314,7 @@ fn newPciFunction(base u64, line u8) PciFunction {
 
 // Counts the device slots after the host bridge; slot n raises line 15 + n.
 fn pciSlots() u32 {
-    7
+    8
 }
 
 fn NewPci(
@@ -305,7 +327,9 @@ fn NewPci(
     windowBase u64,
     memoryBase u64,
     networkBase u64,
-    networkPresent bool
+    networkPresent bool,
+    tabletBase u64,
+    tabletPresent bool
 ) Pci {
     Pci {
         address = 0
@@ -322,6 +346,8 @@ fn NewPci(
         memory = newPciFunction(memoryBase, 21)
         network = newPciFunction(networkBase, 22)
         networkPresent = networkPresent
+        tablet = newPciFunction(tabletBase, 23)
+        tabletPresent = tabletPresent
     }
 }
 
@@ -354,7 +380,8 @@ task runPci(
     $pipeArrivals Receiver<own PipeArrival>,
     $windowChanges Sender<WindowChange>,
     networkSocket i32,
-    $networkFrames Receiver<own bytes.Bytes>
+    $networkFrames Receiver<own bytes.Bytes>,
+    tabletPresent bool
 ) void {
     var bus = NewPci(
         3758096384,
@@ -366,7 +393,9 @@ task runPci(
         pipeWindowBase(),
         3758178304,
         3758194688,
-        networkSocket >= 0
+        networkSocket >= 0,
+        3758211072,
+        tabletPresent
     )
     var services u32 = 0
     if graphics {
@@ -386,6 +415,7 @@ task runPci(
     var memory = NewSintyMemory(machine, RamAt(layout), 21)
     var audio = NewSintyAudio(machine, RamAt(layout), 18)
     var network = NewVirtioNet(machine, RamAt(layout), 22, networkSocket)
+    var tablet = NewVirtioTablet(machine, RamAt(layout), 23)
     var beating = false
     while true {
         select {
@@ -423,6 +453,7 @@ task runPci(
                     &pipe,
                     &memory,
                     &network,
+                    &tablet,
                     busAccess {
                     Mmio = Mmio
                     Write = Write
@@ -492,7 +523,7 @@ task runPci(
                 discard display.SendTask(command)
             }
             const asked = heads.receive(): plugHead(&display, asked)
-            const report = inputs.receive(): takeReport(&bus, &input, &memory, report)
+            const report = inputs.receive(): takeReport(&bus, &input, &tablet, &memory, report)
             const chunk = heard.receive(): audio.Hear(chunk)
             const frame = networkFrames.receive(): network.Arrive($frame)
             ticks.receive(): {
@@ -547,9 +578,19 @@ fn serveDisk(&bus Pci, &disk Nvme) void {
 
 // Hands a report to the input device; a machine told to sleep is also
 // asked for the memory it can spare.
-fn takeReport(&bus Pci, &input SintyInput, &memory SintyMemory, report InputReport) void {
+fn takeReport(
+    &bus Pci,
+    &input SintyInput,
+    &tablet VirtioTablet,
+    &memory SintyMemory,
+    report InputReport
+) void {
     if !report.Pointer && report.Down && report.Key == keySleep() {
         memory.Squeeze()
+    }
+    if bus.TabletBase() != 0 {
+        tablet.Report(report)
+        return
     }
     if bus.InputMaster() {
         input.Report(report)
@@ -678,6 +719,7 @@ fn deviceAccess(
     &pipe SintyPipe,
     &memory SintyMemory,
     &network VirtioNet,
+    &tablet VirtioTablet,
     access busAccess
 ) displayAnswer {
     if access.Mmio && isDisplay(&bus, access.Address) {
@@ -703,6 +745,15 @@ fn deviceAccess(
             return displayAnswer { Value = network.Read(offset, access.Size) Frame = .None }
         }
         network.Write(offset, access.Size, access.Value)
+        return displayAnswer { Value = 0 Frame = .None }
+    }
+    const tabletBase = bus.TabletBase()
+    if access.Mmio && tabletBase != 0 && access.Address >= tabletBase && access.Address - tabletBase < 16384 {
+        const offset = access.Address - tabletBase
+        if !access.Write {
+            return displayAnswer { Value = tablet.Read(offset, access.Size) Frame = .None }
+        }
+        tablet.Write(offset, access.Size, access.Value)
         return displayAnswer { Value = 0 Frame = .None }
     }
     var value u64 = 0

@@ -1,0 +1,106 @@
+package virtualization
+
+fn testTablet(ram Ram) VirtioTablet {
+    var tablet = NewVirtioTablet(Machine { system = -1 vm = -1 runSize = 0 arm = false }, ram, 23)
+    tablet.Write(22, 2, 0)
+    tablet.Write(24, 2, 16)
+    tablet.Write(32, 4, 4096)
+    tablet.Write(40, 4, 4608)
+    tablet.Write(48, 4, 5120)
+    tablet.Write(28, 2, 1)
+    tablet
+}
+
+// Gives the tablet `count` buffers of 8 bytes to write events into.
+fn giveBuffers(ram Ram, count u16) void {
+    var slot u16 = 0
+    while slot < count {
+        const at = u64.From(slot)
+        ram.Write64(4096 + at * 16, 8192 + at * 8)
+        ram.Write32(4096 + at * 16 + 8, 8)
+        ram.Write16(4096 + at * 16 + 12, 2)
+        ram.Write16(4608 + 4 + at * 2, slot)
+        slot += 1
+    }
+    ram.Write16(4610, count)
+}
+
+fn pointerAtPlace(x u32, y u32, buttons u32, wheel i32) InputReport {
+    InputReport {
+        Pointer = true
+        Head = 0
+        X = x
+        Y = y
+        Width = 1280
+        Height = 800
+        Buttons = buttons
+        Wheel = wheel
+        Down = false
+        Key = 0
+    }
+}
+
+// Whether event `index` the guest got is `code` of type `kind` with
+// `value`.
+fn gotEvent(ram Ram, index u64, kind u16, code u16, value u32) bool {
+    const at = index * 8 + 8192
+    ram.Read16(at) == kind && ram.Read16(at + 2) == code && ram.Read32(at + 4) == value
+}
+
+test "the guest hears where the pointer is and which buttons changed" {
+    const ram = testRam()
+    var tablet = testTablet(ram)
+    giveBuffers(ram, 16)
+    tablet.Report(pointerAtPlace(1, 2, 0, 0))
+    expect(ram.Read16(5122) == 0)
+    tablet.Write(20, 1, 15)
+    tablet.Report(pointerAtPlace(100, 200, 0, 0))
+    expect(ram.Read16(5122) == 3)
+    expect(gotEvent(ram, 0, 3, 0, 100))
+    expect(gotEvent(ram, 1, 3, 1, 200))
+    expect(gotEvent(ram, 2, 0, 0, 0))
+    expect(tablet.Read(4096, 1) == 1)
+    tablet.Report(pointerAtPlace(100, 200, 0, 0))
+    expect(ram.Read16(5122) == 3)
+    tablet.Report(pointerAtPlace(100, 300, 1, 0))
+    expect(gotEvent(ram, 3, 3, 1, 300))
+    expect(gotEvent(ram, 4, 1, 272, 1))
+    expect(gotEvent(ram, 5, 0, 0, 0))
+    tablet.Report(pointerAtPlace(100, 300, 0, 1))
+    expect(gotEvent(ram, 6, 1, 272, 0))
+    expect(gotEvent(ram, 7, 2, 8, 4294967295))
+    expect(gotEvent(ram, 8, 2, 11, 4294967176))
+}
+
+test "events wait for the buffers of the guest" {
+    const ram = testRam()
+    var tablet = testTablet(ram)
+    tablet.Write(20, 1, 15)
+    tablet.Report(pointerAtPlace(7, 8, 0, 0))
+    expect(ram.Read16(5122) == 0)
+    giveBuffers(ram, 2)
+    tablet.Write(12288, 2, 0)
+    expect(ram.Read16(5122) == 2)
+    giveBuffers(ram, 3)
+    tablet.Write(12288, 2, 0)
+    expect(ram.Read16(5122) == 3)
+    expect(gotEvent(ram, 0, 3, 0, 7))
+    expect(gotEvent(ram, 2, 0, 0, 0))
+}
+
+test "the tablet says what it is" {
+    var tablet = testTablet(testRam())
+    tablet.Write(8192, 1, 1)
+    tablet.Write(8193, 1, 0)
+    expect(tablet.Read(8194, 1) == 27)
+    expect(tablet.Read(8200, 1) == 83)
+    tablet.Write(8192, 1, 17)
+    tablet.Write(8193, 1, 1)
+    expect(tablet.Read(8194, 1) == 35)
+    expect(tablet.Read(8200 + 34, 1) == 7)
+    tablet.Write(8192, 1, 18)
+    tablet.Write(8193, 1, 1)
+    expect(tablet.Read(8204, 4) == 65535)
+    tablet.Write(8193, 1, 2)
+    expect(tablet.Read(8194, 1) == 0)
+}

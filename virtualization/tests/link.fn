@@ -192,7 +192,7 @@ test "a layered head waits for the program to finish with a scene" {
     frame.Sequence = 77
     link.ShowLayers(frame)
     expect(link.heads[4].waiting)
-    var devices = NewDevices(false)
+    var devices = NewDevices(false, false)
     testDone(link.partial, 4, 76)
     discard link.run(0, 32, &devices)
     expect(link.heads[4].waiting)
@@ -343,7 +343,7 @@ test "the program is told the guest records and answers for the microphone" {
     FreeBlock(told)
     link.partial.Poke32(0, linkAllowMicrophone())
     link.partial.Poke32(8, 1)
-    var devices = NewDevices(false)
+    var devices = NewDevices(false, false)
     discard link.run(0, 32, &devices)
     match link.TakeMicrophoneAnswer() {
         Some(allowed): expect(allowed)

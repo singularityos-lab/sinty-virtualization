@@ -2,8 +2,8 @@
 
 The virtual machine monitor of Sinty OS. It runs a guest on KVM, on x86_64 and
 arm64 hosts, with the same small set of devices on both, and shows the guest
-screen in a Wayland window. Every device is its own except the network card,
-which is a virtio one.
+screen in a Wayland window. Every device is its own except the network card and
+the tablet, which are virtio ones.
 
 ## Status
 
@@ -37,6 +37,9 @@ Both architectures share one memory map: RAM from 0 up to 3 GiB and from
   ordinary sockets of the host, so it needs no rights there. The guest cannot
   reach services that listen only on the host itself, and nothing outside can open a connection to
   the guest. IPv4 only
+- a virtio tablet in PCI slot 8, with `--tablet`: the pointer of a guest that
+  lacks the driver of the Sinty input device follows the host's. The guest
+  kernel needs `CONFIG_VIRTIO_PCI` and `CONFIG_VIRTIO_INPUT`
 - linear framebuffer, shown in a Wayland window; only the rows the guest wrote
   since the last frame are copied
 - PCI host bridge, reached through ports 0xcf8 and 0xcfc on x86_64 and as

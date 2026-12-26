@@ -6,6 +6,7 @@ struct Devices {
     rtc Rtc
     pointer VmMouse
     sintyInput bool
+    tablet bool
     reports Block
     firstReport u64
     reportCount u64
@@ -36,7 +37,7 @@ struct Devices {
     fn Pointer(&self, place PointerPlace, dx i32, dy i32, buttons u32, wheel i32) void {
         const x = place.X
         const y = place.Y
-        if self.sintyInput {
+        if self.sintyInput || self.tablet {
             self.queue(InputReport {
                 Pointer = true
                 Head = place.Head
@@ -170,12 +171,13 @@ struct PointerPlace {
     Height u32
 }
 
-fn NewDevices(sintyInput bool) Devices {
+fn NewDevices(sintyInput bool, tablet bool) Devices {
     Devices {
         ps2 = NewPs2()
         rtc = Rtc { index = 0 nmi = 0 }
         pointer = NewVmMouse()
         sintyInput = sintyInput
+        tablet = tablet
         reports = NewBlock(reportLimit() * reportBytes())
         firstReport = 0
         reportCount = 0

@@ -148,7 +148,7 @@ test "a program asks for an app by its name" {
         return
     }
     var link = made
-    var devices = NewDevices(false)
+    var devices = NewDevices(false, false)
     const asked = testLaunch("org.fdroid.fdroid")
     link.take(asked, lengthOf(asked), &devices)
     match link.TakeCommand() {

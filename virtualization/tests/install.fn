@@ -50,7 +50,7 @@ test "a file the program sends goes into the inbox for the guest" {
         Err(error): expect(false)
     }
     linux.CloseDescriptor(sent)
-    var devices = NewDevices(false)
+    var devices = NewDevices(false, false)
     link.Poll(&devices)
     match link.TakeCommand() {
         Some(command): {

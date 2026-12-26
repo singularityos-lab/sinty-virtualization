@@ -20,6 +20,10 @@ struct Config {
     Window bool
     // Adds the Sinty input device; arm64 guests always get it.
     Input bool
+    // Adds a virtio tablet, for a guest that has its driver and not the one
+    // of the Sinty input device: the pointer follows the host's. A machine
+    // with the Sinty input device has none.
+    Tablet bool
     // Plays what the guest plays on the host's sound server.
     Sound bool
     // Gives the guest a network card; its connections go out as those of
@@ -71,6 +75,7 @@ fn RunIn($config own Config, $opened own Window) i32 {
     }
     if machine.arm {
         parsed.Input = true
+        parsed.Tablet = false
     }
     archPrepare(machine) else reason {
         return fail(reason)
@@ -293,7 +298,8 @@ fn RunIn($config own Config, $opened own Window) i32 {
             $pipeArrivalReceiver,
             $windowSender,
             networkEnd,
-            $networkReceiver
+            $networkReceiver,
+            parsed.Tablet && !parsed.Input
         ))
     var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0
@@ -323,7 +329,7 @@ fn RunIn($config own Config, $opened own Window) i32 {
         $window,
         framebuffer,
         $control,
-        NewDevices(parsed.Input),
+        NewDevices(parsed.Input, parsed.Tablet && !parsed.Input),
         $inputSender,
         $exitReceiver,
         $wakeReceiver,
