@@ -12,6 +12,7 @@ struct options {
     window bool
     sintyInput bool
     sound bool
+    network bool
     width u32
     height u32
     order virtualization.PixelOrder
@@ -31,7 +32,7 @@ fn usage() String {
         "         [--file GUEST=HOST]... [--memory MIB] [--window] [--size WIDTHxHEIGHT]\n" +
         "         [--pixel-order xrgb|xbgr]\n" +
         "         [--control DIR] [--processors COUNT] [--disk FILE] [--data FILE]\n" +
-        "         [--sinty-input] [--no-sound] [--heads SOCKET] [--graphics SOCKET]\n" +
+        "         [--sinty-input] [--no-sound] [--network] [--heads SOCKET] [--graphics SOCKET]\n" +
         "         [--gpu] [--gpu-library FILE] [--gpu-append WORDS]\n" +
         "         [--software-append WORDS]\n"
 }
@@ -62,6 +63,7 @@ fn parseOptions(args [String]) own options {
         window = false
         sintyInput = false
         sound = true
+        network = false
         width = 1280
         height = 800
         order = .Xrgb
@@ -91,6 +93,11 @@ fn parseOptions(args [String]) own options {
         }
         if name == "--sinty-input" {
             parsed.sintyInput = true
+            index += 1
+            continue
+        }
+        if name == "--network" {
+            parsed.network = true
             index += 1
             continue
         }
@@ -278,6 +285,7 @@ fn main(args [String]) i32 {
         window as window
         sintyInput as input
         sound as sound
+        network as network
         width as width
         height as height
         order as order
@@ -301,6 +309,7 @@ fn main(args [String]) i32 {
         Window = window
         Input = input
         Sound = sound
+        Network = network
         Width = width
         Height = height
         Order = order

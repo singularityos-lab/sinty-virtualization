@@ -1,0 +1,551 @@
+package virtualization
+
+import std.collections
+import std.fs
+import std.text
+
+fn tcpFlowLimit() i32 {
+    512
+}
+
+fn udpFlowLimit() i32 {
+    256
+}
+
+// How long a silent exchange of datagrams is remembered.
+fn udpMemory() u64 {
+    60000000
+}
+
+// One exchange of datagrams between a port of the guest and a computer.
+struct udpFlow {
+    guestPort u32
+    address u32
+    port u32
+    socket i32
+    used u64
+}
+
+// The router between the guest and the network of the host: it answers for
+// the gateway and carries every connection of the guest over a socket of an
+// ordinary program, so it needs no rights on the host.
+struct router {
+    link i32
+    nameServer u32
+    tcp own collections.Queue<tcpFlow>
+    udp own collections.Queue<udpFlow>
+    asked Block
+    frame Block
+    identity u32
+
+    // Reads the frames the guest sent and answers them.
+    fn takeFrames(&self, now u64) bool {
+        var amount = 0
+        while amount < 128 {
+            var got isize = 0
+            // SAFETY: the block holds the 2048 bytes the call may write.
+            unsafe {
+                got = syscall("recvfrom", self.link, self.asked.base, 2048, 64, 0, 0)
+            }
+            if got == -11 return true
+            if got == -4 continue
+            const length = u64.From(got) else { return false }
+            if length == 0 return false
+            self.takeFrame(length, now)
+            amount += 1
+        }
+        true
+    }
+
+    fn takeFrame(&self, length u64, now u64) void {
+        if length < 34 return
+        const kind = getNet16(self.asked, 12)
+        if kind == 2054 {
+            answerArp(self.link, self.asked, length, self.frame)
+            return
+        }
+        if kind != 2048 || self.asked.Peek8(14) / 16 != 4 || (getNet16(self.asked, 20) & 16383) != 0 return
+        const head = u64.From(self.asked.Peek8(14) & 15) * 4
+        const total = u64.From(getNet16(self.asked, 16))
+        if head < 20 || total < head || total + 14 > length return
+        const from u64 = 14 + head
+        const size = total - head
+        const protocol = self.asked.Peek8(23)
+        if protocol == 1 { answerPing(self.link, self.asked, from, size, self.frame) }
+        if protocol == 17 && size >= 8 { self.takeDatagram(from, size, now) }
+        if protocol == 6 && size >= 20 { self.takeSegment(from, size, now) }
+    }
+
+    // The computer behind an address the guest used, or 0 for one it may
+    // not reach.
+    fn behind(self, address u32, port u32) u32 {
+        if address == nameServerAddress() && port == 53 return self.nameServer
+        if isReachable(address) return address
+        0
+    }
+
+    fn takeDatagram(&self, from u64, size u64, now u64) void {
+        const guestPort = getNet16(self.asked, from)
+        const port = getNet16(self.asked, from + 2)
+        const length = u64.From(getNet16(self.asked, from + 4))
+        if length < 8 || length > size return
+        if port == 67 {
+            answerDhcp(self.link, self.asked, from + 8, length - 8, self.frame)
+            return
+        }
+        const address = getNet32(self.asked, 30)
+        const real = self.behind(address, port)
+        if real == 0 return
+        const socket = self.datagramSocket(guestPort, address, port, real, now)
+        if socket < 0 return
+        // SAFETY: At checks the data of the datagram.
+        unsafe {
+            discard syscall("sendto", socket, self.asked.At(from + 8, length - 8), length - 8, 16448, 0, 0)
+        }
+    }
+
+    fn datagramSocket(&self, guestPort u32, address u32, port u32, real u32, now u64) i32 {
+        var found = 0 - 1
+        var left = self.udp.Len()
+        while left > 0 {
+            left -= 1
+            match self.udp.Dequeue() {
+                Some(taken): {
+                    var flow = taken
+                    if flow.guestPort == guestPort && flow.address == address && flow.port == port {
+                        flow.used = now
+                        found = flow.socket
+                    }
+                    self.udp.Enqueue(flow)
+                }
+                None: {}
+            }
+        }
+        if found >= 0 return found
+        const opened = reachOut(2, real, port)
+        if opened < 0 return opened
+        if self.udp.Len() >= udpFlowLimit() {
+            match self.udp.Dequeue() {
+                Some(oldest): closeSocket(oldest.socket)
+                None: {}
+            }
+        }
+        self.udp.Enqueue(udpFlow { guestPort = guestPort address = address port = port socket = opened used = now })
+        opened
+    }
+
+    fn takeSegment(&self, from u64, size u64, now u64) void {
+        const guestPort = getNet16(self.asked, from)
+        const port = getNet16(self.asked, from + 2)
+        const address = getNet32(self.asked, 30)
+        const flags = self.asked.Peek8(from + 13)
+        const head = u64.From(self.asked.Peek8(from + 12) / 16) * 4
+        if head < 20 || head > size return
+        var known = false
+        var left = self.tcp.Len()
+        while left > 0 {
+            left -= 1
+            match self.tcp.Dequeue() {
+                Some(taken): {
+                    var flow = taken
+                    if flow.guestPort == guestPort && flow.address == address && flow.port == port {
+                        known = true
+                        self.continueFlow(&flow, from, head, size, now)
+                    }
+                    self.tcp.Enqueue(flow)
+                }
+                None: {}
+            }
+        }
+        if known || (flags & 4) != 0 return
+        if (flags & 18) != 2 {
+            self.refuse(from, size - head, flags)
+            return
+        }
+        const real = self.behind(address, port)
+        const socket = if real == 0 || self.tcp.Len() >= tcpFlowLimit() { 0 - 1 } else { reachOut(1, real, port) }
+        if socket < 0 {
+            self.refuse(from, size - head, flags)
+            return
+        }
+        self.identity = seqAdd(self.identity, 64000 + now % 100000)
+        self.tcp.Enqueue(tcpFlow {
+            guestPort = guestPort
+            address = address
+            port = port
+            socket = socket
+            state = .Connecting
+            confirmed = self.identity
+            held = NewBlock(flowBuffer())
+            heldLength = 0
+            sent = 0
+            expected = seqAdd(getNet32(self.asked, from + 4), 1)
+            kept = NewBlock(flowBuffer())
+            keptLength = 0
+            window = u64.From(getNet16(self.asked, from + 14))
+            segment = guestSegment(self.asked, from, head)
+            hostDone = false
+            finSent = false
+            finConfirmed = false
+            guestDone = false
+            guestDoneTold = false
+            moved = now
+            attempts = 0
+            broken = false
+        })
+    }
+
+    // Goes on with a connection as a segment of the guest asks.
+    fn continueFlow(self, &flow tcpFlow, from u64, head u64, size u64, now u64) void {
+        const flags = self.asked.Peek8(from + 13)
+        const sequence = getNet32(self.asked, from + 4)
+        const answer = getNet32(self.asked, from + 8)
+        const window = u64.From(getNet16(self.asked, from + 14))
+        if (flags & 4) != 0 {
+            flow.broken = true
+            return
+        }
+        if flow.state == .Connecting return
+        if (flags & 2) != 0 {
+            if flow.state == .Greeting { flow.greet(self.link, self.frame) }
+            return
+        }
+        if (flags & 16) == 0 return
+        if flow.state == .Greeting {
+            if answer != flow.confirmed return
+            flow.state = .Open
+            flow.window = window
+            flow.moved = now
+            flow.attempts = 0
+        } else {
+            flow.confirm(answer, window, now)
+        }
+        const length = size - head
+        const old = seqAfter(flow.expected, sequence)
+        const fin = (flags & 1) != 0
+        if length > 0 || fin {
+            if old <= length && !flow.guestDone {
+                var fresh = length - old
+                const free = flowBuffer() - flow.keptLength
+                const whole = fresh <= free
+                if !whole { fresh = free }
+                if fresh > 0 {
+                    flow.kept.CopyFrom(flow.keptLength, self.asked, from + head + old, fresh)
+                    flow.keptLength += fresh
+                    flow.expected = seqAdd(flow.expected, fresh)
+                }
+                if fin && whole {
+                    flow.expected = seqAdd(flow.expected, 1)
+                    flow.guestDone = true
+                }
+                flow.drain()
+            }
+            flow.acknowledge(self.link, self.frame)
+        }
+        flow.push(self.link, self.frame, now)
+    }
+
+    // Tells the guest that nothing answers a segment.
+    fn refuse(self, from u64, length u64, flags u8) void {
+        const extra u64 = if (flags & 3) != 0 { 1 } else { 0 }
+        putNet16(self.frame, 34, getNet16(self.asked, from + 2))
+        putNet16(self.frame, 36, getNet16(self.asked, from))
+        putNet32(self.frame, 38, if (flags & 16) != 0 { getNet32(self.asked, from + 8) } else { 0 })
+        putNet32(self.frame, 42, seqAdd(getNet32(self.asked, from + 4), length + extra))
+        const source = getNet32(self.asked, 30)
+        sendReset(self.link, self.frame, source)
+    }
+
+    // Lists the sockets to wait for: the guest's first, then the
+    // connections, then the datagrams, each in the order they are kept.
+    fn listen(&self, polls Block) u64 {
+        putPoll(polls, 0, self.link, 1)
+        var at u64 = 1
+        var left = self.tcp.Len()
+        while left > 0 {
+            left -= 1
+            match self.tcp.Dequeue() {
+                Some(flow): {
+                    putPoll(polls, at, flow.socket, flowInterest(flow))
+                    self.tcp.Enqueue(flow)
+                }
+                None: {}
+            }
+            at += 1
+        }
+        left = self.udp.Len()
+        while left > 0 {
+            left -= 1
+            match self.udp.Dequeue() {
+                Some(flow): {
+                    putPoll(polls, at, flow.socket, 1)
+                    self.udp.Enqueue(flow)
+                }
+                None: {}
+            }
+            at += 1
+        }
+        at
+    }
+
+    fn moveConnections(&self, polls Block, now u64) u64 {
+        var at u64 = 1
+        var left = self.tcp.Len()
+        while left > 0 {
+            left -= 1
+            match self.tcp.Dequeue() {
+                Some(taken): {
+                    var flow = taken
+                    moveFlow(&flow, polls.Peek16(at * 8 + 6), self.link, self.frame, now)
+                    if flow.over() {
+                        if flow.broken { resetFlow(flow, self.link, self.frame) }
+                        flow.close()
+                    } else {
+                        self.tcp.Enqueue(flow)
+                    }
+                }
+                None: {}
+            }
+            at += 1
+        }
+        at
+    }
+
+    fn moveDatagrams(&self, polls Block, first u64, now u64) void {
+        var at = first
+        var left = self.udp.Len()
+        while left > 0 {
+            left -= 1
+            match self.udp.Dequeue() {
+                Some(taken): {
+                    var flow = taken
+                    if polls.Peek16(at * 8 + 6) != 0 {
+                        self.answerDatagrams(flow)
+                        flow.used = now
+                    }
+                    if now - flow.used > udpMemory() {
+                        closeSocket(flow.socket)
+                    } else {
+                        self.udp.Enqueue(flow)
+                    }
+                }
+                None: {}
+            }
+            at += 1
+        }
+    }
+
+    fn answerDatagrams(self, flow udpFlow) void {
+        var amount = 0
+        while amount < 64 {
+            amount += 1
+            var got isize = 0
+            // SAFETY: At checks the room for the data in the frame.
+            unsafe {
+                got = syscall("recvfrom", flow.socket, self.frame.At(42, 1472), 1472, 96, 0, 0)
+            }
+            if got == -4 continue
+            const length = u64.From(got) else { return }
+            if length > 1472 continue
+            sendUdp(self.link, self.frame, flow.address, flow.port, guestAddress(), flow.guestPort, length)
+        }
+    }
+}
+
+fn putPoll(polls Block, at u64, socket i32, events u16) void {
+    polls.Poke32(at * 8, if events == 0 { 4294967295 } else { descriptorWord(socket) })
+    polls.Poke16(at * 8 + 4, events)
+    polls.Poke16(at * 8 + 6, 0)
+}
+
+fn flowInterest(flow tcpFlow) u16 {
+    if flow.state == .Connecting return 4
+    if flow.state == .Greeting return 0
+    var events u16 = 0
+    if !flow.hostDone && flow.heldLength < flowBuffer() { events = events | 1 }
+    if flow.keptLength > 0 { events = events | 4 }
+    events
+}
+
+// Moves a connection on after its socket was looked at.
+fn moveFlow(&flow tcpFlow, ready u16, link i32, frame Block, now u64) void {
+    if flow.state == .Connecting {
+        if ready == 0 return
+        if !gotThrough(flow.socket) {
+            flow.broken = true
+            return
+        }
+        flow.state = .Greeting
+        flow.moved = now
+        flow.greet(link, frame)
+        return
+    }
+    if ready != 0 {
+        const before = flow.room()
+        flow.drain()
+        if before < 2920 && flow.room() > before { flow.acknowledge(link, frame) }
+        flow.pull()
+        flow.push(link, frame, now)
+    }
+    flow.retry(link, frame, now)
+}
+
+// Ends a connection the network broke.
+fn resetFlow(flow tcpFlow, link i32, frame Block) void {
+    putNet16(frame, 34, flow.port)
+    putNet16(frame, 36, flow.guestPort)
+    putNet32(frame, 38, if flow.state == .Connecting { 0 } else { flow.next() })
+    putNet32(frame, 42, flow.expected)
+    sendReset(link, frame, flow.address)
+}
+
+// Sends a frame whose ports and numbers are filled as a TCP reset.
+fn sendReset(link i32, frame Block, source u32) void {
+    putNet16(frame, 46, 20500)
+    putNet32(frame, 48, 0)
+    putNet16(frame, 52, 0)
+    putHeaders(frame, source, guestAddress(), 6, 0, 20)
+    putNet16(frame, 50, transportSum(frame, 34, 20, 6))
+    sendFrame(link, frame, 0, 54)
+}
+
+// The largest segment the guest takes, from the options of its first one.
+fn guestSegment(asked Block, from u64, head u64) u64 {
+    var at = from + 20
+    while at + 4 <= from + head {
+        const option = asked.Peek8(at)
+        if option == 0 return 536
+        if option == 1 {
+            at += 1
+            continue
+        }
+        if option == 2 {
+            const size = u64.From(getNet16(asked, at + 2))
+            if size < 64 return 64
+            if size > flowSegment() return flowSegment()
+            return size
+        }
+        const length = u64.From(asked.Peek8(at + 1))
+        if length < 2 return 536
+        at += length
+    }
+    536
+}
+
+// Reads four numbers with dots between them, or 0.
+fn parseAddress(words String) u32 {
+    var value u32 = 0
+    var part u32 = 0
+    var dots = 0
+    var digits = 0
+    var at u64 = 0
+    while at < text.ByteLen(words) {
+        const code = textByte(words, at)
+        at += 1
+        if code == 46 {
+            if digits == 0 return 0
+            value = value * 256 + part
+            part = 0
+            digits = 0
+            dots += 1
+            if dots > 3 return 0
+            continue
+        }
+        if code < 48 || code > 57 return 0
+        part = part * 10 + u32.From(code - 48)
+        digits += 1
+        if part > 255 return 0
+    }
+    if dots != 3 || digits == 0 return 0
+    value * 256 + part
+}
+
+// The first name server with an IPv4 address of a resolver configuration,
+// or the resolver of the host itself.
+fn nameServerIn(content String) u32 {
+    var word = ""
+    var wanted = false
+    var fresh = true
+    var at u64 = 0
+    while at <= text.ByteLen(content) {
+        const code u8 = if at < text.ByteLen(content) { textByte(content, at) } else { 10 }
+        at += 1
+        if code > 32 {
+            const letter = text.Slice(content, at - 1, at) else { "" }
+            word += letter
+            continue
+        }
+        if word != "" {
+            if wanted {
+                const found = parseAddress(word)
+                if found != 0 return found
+            }
+            wanted = fresh && word == "nameserver"
+            fresh = false
+            word = ""
+        }
+        if code == 10 {
+            fresh = true
+            wanted = false
+        }
+    }
+    addressOf(127, 0, 0, 53)
+}
+
+// Carries the frames of the guest, which come through `link`, to the
+// network of the host and back.
+task serveNetwork(link i32, nameServer u32) void {
+    var made = router {
+        link = link
+        nameServer = nameServer
+        tcp = collections.NewQueue<tcpFlow>()
+        udp = collections.NewQueue<udpFlow>()
+        asked = NewBlock(2048)
+        frame = NewBlock(2048)
+        identity = narrow32(monotonicMicroseconds() & 4294967295)
+    }
+    const polls = NewBlock(8192)
+    const pause = NewBlock(16)
+    while true {
+        const count = made.listen(polls)
+        pause.Poke64(0, if made.tcp.IsEmpty() { 5 } else { 0 })
+        pause.Poke64(8, if made.tcp.IsEmpty() { 0 } else { 200000000 })
+        // SAFETY: the blocks hold the list of sockets and one struct timespec.
+        unsafe {
+            discard syscall("ppoll", polls.base, count, pause.base, 0, 8)
+        }
+        const now = monotonicMicroseconds()
+        const first = made.moveConnections(polls, now)
+        made.moveDatagrams(polls, first, now)
+        if polls.Peek16(6) != 0 && !made.takeFrames(now) return
+    }
+}
+
+// The name server the host uses.
+fn hostNameServer() u32 {
+    const content = fs.ReadTextSync("/etc/resolv.conf", 65536) else { return addressOf(127, 0, 0, 53) }
+    nameServerIn(content)
+}
+
+struct networkEnds {
+    First i32
+    Second i32
+}
+
+// Two connected sockets that keep the bounds of every frame: one for the
+// card, one for the router.
+fn networkSockets() Option<networkEnds> {
+    const pair = NewBlock(8)
+    var got isize = 0
+    // SAFETY: the block holds the two descriptors.
+    unsafe {
+        got = syscall("socketpair", 1, 524293, 0, pair.base)
+    }
+    const first = pair.Peek32(0)
+    const second = pair.Peek32(4)
+    FreeBlock(pair)
+    if got != 0 return .None
+    const one = i32.From(first) else { return .None }
+    const other = i32.From(second) else { return .None }
+    .Some(networkEnds { First = one Second = other })
+}

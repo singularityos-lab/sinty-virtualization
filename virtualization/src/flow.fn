@@ -1,0 +1,286 @@
+package virtualization
+
+// How much a connection keeps on the way in each direction.
+fn flowBuffer() u64 {
+    65536
+}
+
+fn flowWindow() u32 {
+    65535
+}
+
+fn flowSegment() u64 {
+    1460
+}
+
+// How long an unanswered segment waits before it is sent again, and how
+// often that happens before the connection is given up.
+fn flowPatience() u64 {
+    400000
+}
+
+fn flowAttempts() u32 {
+    12
+}
+
+enum flowState {
+    Connecting
+    Greeting
+    Open
+}
+
+fn seqAdd(value u32, amount u64) u32 {
+    narrow32((u64.From(value) + amount) & 4294967295)
+}
+
+// How far `value` is after `from` on the circle of sequence numbers.
+fn seqAfter(value u32, from u32) u64 {
+    (u64.From(value) + 4294967296 - u64.From(from)) & 4294967295
+}
+
+// One TCP connection of the guest, ended here and carried on by a socket of
+// the host.
+struct tcpFlow {
+    guestPort u32
+    address u32
+    port u32
+    socket i32
+    state flowState
+    // The first byte the guest has not confirmed, and how many bytes from it
+    // are held and sent.
+    confirmed u32
+    held Block
+    heldLength u64
+    sent u64
+    // The next byte expected from the guest, and what the host's socket has
+    // not taken yet.
+    expected u32
+    kept Block
+    keptLength u64
+    window u64
+    segment u64
+    hostDone bool
+    finSent bool
+    finConfirmed bool
+    guestDone bool
+    guestDoneTold bool
+    moved u64
+    attempts u32
+    broken bool
+
+    // The number of the byte after everything sent, the final one included.
+    fn next(self) u32 {
+        seqAdd(self.confirmed, self.sent + if self.finSent { 1 } else { 0 })
+    }
+
+    fn room(self) u32 {
+        const free = flowBuffer() - self.keptLength
+        if free > u64.From(flowWindow()) return flowWindow()
+        narrow32(free)
+    }
+
+    fn over(self) bool {
+        self.broken || (self.finConfirmed && self.guestDoneTold)
+    }
+
+    // Sends one segment: `flags` as in TCP, with `length` bytes held from
+    // `from`.
+    fn segmentOut(self, link i32, frame Block, sequence u32, flags u8, from u64, length u64) void {
+        const greeting = (flags & 2) != 0
+        const head u64 = if greeting { 24 } else { 20 }
+        putNet16(frame, 34, self.port)
+        putNet16(frame, 36, self.guestPort)
+        putNet32(frame, 38, sequence)
+        putNet32(frame, 42, self.expected)
+        frame.Poke8(46, narrow8(head * 4))
+        frame.Poke8(47, flags)
+        putNet16(frame, 48, self.room())
+        putNet32(frame, 50, 0)
+        if greeting { putNet32(frame, 54, 33818036) }
+        if length > 0 { frame.CopyFrom(34 + head, self.held, from, length) }
+        putHeaders(frame, self.address, guestAddress(), 6, 0, head + length)
+        putNet16(frame, 50, transportSum(frame, 34, head + length, 6))
+        sendFrame(link, frame, 0, 34 + head + length)
+    }
+
+    fn acknowledge(self, link i32, frame Block) void {
+        self.segmentOut(link, frame, self.next(), 16, 0, 0)
+    }
+
+    fn greet(self, link i32, frame Block) void {
+        self.segmentOut(link, frame, seqAdd(self.confirmed, 4294967295), 18, 0, 0)
+    }
+
+    // Sends what the guest's window has room for.
+    fn push(&self, link i32, frame Block, now u64) void {
+        if self.state != .Open return
+        while self.sent < self.heldLength && self.sent < self.window && !self.finSent {
+            var length = self.heldLength - self.sent
+            if length > self.segment { length = self.segment }
+            if length > self.window - self.sent { length = self.window - self.sent }
+            self.segmentOut(link, frame, self.next(), 24, self.sent, length)
+            if self.sent == 0 { self.moved = now }
+            self.sent += length
+        }
+        if self.hostDone && !self.finSent && self.sent == self.heldLength {
+            self.segmentOut(link, frame, self.next(), 17, 0, 0)
+            self.finSent = true
+            self.moved = now
+        }
+    }
+
+    // Takes what the guest confirms; the sent bytes leave the buffer.
+    fn confirm(&self, number u32, window u64, now u64) void {
+        self.window = window
+        const outstanding = self.sent + if self.finSent { 1 } else { 0 }
+        const amount = seqAfter(number, self.confirmed)
+        if amount == 0 || amount > outstanding return
+        const data = if amount > self.sent { self.sent } else { amount }
+        if data > 0 {
+            slideBlock(self.held, data, self.heldLength - data)
+            self.heldLength -= data
+            self.sent -= data
+            self.confirmed = seqAdd(self.confirmed, data)
+        }
+        self.moved = now
+        self.attempts = 0
+        if amount > data { self.finConfirmed = true }
+    }
+
+    // Reads from the host's socket what the buffer has room for.
+    fn pull(&self) void {
+        while !self.hostDone && self.heldLength < flowBuffer() {
+            const free = flowBuffer() - self.heldLength
+            var got isize = 0
+            // SAFETY: At checks the free end of the buffer.
+            unsafe {
+                got = syscall("recvfrom", self.socket, self.held.At(self.heldLength, free), free, 64, 0, 0)
+            }
+            if got == -4 continue
+            if got == -11 return
+            const length = u64.From(got) else {
+                self.broken = true
+                return
+            }
+            if length == 0 {
+                self.hostDone = true
+                return
+            }
+            self.heldLength += length
+        }
+    }
+
+    // Writes to the host's socket what the guest sent.
+    fn drain(&self) void {
+        while self.keptLength > 0 {
+            var got isize = 0
+            // SAFETY: At checks the bytes kept.
+            unsafe {
+                got = syscall("sendto", self.socket, self.kept.At(0, self.keptLength), self.keptLength, 16448, 0, 0)
+            }
+            if got == -4 continue
+            if got == -11 return
+            const length = u64.From(got) else {
+                self.broken = true
+                return
+            }
+            slideBlock(self.kept, length, self.keptLength - length)
+            self.keptLength -= length
+        }
+        if self.guestDone && !self.guestDoneTold {
+            self.guestDoneTold = true
+            // SAFETY: shutdown takes a descriptor and a number.
+            unsafe {
+                discard syscall("shutdown", self.socket, 1)
+            }
+        }
+    }
+
+    // Sends again what stayed unanswered too long.
+    fn retry(&self, link i32, frame Block, now u64) void {
+        const waiting = self.state == .Greeting || self.sent > 0 || (self.finSent && !self.finConfirmed)
+        const stalled = self.state == .Open && self.window == 0 && self.heldLength > 0
+        if (!waiting && !stalled) || now - self.moved < flowPatience() return
+        self.moved = now
+        self.attempts += 1
+        if self.attempts > flowAttempts() {
+            self.broken = true
+            return
+        }
+        if self.state == .Greeting {
+            self.greet(link, frame)
+            return
+        }
+        if stalled && self.sent == 0 {
+            self.segmentOut(link, frame, self.next(), 24, 0, 1)
+            self.sent = 1
+            return
+        }
+        self.sent = 0
+        self.finSent = self.finConfirmed
+        self.push(link, frame, now)
+    }
+
+    fn close(&self) void {
+        if self.socket >= 0 { closeSocket(self.socket) }
+        self.socket = 0 - 1
+        FreeBlock(self.held)
+        FreeBlock(self.kept)
+    }
+}
+
+fn closeSocket(socket i32) void {
+    // SAFETY: close takes a descriptor this package opened.
+    unsafe {
+        discard syscall("close", socket)
+    }
+}
+
+// Moves the bytes after `from` to the start of a block.
+fn slideBlock(block Block, from u64, length u64) void {
+    if from == 0 || length == 0 return
+    // SAFETY: At checks both ranges, and memmove allows them to overlap.
+    unsafe {
+        discard moveMemory(pointerCast<*void>(block.At(0, length)), pointerCast<*const void>(block.At(from, length)), usize.From(length))
+    }
+}
+
+extern c fn moveMemory(target *void, source *const void, size usize) *void as memmove
+
+// Opens a socket towards a computer without waiting for its answer.
+fn reachOut(kind i32, address u32, port u32) i32 {
+    var socket isize = 0
+    // SAFETY: socket takes three numbers.
+    unsafe {
+        socket = syscall("socket", 2, kind + 526336, 0)
+    }
+    const opened = i32.From(socket) else { return 0 - 1 }
+    if opened < 0 return 0 - 1
+    const place = NewBlock(16)
+    place.Poke16(0, 2)
+    putNet16(place, 2, port)
+    putNet32(place, 4, address)
+    var got isize = 0
+    // SAFETY: the block holds one struct sockaddr_in.
+    unsafe {
+        got = syscall("connect", opened, place.base, 16)
+    }
+    FreeBlock(place)
+    if got == 0 || got == -115 return opened
+    closeSocket(opened)
+    0 - 1
+}
+
+// Whether a socket that was connecting got through.
+fn gotThrough(socket i32) bool {
+    const answer = NewBlock(8)
+    answer.Poke32(4, 4)
+    var got isize = 0
+    // SAFETY: the block holds the answer and its length.
+    unsafe {
+        got = syscall("getsockopt", socket, 1, 4, answer.At(0, 4), answer.At(4, 4))
+    }
+    const problem = answer.Peek32(0)
+    FreeBlock(answer)
+    got == 0 && problem == 0
+}

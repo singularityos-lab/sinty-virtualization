@@ -1,0 +1,195 @@
+package virtualization
+
+fn testCard(ram Ram, socket i32) VirtioNet {
+    NewVirtioNet(Machine { system = -1 vm = -1 runSize = 0 arm = false }, ram, 22, socket)
+}
+
+// Tells the card where a queue is, as a guest driver does.
+fn placeQueue(&card VirtioNet, queue u64, at u64) void {
+    card.Write(22, 2, queue)
+    card.Write(24, 2, 8)
+    card.Write(32, 4, at)
+    card.Write(40, 4, at + 256)
+    card.Write(48, 4, at + 512)
+    card.Write(28, 2, 1)
+}
+
+fn offer(ram Ram, at u64, slot u16, address u64, length u32, writable bool) void {
+    const entry = at + u64.From(slot) * 16
+    ram.Write64(entry, address)
+    ram.Write32(entry + 8, length)
+    ram.Write16(entry + 12, if writable { 2 } else { 0 })
+    ram.Write16(at + 260 + u64.From(slot) * 2, slot)
+    ram.Write16(at + 258, slot + 1)
+}
+
+fn testFlow(socket i32) tcpFlow {
+    tcpFlow {
+        guestPort = 40000
+        address = addressOf(192, 0, 2, 1)
+        port = 80
+        socket = socket
+        state = .Open
+        confirmed = 4294967290
+        held = NewBlock(flowBuffer())
+        heldLength = 0
+        sent = 0
+        expected = 100
+        kept = NewBlock(flowBuffer())
+        keptLength = 0
+        window = 65535
+        segment = 1000
+        hostDone = false
+        finSent = false
+        finConfirmed = false
+        guestDone = false
+        guestDoneTold = false
+        moved = 0
+        attempts = 0
+        broken = false
+    }
+}
+
+fn readSocket(socket i32, into Block) i32 {
+    var got isize = 0
+    // SAFETY: the block holds as many bytes as the call may write.
+    unsafe {
+        got = syscall("recvfrom", socket, into.base, into.size, 64, 0, 0)
+    }
+    const length = i32.From(got) else { return 0 - 1 }
+    length
+}
+
+test "the card carries a frame out of the guest and one into it" {
+    const ram = testRam()
+    match networkSockets() {
+        Some(ends): {
+            var card = testCard(ram, ends.First)
+            placeQueue(&card, 0, 4096)
+            placeQueue(&card, 1, 8192)
+            offer(ram, 8192, 0, 16384, 72, false)
+            ram.Write8(16384 + 12, 77)
+            card.Write(12288, 2, 1)
+            const seen = NewBlock(2048)
+            expect(readSocket(ends.Second, seen) == 60)
+            expect(seen.Peek8(0) == 77)
+            expect(ram.Read16(8192 + 514) == 1)
+            expect(card.Read(4096, 1) == 1)
+            expect(card.Read(4096, 1) == 0)
+            card.Arrive(testBytes([5, 6, 7]))
+            expect(ram.Read16(4096 + 514) == 0)
+            offer(ram, 4096, 0, 20480, 1600, true)
+            card.Write(12288, 2, 0)
+            expect(ram.Read16(4096 + 514) == 1)
+            expect(ram.Read32(4096 + 520) == 15)
+            expect(ram.Read16(20480 + 10) == 1)
+            expect(ram.Read8(20480 + 12) == 5)
+            FreeBlock(seen)
+            closeSocket(ends.First)
+            closeSocket(ends.Second)
+        }
+        None: expect(false)
+    }
+}
+
+test "a queue outside the memory of the guest does nothing" {
+    const ram = testRam()
+    var card = testCard(ram, 0 - 1)
+    placeQueue(&card, 0, 1048570)
+    placeQueue(&card, 1, 4294967000)
+    card.Write(12288, 2, 1)
+    card.Arrive(testBytes([1]))
+    expect(card.Read(4096, 1) == 0)
+}
+
+test "the data of a connection reaches the guest again until it is confirmed" {
+    match networkSockets() {
+        Some(ends): {
+            var flow = testFlow(0 - 1)
+            const frame = NewBlock(2048)
+            const seen = NewBlock(2048)
+            var at u64 = 0
+            while at < 1500 {
+                flow.held.Poke8(at, narrow8(at % 251))
+                at += 1
+            }
+            flow.heldLength = 1500
+            flow.push(ends.First, frame, 1000)
+            expect(readSocket(ends.Second, seen) == 1054)
+            expect(getNet32(seen, 38) == 4294967290)
+            expect(transportSum(seen, 34, 1020, 6) == 0)
+            expect(foldSum(sumWords(seen, 14, 20, 0)) == 0)
+            expect(readSocket(ends.Second, seen) == 554)
+            expect(getNet32(seen, 38) == 994)
+            expect(readSocket(ends.Second, seen) < 0)
+            flow.confirm(994, 65535, 2000)
+            expect(flow.heldLength == 500)
+            flow.retry(ends.First, frame, 3000)
+            expect(readSocket(ends.Second, seen) < 0)
+            flow.retry(ends.First, frame, 2000 + flowPatience())
+            expect(readSocket(ends.Second, seen) == 554)
+            expect(getNet32(seen, 38) == 994)
+            expect(seen.Peek8(54) == narrow8(1000 % 251))
+            flow.hostDone = true
+            flow.confirm(1494, 65535, 3000)
+            flow.push(ends.First, frame, 3000)
+            expect(readSocket(ends.Second, seen) == 54)
+            expect(seen.Peek8(47) == 17)
+            flow.confirm(1495, 65535, 4000)
+            expect(flow.finConfirmed)
+            expect(!flow.over())
+            flow.guestDoneTold = true
+            expect(flow.over())
+            flow.close()
+            FreeBlock(frame)
+            FreeBlock(seen)
+            closeSocket(ends.First)
+            closeSocket(ends.Second)
+        }
+        None: expect(false)
+    }
+}
+
+test "the guest gets its address and the name server by DHCP" {
+    match networkSockets() {
+        Some(ends): {
+            const asked = NewBlock(512)
+            asked.Poke8(0, 1)
+            putNet32(asked, 4, 305419896)
+            putNet32(asked, 236, 1669485411)
+            asked.Poke8(240, 53)
+            asked.Poke8(241, 1)
+            asked.Poke8(242, 1)
+            asked.Poke8(243, 255)
+            const frame = NewBlock(2048)
+            const seen = NewBlock(2048)
+            answerDhcp(ends.First, asked, 0, 300, frame)
+            expect(readSocket(ends.Second, seen) == 342)
+            expect(getNet32(seen, 46) == 305419896)
+            expect(getNet32(seen, 58) == guestAddress())
+            expect(seen.Peek8(284) == 2)
+            expect(transportSum(seen, 34, 308, 17) == 0)
+            FreeBlock(asked)
+            FreeBlock(frame)
+            FreeBlock(seen)
+            closeSocket(ends.First)
+            closeSocket(ends.Second)
+        }
+        None: expect(false)
+    }
+}
+
+test "the guest cannot reach the loopback of the host" {
+    expect(!isReachable(addressOf(127, 0, 0, 1)))
+    expect(!isReachable(gatewayAddress()))
+    expect(!isReachable(addressOf(224, 0, 0, 251)))
+    expect(!isReachable(4294967295))
+    expect(isReachable(addressOf(192, 0, 2, 1)))
+}
+
+test "the name server comes from the resolver configuration" {
+    expect(nameServerIn("# nameserver 9.9.9.9\nsearch home\nnameserver fe80::1\nnameserver 192.168.1.1\n") == addressOf(192, 168, 1, 1))
+    expect(nameServerIn("options edns0") == addressOf(127, 0, 0, 53))
+    expect(parseAddress("1.2.3") == 0)
+    expect(parseAddress("1.2.3.256") == 0)
+}

@@ -22,6 +22,9 @@ struct Config {
     Input bool
     // Plays what the guest plays on the host's sound server.
     Sound bool
+    // Gives the guest a network card; its connections go out as those of
+    // an ordinary program of the host.
+    Network bool
     // Holds the screen width in pixels.
     Width u32
     // Holds the screen height in pixels.
@@ -219,7 +222,20 @@ fn RunIn($config own Config, $opened own Window) i32 {
     if parsed.Control != "" {
         recording = parsed.Control + "/playback.raw"
     }
-    const pool = worker.NewPool(u64.From(processors) + 8)
+    var networkEnd i32 = 0 - 1
+    const pool = worker.NewPool(u64.From(processors) + 10)
+    if parsed.Network {
+        const ends = networkSockets() else {
+            return fail("the network socket pair could not be made")
+        }
+        networkEnd = ends.First
+        pool.Start(spawn serveNetwork(ends.Second, hostNameServer()))
+    }
+    const Channel {
+        sender as networkSender
+        receiver as networkReceiver
+    } = channel<own bytes.Bytes>(256)
+    pool.Start(spawn pumpNetwork(networkEnd, $networkSender))
     if parsed.Gpu != "" {
         const gpuEnds = linux.Pipe() else error {
             return fail("pipe: " + linux.Describe(error))
@@ -275,7 +291,9 @@ fn RunIn($config own Config, $opened own Window) i32 {
             wakeEnds.Writer,
             $pipeOrderSender,
             $pipeArrivalReceiver,
-            $windowSender
+            $windowSender,
+            networkEnd,
+            $networkReceiver
         ))
     var vcpus = collections.NewQueue<Vcpu>()
     var index u32 = 0

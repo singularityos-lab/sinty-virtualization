@@ -1,0 +1,214 @@
+package virtualization
+
+// Numbers in network frames are big-endian.
+fn getNet16(block Block, at u64) u32 {
+    u32.From(block.Peek8(at)) * 256 + u32.From(block.Peek8(at + 1))
+}
+
+fn getNet32(block Block, at u64) u32 {
+    getNet16(block, at) * 65536 + getNet16(block, at + 2)
+}
+
+fn putNet16(block Block, at u64, value u32) void {
+    block.Poke8(at, narrow8(u64.From((value >> 8) & 255)))
+    block.Poke8(at + 1, narrow8(u64.From(value & 255)))
+}
+
+fn putNet32(block Block, at u64, value u32) void {
+    putNet16(block, at, value >> 16)
+    putNet16(block, at + 2, value & 65535)
+}
+
+fn addressOf(first u32, second u32, third u32, fourth u32) u32 {
+    first * 16777216 + second * 65536 + third * 256 + fourth
+}
+
+fn guestAddress() u32 {
+    addressOf(10, 0, 2, 15)
+}
+
+fn gatewayAddress() u32 {
+    addressOf(10, 0, 2, 2)
+}
+
+fn nameServerAddress() u32 {
+    addressOf(10, 0, 2, 3)
+}
+
+// Whether an address belongs to the network between the guest and the host.
+fn isInside(address u32) bool {
+    address / 256 == guestAddress() / 256
+}
+
+// Whether the guest may talk to an address: not the loopback of the host, and
+// no group of computers.
+fn isReachable(address u32) bool {
+    const first = address >> 24
+    first != 0 && first != 127 && first < 224 && !isInside(address)
+}
+
+// Sums 16-bit words for the checksum of the internet protocols.
+fn sumWords(block Block, from u64, length u64, start u64) u64 {
+    var sum = start
+    var at u64 = 0
+    while at + 1 < length {
+        sum += u64.From(getNet16(block, from + at))
+        at += 2
+    }
+    if at < length { sum += u64.From(block.Peek8(from + at)) * 256 }
+    sum
+}
+
+fn foldSum(sum u64) u32 {
+    var folded = sum
+    while folded > 65535 { folded = (folded & 65535) + (folded >> 16) }
+    narrow32(65535 - folded)
+}
+
+// Where the parts of an Ethernet frame with IPv4 start.
+fn frameNetwork() u64 {
+    14
+}
+
+fn frameTransport() u64 {
+    34
+}
+
+fn putMac(frame Block, at u64, gateway bool) void {
+    var index u64 = 0
+    while index < 6 {
+        frame.Poke8(at + index, if gateway { gatewayCardByte(index) } else { guestCardByte(index) })
+        index += 1
+    }
+}
+
+fn gatewayCardByte(at u64) u8 {
+    if at == 0 return 82
+    if at == 1 return 85
+    if at == 2 return 10
+    if at == 4 return 2
+    if at == 5 return 2
+    0
+}
+
+// Fills the Ethernet and IPv4 headers around `length` bytes of transport.
+fn putHeaders(frame Block, source u32, target u32, protocol u8, identity u32, length u64) void {
+    putMac(frame, 0, false)
+    putMac(frame, 6, true)
+    putNet16(frame, 12, 2048)
+    frame.Poke8(14, 69)
+    frame.Poke8(15, 0)
+    putNet16(frame, 16, narrow32(length + 20))
+    putNet16(frame, 18, identity & 65535)
+    putNet16(frame, 20, 16384)
+    frame.Poke8(22, 64)
+    frame.Poke8(23, protocol)
+    putNet16(frame, 24, 0)
+    putNet32(frame, 26, source)
+    putNet32(frame, 30, target)
+    putNet16(frame, 24, foldSum(sumWords(frame, 14, 20, 0)))
+}
+
+// The checksum of a transport with the addresses of its IPv4 header.
+fn transportSum(frame Block, from u64, length u64, protocol u8) u32 {
+    const start = sumWords(frame, 26, 8, u64.From(protocol) + length)
+    foldSum(sumWords(frame, from, length, start))
+}
+
+// Fills the UDP header before `length` bytes of data and sends the frame.
+fn sendUdp(socket i32, frame Block, source u32, sourcePort u32, target u32, targetPort u32, length u64) void {
+    putNet16(frame, 34, sourcePort)
+    putNet16(frame, 36, targetPort)
+    putNet16(frame, 38, narrow32(length + 8))
+    putNet16(frame, 40, 0)
+    putHeaders(frame, source, target, 17, 0, length + 8)
+    const sum = transportSum(frame, 34, length + 8, 17)
+    putNet16(frame, 40, if sum == 0 { 65535 } else { sum })
+    sendFrame(socket, frame, 0, length + 42)
+}
+
+// Answers who has an address: the gateway stands for every computer.
+fn answerArp(socket i32, asked Block, length u64, frame Block) void {
+    if length < 42 || getNet16(asked, 20) != 1 return
+    const wanted = getNet32(asked, 38)
+    if !isInside(wanted) || wanted == guestAddress() return
+    putMac(frame, 0, false)
+    putMac(frame, 6, true)
+    putNet16(frame, 12, 2054)
+    putNet16(frame, 14, 1)
+    putNet16(frame, 16, 2048)
+    putNet16(frame, 18, 1540)
+    putNet16(frame, 20, 2)
+    putMac(frame, 22, true)
+    putNet32(frame, 28, wanted)
+    putMac(frame, 32, false)
+    putNet32(frame, 38, getNet32(asked, 28))
+    sendFrame(socket, frame, 0, 42)
+}
+
+// Answers a ping of the gateway.
+fn answerPing(socket i32, asked Block, from u64, length u64, frame Block) void {
+    if length < 8 || length > 1480 || asked.Peek8(from) != 8 || getNet32(asked, 30) != gatewayAddress() return
+    frame.CopyFrom(34, asked, from, length)
+    frame.Poke8(34, 0)
+    putNet16(frame, 36, 0)
+    putNet16(frame, 36, foldSum(sumWords(frame, 34, length, 0)))
+    putHeaders(frame, gatewayAddress(), guestAddress(), 1, 0, length)
+    sendFrame(socket, frame, 0, length + 34)
+}
+
+// Reads the kind of a DHCP message, or 0.
+fn dhcpKind(asked Block, from u64, length u64) u8 {
+    if length < 241 || asked.Peek8(from) != 1 || getNet32(asked, from + 236) != 1669485411 return 0
+    var at = from + 240
+    const end = from + length
+    while at + 2 < end {
+        const option = asked.Peek8(at)
+        if option == 255 return 0
+        if option == 0 {
+            at += 1
+            continue
+        }
+        if option == 53 return asked.Peek8(at + 2)
+        const length = u64.From(asked.Peek8(at + 1))
+        at += 2 + length
+    }
+    0
+}
+
+fn putDhcpAddress(frame Block, at u64, option u8, value u32) u64 {
+    frame.Poke8(at, option)
+    frame.Poke8(at + 1, 4)
+    putNet32(frame, at + 2, value)
+    at + 6
+}
+
+// Gives the guest its address, the gateway and the name server.
+fn answerDhcp(socket i32, asked Block, from u64, length u64, frame Block) void {
+    const kind = dhcpKind(asked, from, length)
+    if kind != 1 && kind != 3 return
+    var at u64 = 42
+    while at < 342 {
+        frame.Poke8(at, 0)
+        at += 1
+    }
+    frame.Poke8(42, 2)
+    frame.Poke8(43, 1)
+    frame.Poke8(44, 6)
+    putNet32(frame, 46, getNet32(asked, from + 4))
+    putNet16(frame, 52, getNet16(asked, from + 10))
+    putNet32(frame, 58, guestAddress())
+    putNet32(frame, 62, gatewayAddress())
+    frame.CopyFrom(70, asked, from + 28, 16)
+    putNet32(frame, 278, 1669485411)
+    frame.Poke8(282, 53)
+    frame.Poke8(283, 1)
+    frame.Poke8(284, if kind == 1 { 2 } else { 5 })
+    at = putDhcpAddress(frame, 285, 54, gatewayAddress())
+    at = putDhcpAddress(frame, at, 51, 86400)
+    at = putDhcpAddress(frame, at, 1, 4294967040)
+    at = putDhcpAddress(frame, at, 3, gatewayAddress())
+    at = putDhcpAddress(frame, at, 6, nameServerAddress())
+    frame.Poke8(at, 255)
+    sendUdp(socket, frame, gatewayAddress(), 67, 4294967295, 68, 300)
+}

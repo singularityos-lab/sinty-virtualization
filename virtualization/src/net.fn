@@ -1,0 +1,429 @@
+package virtualization
+
+import std.bytes
+import std.collections
+
+fn virtioHeaderBytes() u64 {
+    12
+}
+
+// Frames kept for a guest that has no buffer ready; later ones are lost,
+// as on any network card.
+fn netWaitingLimit() i32 {
+    512
+}
+
+fn netFrameLimit() u64 {
+    1514
+}
+
+// One virtqueue: where its three rings are and how far each side got.
+struct virtQueue {
+    size u16
+    enabled bool
+    table u64
+    available u64
+    used u64
+    seen u16
+    done u16
+
+    fn reset(&self) void {
+        self.size = 256
+        self.enabled = false
+        self.table = 0
+        self.available = 0
+        self.used = 0
+        self.seen = 0
+        self.done = 0
+    }
+
+    // The next chain the guest offered, as the index of its first
+    // descriptor.
+    fn next(&self, ram Ram) Option<u16> {
+        if !self.enabled || self.size == 0 return .None
+        const head = ram.Span(self.available, 4) else { return .None }
+        if head.Peek16(2) == self.seen return .None
+        const slot = u64.From(self.seen % self.size)
+        const entry = ram.Span(self.available + 4 + slot * 2, 2) else { return .None }
+        self.seen = follow16(self.seen)
+        .Some(entry.Peek16(0))
+    }
+
+    // Gives a chain back with the bytes the device wrote into it, and says
+    // whether the guest wants to be told.
+    fn finish(&self, ram Ram, chain u16, written u32) bool {
+        const slot = u64.From(self.done % self.size)
+        const entry = ram.Span(self.used + 4 + slot * 8, 8) else { return false }
+        entry.Poke32(0, u32.From(chain))
+        entry.Poke32(4, written)
+        self.done = follow16(self.done)
+        const head = ram.Span(self.used, 4) else { return false }
+        head.Poke16(2, self.done)
+        const asked = ram.Span(self.available, 4) else { return true }
+        (asked.Peek16(0) & 1) == 0
+    }
+}
+
+fn follow16(value u16) u16 {
+    if value == 65535 return 0
+    value + 1
+}
+
+fn newVirtQueue() virtQueue {
+    var queue = virtQueue {
+        size = 256
+        enabled = false
+        table = 0
+        available = 0
+        used = 0
+        seen = 0
+        done = 0
+    }
+    queue.reset()
+    queue
+}
+
+// A virtio 1.0 network card on the PCI bus. Its registers share one
+// 16 KiB BAR: the common configuration at 0, the interrupt status at 4096,
+// the card's address and link at 8192 and the doorbell at 12288.
+struct VirtioNet {
+    ram Ram
+    machine Machine
+    line u32
+    socket i32
+    receiving virtQueue
+    sending virtQueue
+    selected u16
+    deviceHalf u32
+    driverHalf u32
+    features u64
+    state u8
+    status u8
+    asserted bool
+    waiting own collections.Queue<own bytes.Bytes>
+    scratch Block
+
+    fn Read(&self, offset u64, size u64) u64 {
+        if offset < 56 return self.common(offset, size)
+        if offset == 4096 {
+            const value = self.status
+            self.status = 0
+            self.signal()
+            return u64.From(value)
+        }
+        if offset >= 8192 && offset + size <= 8200 {
+            var value u64 = 0
+            var at u64 = 0
+            while at < size {
+                value += u64.From(netConfigByte(offset - 8192 + at)) << (at * 8)
+                at += 1
+            }
+            return value
+        }
+        0
+    }
+
+    fn common(self, offset u64, size u64) u64 {
+        if offset == 0 return u64.From(self.deviceHalf)
+        if offset == 4 return netFeatures(self.deviceHalf)
+        if offset == 8 return u64.From(self.driverHalf)
+        if offset == 12 {
+            if self.driverHalf == 0 return self.features & 4294967295
+            if self.driverHalf == 1 return self.features >> 32
+            return 0
+        }
+        if offset == 16 {
+            if size == 4 return 65535 + 2 * 65536
+            return 65535
+        }
+        if offset == 18 return 2
+        if offset == 20 return u64.From(self.state)
+        if offset == 22 return u64.From(self.selected)
+        if offset == 26 return 65535
+        if self.selected > 1 return 0
+        const queue = if self.selected == 0 { self.receiving } else { self.sending }
+        if offset == 24 return u64.From(queue.size)
+        if offset == 28 return 1 if queue.enabled else 0
+        if offset == 32 return queue.table & 4294967295
+        if offset == 36 return queue.table >> 32
+        if offset == 40 return queue.available & 4294967295
+        if offset == 44 return queue.available >> 32
+        if offset == 48 return queue.used & 4294967295
+        if offset == 52 return queue.used >> 32
+        0
+    }
+
+    fn Write(&self, offset u64, size u64, value u64) void {
+        if offset >= 12288 {
+            if (value & 65535) == 1 { self.send() }
+            if (value & 65535) == 0 { self.deliver() }
+            return
+        }
+        if offset == 0 {
+            self.deviceHalf = narrow32(value)
+            return
+        }
+        if offset == 8 {
+            self.driverHalf = narrow32(value)
+            return
+        }
+        if offset == 12 {
+            if self.driverHalf < 2 { self.features = withHalf(self.features, self.driverHalf == 1, narrow32(value)) }
+            return
+        }
+        if offset == 20 {
+            self.state = narrow8(value & 255)
+            if self.state == 0 { self.reset() }
+            return
+        }
+        if offset == 22 {
+            self.selected = narrow16(value & 65535)
+            return
+        }
+        if offset < 24 || offset >= 56 || self.selected > 1 return
+        var queue = if self.selected == 0 { self.receiving } else { self.sending }
+        if offset == 24 && value > 0 && value <= 256 { queue.size = narrow16(value) }
+        if offset == 28 { queue.enabled = (value & 1) == 1 }
+        if offset >= 32 && size == 8 {
+            if offset == 32 { queue.table = value }
+            if offset == 40 { queue.available = value }
+            if offset == 48 { queue.used = value }
+        }
+        if offset >= 32 && size == 4 {
+            const upper = offset % 8 == 4
+            if offset < 40 { queue.table = withHalf(queue.table, upper, narrow32(value)) }
+            if offset >= 40 && offset < 48 { queue.available = withHalf(queue.available, upper, narrow32(value)) }
+            if offset >= 48 { queue.used = withHalf(queue.used, upper, narrow32(value)) }
+        }
+        if self.selected == 0 {
+            self.receiving = queue
+        } else {
+            self.sending = queue
+        }
+    }
+
+    fn reset(&self) void {
+        self.receiving.reset()
+        self.sending.reset()
+        self.selected = 0
+        self.features = 0
+        self.status = 0
+        self.waiting = collections.NewQueue<own bytes.Bytes>()
+        self.signal()
+    }
+
+    // Hands every frame the guest queued to the network.
+    fn send(&self) void {
+        var told = false
+        var going = true
+        while going {
+            match self.sending.next(self.ram) {
+                Some(chain): {
+                    const length = gatherChain(self.ram, self.sending, chain, self.scratch)
+                    if length > virtioHeaderBytes() {
+                        sendFrame(self.socket, self.scratch, virtioHeaderBytes(), length - virtioHeaderBytes())
+                    }
+                    if self.sending.finish(self.ram, chain, 0) { told = true }
+                }
+                None: {
+                    going = false
+                }
+            }
+        }
+        if told { self.raise() }
+    }
+
+    // Takes a frame that came from the network.
+    fn Arrive(&self, $frame own bytes.Bytes) void {
+        if self.waiting.Len() >= netWaitingLimit() return
+        self.waiting.Enqueue($frame)
+        self.deliver()
+    }
+
+    fn deliver(&self) void {
+        var told = false
+        while !self.waiting.IsEmpty() {
+            const chain = self.receiving.next(self.ram) else { break }
+            match self.waiting.Dequeue() {
+                Some(frame): {
+                    const written = scatterFrame(self.ram, self.receiving, chain, frame, self.scratch)
+                    if self.receiving.finish(self.ram, chain, narrow32(written)) { told = true }
+                }
+                None: {}
+            }
+        }
+        if told { self.raise() }
+    }
+
+    fn raise(&self) void {
+        self.status = self.status | 1
+        self.signal()
+    }
+
+    fn signal(&self) void {
+        const level = self.status != 0
+        if level == self.asserted return
+        self.asserted = level
+        self.machine.Line(self.line, level)
+    }
+}
+
+// The card has an address of its own, tells whether its link is up, and
+// speaks virtio 1.0.
+fn netFeatures(half u32) u64 {
+    if half == 0 return 65568
+    if half == 1 return 1
+    0
+}
+
+fn guestCardByte(at u64) u8 {
+    if at == 0 return 82
+    if at == 1 return 84
+    if at == 3 return 18
+    if at == 4 return 52
+    if at == 5 return 86
+    0
+}
+
+fn netConfigByte(at u64) u8 {
+    if at < 6 return guestCardByte(at)
+    if at == 6 return 1
+    0
+}
+
+// Copies what the readable buffers of a chain hold, and returns how much.
+fn gatherChain(ram Ram, queue virtQueue, first u16, into Block) u64 {
+    var length u64 = 0
+    var at = first
+    var steps u16 = 0
+    while steps < queue.size && at < queue.size {
+        const entry = ram.Span(queue.table + u64.From(at) * 16, 16) else { return 0 }
+        const size = u64.From(entry.Peek32(8))
+        const flags = entry.Peek16(12)
+        if (flags & 2) == 0 && size > 0 {
+            if length + size > into.size return 0
+            const source = ram.Span(entry.Peek64(0), size) else { return 0 }
+            into.CopyFrom(length, source, 0, size)
+            length += size
+        }
+        if (flags & 1) == 0 return length
+        at = entry.Peek16(14)
+        steps += 1
+    }
+    length
+}
+
+// Writes a frame with its header into the writable buffers of a chain, and
+// returns the bytes written.
+fn scatterFrame(ram Ram, queue virtQueue, first u16, frame bytes.Bytes, scratch Block) u64 {
+    const length = frame.Len() else error { return 0 }
+    const total = length + virtioHeaderBytes()
+    if total > scratch.size return 0
+    var cleared u64 = 0
+    while cleared < virtioHeaderBytes() {
+        scratch.Poke8(cleared, 0)
+        cleared += 1
+    }
+    scratch.Poke16(10, 1)
+    // SAFETY: At checks that the frame fits after the header.
+    unsafe {
+        frame.CopyToRaw(scratch.At(virtioHeaderBytes(), length), length) else error { return 0 }
+    }
+    var done u64 = 0
+    var at = first
+    var steps u16 = 0
+    while steps < queue.size && at < queue.size && done < total {
+        const entry = ram.Span(queue.table + u64.From(at) * 16, 16) else { return done }
+        const flags = entry.Peek16(12)
+        var size = u64.From(entry.Peek32(8))
+        if size > total - done { size = total - done }
+        if (flags & 2) != 0 && size > 0 {
+            const target = ram.Span(entry.Peek64(0), size) else { return done }
+            target.CopyFrom(0, scratch, done, size)
+            done += size
+        }
+        if (flags & 1) == 0 return done
+        at = entry.Peek16(14)
+        steps += 1
+    }
+    done
+}
+
+// Sends one frame without waiting; a full socket loses it, as a busy
+// network would.
+fn sendFrame(socket i32, frame Block, from u64, length u64) void {
+    if socket < 0 || length > netFrameLimit() return
+    // SAFETY: At checks the range of the frame, and the call keeps no pointer.
+    unsafe {
+        discard syscall("sendto", socket, frame.At(from, length), length, 16448, 0, 0)
+    }
+}
+
+fn NewVirtioNet(machine Machine, ram Ram, line u32, socket i32) VirtioNet {
+    VirtioNet {
+        ram = ram
+        machine = machine
+        line = line
+        socket = socket
+        receiving = newVirtQueue()
+        sending = newVirtQueue()
+        selected = 0
+        deviceHalf = 0
+        driverHalf = 0
+        features = 0
+        state = 0
+        status = 0
+        asserted = false
+        waiting = collections.NewQueue<own bytes.Bytes>()
+        scratch = NewBlock(65536)
+    }
+}
+
+// What the configuration space of the card says beyond its BAR: where in
+// the BAR each part of virtio is, as a chain of vendor capabilities.
+fn netCapability(register u32) u32 {
+    if register == 52 return 64
+    if register == 64 return netCapabilityHead(80, 16, 1)
+    if register == 72 return 0
+    if register == 76 return 56
+    if register == 80 return netCapabilityHead(100, 20, 2)
+    if register == 88 return 12288
+    if register == 92 return 4096
+    if register == 100 return netCapabilityHead(120, 16, 3)
+    if register == 108 return 4096
+    if register == 112 return 4
+    if register == 120 return netCapabilityHead(0, 16, 4)
+    if register == 128 return 8192
+    if register == 132 return 8
+    0
+}
+
+fn netCapabilityHead(next u32, length u32, kind u32) u32 {
+    9 + next * 256 + length * 65536 + kind * 16777216
+}
+
+// Passes the frames of the network on to the task that owns the card.
+// Without a network it only keeps the channel open.
+task pumpNetwork(socket i32, $frames Sender<own bytes.Bytes>) void {
+    const buffer = NewBlock(2048)
+    while true {
+        var got isize = 0
+        // SAFETY: the block holds the 2048 bytes the call may write, and a
+        // call without descriptors only waits.
+        unsafe {
+            if socket < 0 {
+                discard syscall("ppoll", 0, 0, 0, 0, 8)
+            } else {
+                got = syscall("recvfrom", socket, buffer.base, 2048, 0, 0, 0)
+            }
+        }
+        if socket < 0 || got == -4 continue
+        const length = u64.From(got) else { return }
+        if length == 0 return
+        const frame = bytes.CopyFromRaw(buffer.base, length) else { continue }
+        frames.send($frame) else error {
+            discard error
+            return
+        }
+    }
+}
