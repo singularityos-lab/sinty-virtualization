@@ -51,6 +51,35 @@ test "a window blob reads back and its file goes when the blob leaves" {
     Unmap(memory)
 }
 
+test "the window remembers more blobs than a few apps have" {
+    var windows = NoGuestWindows()
+    var index u64 = 0
+    while index < 2000 {
+        windows.Note(WindowChange {
+            Address = 274877906944 + index * 4096
+            Base = 0
+            Size = 4096
+            Descriptor = 0 - 1
+            Placed = true
+        })
+        index += 1
+    }
+    expect(windows.used == 2000)
+    expect(windows.Holds(274877906944 + 1999 * 4096))
+    index = 0
+    while index < 2000 {
+        windows.Note(WindowChange {
+            Address = 274877906944 + index * 4096
+            Base = 0
+            Size = 4096
+            Descriptor = 0 - 1
+            Placed = false
+        })
+        index += 1
+    }
+    expect(windows.used == 0)
+}
+
 test "a window blob that is no memory file passes on as a copy of itself" {
     const ends = linux.Pipe() else error {
         expect(false)

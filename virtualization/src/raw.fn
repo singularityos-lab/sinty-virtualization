@@ -164,6 +164,20 @@ fn MapGuestMemory(descriptor i32, size u64, offset u64) Result<Block, i32> {
     }
 }
 
+// Lets the process open as many files as the system allows it to: every
+// buffer of the guest's GPU is a file.
+fn RaiseFileLimit() void {
+    const limits = NewBlock(16)
+    // SAFETY: the block holds the two 64-bit limits the call writes and reads.
+    unsafe {
+        if syscall("prlimit64", 0, 7, 0, limits.base) == 0 {
+            limits.Poke64(0, limits.Peek64(8))
+            discard syscall("prlimit64", 0, 7, limits.base, 0)
+        }
+    }
+    FreeBlock(limits)
+}
+
 fn Unmap(block Block) void {
     // SAFETY: the block is a mapping made by MapAnonymous or MapShared.
     unsafe {

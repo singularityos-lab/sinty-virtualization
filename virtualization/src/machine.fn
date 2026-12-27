@@ -70,6 +70,7 @@ fn Run($config own Config) i32 {
 fn RunIn($config own Config, $opened own Window) i32 {
     var parsed = config
     var window = opened
+    RaiseFileLimit()
     const machine = OpenMachine() else reason {
         return fail(reason)
     }

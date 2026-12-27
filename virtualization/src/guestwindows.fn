@@ -4,7 +4,7 @@ import linux
 
 // The most blobs the pipe's window holds at once.
 fn guestWindowCount() u64 {
-    256
+    8192
 }
 
 fn guestWindowEntry() u64 {
@@ -32,6 +32,8 @@ struct WindowChange {
 // keeps there can be read and passed on like those in its RAM.
 struct GuestWindows {
     table Block
+    // Holds how many entries of the table may be in use, from the first.
+    used u64
 
     // Records a change of the window, closing the file of a blob that
     // left.
@@ -48,6 +50,9 @@ struct GuestWindows {
         while index < guestWindowCount() {
             const entry = index * guestWindowEntry()
             if self.table.Peek64(entry + 16) == 0 {
+                if index == self.used {
+                    self.used += 1
+                }
                 self.table.Poke64(entry, change.Address)
                 self.table.Poke64(entry + 8, change.Base)
                 self.table.Poke64(entry + 16, change.Size)
@@ -62,7 +67,7 @@ struct GuestWindows {
     fn remove(&self, address u64) void {
         if self.table.size == 0 return
         var index u64 = 0
-        while index < guestWindowCount() {
+        while index < self.used {
             const entry = index * guestWindowEntry()
             const used = self.table.Peek64(entry + 16) != 0
             if used && self.table.Peek64(entry) == address {
@@ -71,6 +76,9 @@ struct GuestWindows {
             }
             index += 1
         }
+        while self.used > 0 && self.table.Peek64((self.used - 1) * guestWindowEntry() + 16) == 0 {
+            self.used -= 1
+        }
     }
 
     // Returns the index of the blob holding `length` bytes at `address`,
@@ -78,7 +86,7 @@ struct GuestWindows {
     fn find(self, address u64, length u64) u64 {
         if self.table.size == 0 return guestWindowCount()
         var index u64 = 0
-        while index < guestWindowCount() {
+        while index < self.used {
             const entry = index * guestWindowEntry()
             const start = self.table.Peek64(entry)
             const size = self.table.Peek64(entry + 16)
@@ -127,7 +135,7 @@ struct WindowFile {
 }
 
 fn NoGuestWindows() GuestWindows {
-    GuestWindows { table = emptyBlock() }
+    GuestWindows { table = emptyBlock() used = 0 }
 }
 
 fn closeQuietly(descriptor i32) void {

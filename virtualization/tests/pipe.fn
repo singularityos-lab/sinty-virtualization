@@ -135,7 +135,23 @@ test "blobs take the first gap of the window and free slots are reused" {
         Ok(offset): expect(offset == 20480)
         Err(reason): expect(false)
     }
-    expect(window.freeSlot() == pipeFirstSlot() + 1)
+    window.keep(PipeBlob {
+        Offset = 8192
+        Memory = Block { base = pointerAt(0) size = 8192 }
+        Channel = 0
+        Slot = pipeFirstSlot() + 1
+        Claimed = false
+        Descriptor = 0 - 1
+    })
+    match window.gap(4096) {
+        Ok(offset): expect(offset == 20480)
+        Err(reason): expect(false)
+    }
+    expect(window.takeSlot() == pipeFirstSlot())
+    expect(window.takeSlot() == pipeFirstSlot() + 1)
+    window.spareSlots.Enqueue(pipeFirstSlot())
+    expect(window.takeSlot() == pipeFirstSlot())
+    expect(window.takeSlot() == pipeFirstSlot() + 2)
     match window.gap(pipeWindowSize()) {
         Ok(offset): expect(false)
         Err(reason): {}
