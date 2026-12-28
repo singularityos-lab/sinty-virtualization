@@ -71,6 +71,7 @@ fn RunIn($config own Config, $opened own Window) i32 {
     var parsed = config
     var window = opened
     RaiseFileLimit()
+    discard linux.IgnoreBrokenPipes()
     const machine = OpenMachine() else reason {
         return fail(reason)
     }
